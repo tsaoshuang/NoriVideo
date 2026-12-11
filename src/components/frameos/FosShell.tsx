@@ -620,11 +620,11 @@ export function FosShell({
   return (
     <FosCanvasShellContext.Provider value={canvasShellState}>
       <div
-        className={`fos-app${canvasShell ? ` is-canvas-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : 'is-sidebar-expanded'}` : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}`}
+        className={`fos-app${canvasShell ? '' : ' fos-workspace-shell'}${canvasShell ? ` is-canvas-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : 'is-sidebar-expanded'}` : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}`}
         style={{ '--fos-sidebar-width': `${sidebarWidth}px` } as CSSProperties}
       >
         <FosTitlebar title={titlebarTitle} />
-        <FosHeader canvasMode={canvasShell} showThemeToggle={activeKey === 'projects'} />
+        <FosHeader canvasMode={canvasShell} showThemeToggle={!canvasShell} />
         <div className="fos-content">
           {hideSidebar ? null : (
             <Sidebar

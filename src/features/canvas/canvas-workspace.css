@@ -339,3 +339,38 @@
   .canvas-history-panel { width: min(100%, 356px); }
   .nori-canvas-workspace[data-canvas-mode="canvas"] .canvas-workspace-brand { display: none; }
 }
+
+.nori-canvas-workspace[data-canvas-mode="canvas"] :is(.nori-canvas-video-edit-node, .nori-canvas-studio-node-body, .nori-canvas-playlist-node, .nori-canvas-production-node) {
+  color: var(--workspace-text);
+  background: var(--workspace-panel);
+  border-color: var(--workspace-line);
+  border-radius: 9px;
+  box-shadow: none;
+}
+.nori-canvas-workspace[data-canvas-mode="canvas"] :is(.nori-canvas-video-edit-node.is-selected, .nori-canvas-studio-node.is-selected .nori-canvas-studio-node-body, .nori-canvas-playlist-node.is-selected, .nori-canvas-production-node.is-selected) {
+  border-color: var(--workspace-focus);
+  outline: 1px solid var(--workspace-focus);
+  outline-offset: 1px;
+}
+.nori-canvas-workspace[data-canvas-mode="canvas"] :is(.nori-canvas-video-edit-timeline, .nori-canvas-video-edit-mention-wrap, .nori-canvas-studio-node-meta, .nori-playlist-header, .nori-playlist-render, .nori-playlist-empty) {
+  background: var(--workspace-inset);
+  border-color: var(--workspace-line);
+  color: var(--workspace-text);
+}
+.nori-canvas-workspace[data-canvas-mode="canvas"] .nori-canvas-video-edit-track { background: var(--workspace-control); border-color: var(--workspace-border); }
+.nori-canvas-workspace[data-canvas-mode="canvas"] :is(.nori-canvas-video-edit-source-state, .nori-canvas-studio-node-meta small, .nori-canvas-studio-node-stats span, .nori-canvas-production-node-subtitle) { color: var(--workspace-muted); }
+.nori-canvas-workspace[data-canvas-mode="canvas"] :is(.nori-canvas-video-edit-source-actions, .nori-canvas-video-edit-references, .nori-canvas-video-edit-footer, .nori-playlist-review-actions) button {
+  color: var(--workspace-text);
+  background: var(--workspace-control);
+  border-color: var(--workspace-border);
+  border-radius: 6px;
+}
+.nori-canvas-workspace[data-canvas-mode="canvas"] .nori-canvas-video-edit-footer button.is-primary { background: var(--workspace-accent); color: var(--workspace-accent-ink); }
+.nori-canvas-workspace[data-canvas-mode="canvas"] .nori-canvas-group { border-radius: 9px; }
+.nori-canvas-workspace[data-canvas-mode="canvas"] .nori-canvas-group-toolbar { border-color: var(--workspace-line); border-radius: 8px; background: var(--workspace-panel); box-shadow: none; }
+.nori-canvas-studio-dialog.fos-viewport-theme { background: var(--workspace-bg); color: var(--workspace-text); }
+.nori-canvas-studio-dialog.fos-viewport-theme :is(.nori-canvas-studio-left, .nori-canvas-studio-properties, .nori-canvas-studio-dock),
+.nori-canvas-studio-dock-menu.fos-viewport-theme { background: var(--workspace-surface); border-color: var(--workspace-border); color: var(--workspace-text); }
+.nori-canvas-studio-dialog.fos-viewport-theme > header { background: var(--workspace-surface); border-color: var(--workspace-border); }
+.nori-canvas-studio-dialog.fos-viewport-theme .nori-canvas-studio-dock button { color: var(--workspace-text); border-radius: 7px; }
+.nori-canvas-studio-dialog.fos-viewport-theme > header button { color: var(--workspace-text); }

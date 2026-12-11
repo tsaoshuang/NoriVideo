@@ -37,7 +37,7 @@ export function NoriThemeToggle({ className = '' }: { className?: string }) {
         aria-label="日间模式"
         aria-pressed={resolved === 'light'}
         title="切换为日间模式"
-        onClick={() => setPreference('light')}
+        onClick={(event) => setPreference('light', event)}
       >
         <SunIcon />
         <span className="nori-theme-toggle-label">日间</span>
@@ -50,7 +50,7 @@ export function NoriThemeToggle({ className = '' }: { className?: string }) {
         aria-label="夜间模式"
         aria-pressed={resolved === 'dark'}
         title="切换为夜间模式"
-        onClick={() => setPreference('dark')}
+        onClick={(event) => setPreference('dark', event)}
       >
         <MoonIcon />
         <span className="nori-theme-toggle-label">夜间</span>

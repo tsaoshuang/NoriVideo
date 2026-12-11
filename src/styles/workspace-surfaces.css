@@ -29,12 +29,18 @@ html[data-nori-theme="light"] {
   --workspace-danger: #9f302e;
 }
 
-.fos-app:has(.works-view) {
+.fos-app.fos-workspace-shell {
+  --fos-bg-0: var(--workspace-bg);
   --fos-bg-1: var(--workspace-bg);
   --fos-bg-2: var(--workspace-surface);
   --fos-bg-3: var(--workspace-control);
   --fos-bg-4: var(--workspace-control);
   --fos-bg-5: var(--workspace-selected);
+  --fos-fill-soft: var(--workspace-inset);
+  --fos-fill-mid: var(--workspace-control);
+  --fos-fill-strong: var(--workspace-selected);
+  --fos-primary-border: var(--workspace-border);
+  --fos-cta-shadow: none;
   --fos-brand-solid: var(--workspace-accent);
   --fos-shadow-card: none;
   --fos-text-1: var(--workspace-text);
@@ -52,30 +58,30 @@ html[data-nori-theme="light"] {
   color: var(--workspace-text);
   background: var(--workspace-bg);
 }
-.fos-app:has(.works-view) :is(.fos-titlebar, .fos-header, .fos-sidebar, .fos-user-card) { background: var(--workspace-surface); border-color: var(--workspace-border); box-shadow: none; }
-.fos-app:has(.works-view) .fos-header { min-height: 54px; }
-.fos-app:has(.works-view) :is(.fos-logo-text .a, .fos-logo-text .b, .fos-titlebar-title) { color: var(--workspace-text); background: none; -webkit-text-fill-color: currentColor; }
-.fos-app:has(.works-view) :is(.fos-titlebar-refresh, .fos-user-logout, .fos-user-role) { color: var(--workspace-muted); }
-.fos-app:has(.works-view) .fos-nav-item { border-radius: 7px; color: var(--workspace-muted); }
-.fos-app:has(.works-view) .fos-sidebar .fos-nav-item .fos-nav-icon { background: var(--workspace-control); border-color: var(--workspace-border); color: var(--workspace-muted); box-shadow: none; }
-.fos-app:has(.works-view) .fos-sidebar .fos-nav-item .fos-nav-icon svg,
-.fos-app:has(.works-view) .fos-sidebar .fos-nav-item > svg { color: inherit; }
-.fos-app:has(.works-view) .fos-nav-item:hover { color: var(--workspace-text); background: var(--workspace-control); }
-html[data-nori-theme] .fos-app:has(.works-view) .fos-sidebar .fos-nav-item.active {
+.fos-app.fos-workspace-shell :is(.fos-titlebar, .fos-header, .fos-sidebar, .fos-user-card) { background: var(--workspace-surface); border-color: var(--workspace-border); box-shadow: none; }
+.fos-app.fos-workspace-shell .fos-header { min-height: 54px; }
+.fos-app.fos-workspace-shell :is(.fos-logo-text .a, .fos-logo-text .b, .fos-titlebar-title) { color: var(--workspace-text); background: none; -webkit-text-fill-color: currentColor; }
+.fos-app.fos-workspace-shell :is(.fos-titlebar-refresh, .fos-user-logout, .fos-user-role) { color: var(--workspace-muted); }
+.fos-app.fos-workspace-shell .fos-nav-item { border-radius: 7px; color: var(--workspace-muted); }
+.fos-app.fos-workspace-shell .fos-sidebar .fos-nav-item .fos-nav-icon { background: var(--workspace-control); border-color: var(--workspace-border); color: var(--workspace-muted); box-shadow: none; }
+.fos-app.fos-workspace-shell .fos-sidebar .fos-nav-item .fos-nav-icon svg,
+.fos-app.fos-workspace-shell .fos-sidebar .fos-nav-item > svg { color: inherit; }
+.fos-app.fos-workspace-shell .fos-nav-item:hover { color: var(--workspace-text); background: var(--workspace-control); }
+html[data-nori-theme] .fos-app.fos-workspace-shell .fos-sidebar .fos-nav-item.active {
   border-color: transparent;
   color: var(--workspace-text);
   background: color-mix(in srgb, var(--workspace-selected) 76%, var(--workspace-surface));
   box-shadow: none;
   font-weight: 650;
 }
-html[data-nori-theme] .fos-app:has(.works-view) .fos-sidebar .fos-nav-item.active .fos-nav-icon {
+html[data-nori-theme] .fos-app.fos-workspace-shell .fos-sidebar .fos-nav-item.active .fos-nav-icon {
   border-color: transparent;
   color: currentColor;
   background: transparent;
   box-shadow: none;
 }
-.fos-app:has(.works-view) :is(.nori-theme-toggle, .fos-credits) { border-radius: 8px; border-color: var(--workspace-border); background: var(--workspace-control); color: var(--workspace-text); box-shadow: none; }
-.fos-app:has(.works-view) .nori-theme-toggle {
+.fos-app.fos-workspace-shell :is(.nori-theme-toggle, .fos-credits) { border-radius: 8px; border-color: var(--workspace-border); background: var(--workspace-control); color: var(--workspace-text); box-shadow: none; }
+.fos-app.fos-workspace-shell .nori-theme-toggle {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -84,7 +90,7 @@ html[data-nori-theme] .fos-app:has(.works-view) .fos-sidebar .fos-nav-item.activ
   padding: 3px;
   border: 1px solid var(--workspace-border);
 }
-.fos-app:has(.works-view) .nori-theme-toggle-btn {
+.fos-app.fos-workspace-shell .nori-theme-toggle-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -97,9 +103,9 @@ html[data-nori-theme] .fos-app:has(.works-view) .fos-sidebar .fos-nav-item.activ
   white-space: nowrap;
 }
 @media (max-width: 639px) {
-  .fos-app:has(.works-view) .nori-theme-toggle-label { display: none; }
+  .fos-app.fos-workspace-shell .nori-theme-toggle-label { display: none; }
 }
-.fos-app:has(.works-view) .nori-theme-toggle-btn[aria-pressed="true"] { background: var(--workspace-selected); color: var(--workspace-text); }
+.fos-app.fos-workspace-shell .nori-theme-toggle-btn[aria-pressed="true"] { background: var(--workspace-selected); color: var(--workspace-text); }
 
 .fos-app .works-view { padding: 18px clamp(12px, 2.1vw, 26px) 44px; }
 .works-view .works-view-header { gap: 12px; margin-bottom: 15px; }
@@ -135,13 +141,115 @@ html[data-nori-theme] .fos-app:has(.works-view) .fos-sidebar .fos-nav-item.activ
 .works-view .works-project-footer { border-color: var(--workspace-border); }
 .works-view .works-project-canvas-entry { color: var(--workspace-accent); }
 .works-view .works-highlight { background: var(--workspace-selected); color: var(--workspace-text); }
-.fos-app:has(.works-view) :is(.works-dialog, .works-recycle-item, .works-state-card), .works-project-popover.fos-viewport-theme { border-color: var(--workspace-border); border-radius: 9px; background: var(--workspace-surface); color: var(--workspace-text); box-shadow: none; }
+.fos-app.fos-workspace-shell :is(.works-dialog, .works-recycle-item, .works-state-card), .works-project-popover.fos-viewport-theme { border-color: var(--workspace-border); border-radius: 9px; background: var(--workspace-surface); color: var(--workspace-text); box-shadow: none; }
 .works-project-popover.fos-viewport-theme .fos-menu-item { color: var(--workspace-text); }
 .works-project-popover.fos-viewport-theme .fos-menu-item:hover { background: var(--workspace-selected); }
 .works-project-popover.fos-viewport-theme .works-menu-danger { color: var(--workspace-danger); }
-.fos-app:has(.works-view) :is(.fos-nav-item, .works-view button, .works-project-main):focus-visible { outline: 2px solid var(--workspace-focus); outline-offset: 2px; }
+.fos-app.fos-workspace-shell :is(.fos-nav-item, .works-view button, .works-project-main):focus-visible { outline: 2px solid var(--workspace-focus); outline-offset: 2px; }
 @media (max-width: 760px) {
   .works-view .works-panel-header { align-items: flex-start; flex-wrap: wrap; }
   .works-view .works-panel-tools { max-width: 100%; flex-wrap: wrap; }
   .works-view .works-project-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 162px), 1fr)); }
+}
+
+.fos-workspace-shell :is(.fos-btn, .fos-input, .fos-textarea) { border-radius: 7px; }
+.fos-workspace-shell .fos-btn-primary { background: var(--workspace-accent); color: var(--workspace-accent-ink); box-shadow: none; }
+.fos-workspace-shell .fos-btn-primary:not(:disabled):hover { background: var(--fos-gradient-cta-hover); }
+.fos-workspace-shell :is(.fos-input, .fos-textarea, .fos-material-search) { color: var(--workspace-text); border-color: var(--workspace-border); background: var(--workspace-inset); }
+.fos-workspace-shell :is(.fos-input, .fos-textarea, .fos-material-search input)::placeholder { color: var(--workspace-muted); }
+.fos-workspace-shell :is(.fos-stat-tile, .fos-dialog, .workspace-account-table, .fos-accounts-card, .workspace-material-card, .fal-asset-card) {
+  color: var(--workspace-text);
+  background: var(--workspace-surface);
+  border-color: var(--workspace-border);
+  border-radius: 9px;
+  box-shadow: none;
+}
+.fos-workspace-shell .fos-stat-tile strong { color: var(--workspace-accent); }
+.fos-workspace-shell :is(.fml-tree, .fal-tree, .fml-header, .fml-tabs, .fml-filters, .fal-toolbar, .fos-toolbox-header) {
+  color: var(--workspace-text);
+  background: var(--workspace-surface);
+  border-color: var(--workspace-border);
+}
+.fos-workspace-shell :is([role="tab"])[aria-selected="true"], .fos-workspace-shell .fa-tab.is-active {
+  background: var(--workspace-selected);
+  color: var(--workspace-accent);
+  box-shadow: none;
+}
+.fos-workspace-shell { --nori-asset-tab-active-bg: var(--workspace-selected); --nori-asset-tab-active-text: var(--workspace-accent); }
+
+.fos-workspace-shell .fa-tabs {
+  align-self: flex-start;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  height: auto;
+  max-width: calc(100% - 48px);
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--workspace-border);
+  border-radius: 9px;
+  background: var(--workspace-surface);
+}
+.fos-workspace-shell .fa-tabs .fa-tab {
+  flex: none;
+  height: 32px;
+  gap: 5px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.fos-workspace-shell .fa-tab.is-active::after { content: none; }
+.fos-workspace-shell .fa-tab-count {
+  background: var(--workspace-control);
+  color: var(--workspace-text);
+  font-variant-numeric: tabular-nums;
+}
+.fos-workspace-shell .fa-tab-count.is-review { background: var(--fos-warning-soft); color: var(--fos-warning); }
+
+.fos-workspace-shell :is(.fos-btn, .fos-input, .fos-textarea, [role="tab"]):focus-visible { outline: 2px solid var(--workspace-focus); outline-offset: 2px; }
+
+.fos-workspace-shell .team-management-tabs {
+  flex-wrap: wrap;
+  max-width: 100%;
+  gap: 4px;
+  padding: 4px;
+  border-color: var(--workspace-border);
+  border-radius: 9px;
+  background: var(--workspace-surface);
+}
+.fos-workspace-shell .team-management-tabs .fos-seg-opt {
+  display: inline-flex;
+  min-height: 32px;
+  height: auto;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 10px;
+  color: var(--workspace-muted);
+  line-height: 1.35;
+  text-align: center;
+  white-space: nowrap;
+}
+.fos-workspace-shell .team-management-tabs .fos-seg-opt:hover { color: var(--workspace-text); background: var(--workspace-control); }
+.fos-workspace-shell .team-management-tabs .fos-seg-opt[aria-current="page"] { color: var(--workspace-accent); background: var(--workspace-selected); }
+.fos-workspace-shell .team-management-tabs .fos-seg-opt:focus-visible { outline: 2px solid var(--workspace-focus); outline-offset: 1px; }
+
+.fal-tree { gap: 4px; }
+.fal-tree-row {
+  border-radius: 7px;
+  color: var(--workspace-text);
+  font-weight: 500;
+}
+.fal-tree-row:hover, .fal-tree-row[data-active-source="true"] { background: var(--workspace-control); }
+.fal-tree-row[data-active-source="true"] { font-weight: 600; }
+.fal-tree-row[aria-current="page"] {
+  background: var(--workspace-selected);
+  color: var(--workspace-accent);
+  font-weight: 650;
+}
+.fal-tree-row:focus-visible { outline: 2px solid var(--workspace-focus); outline-offset: -2px; }
+
+.fos-workspace-shell .fos-accounts-card .fos-accounts-sticky-col {
+  background: var(--workspace-surface);
+  border-color: var(--workspace-border);
+  box-shadow: none;
 }

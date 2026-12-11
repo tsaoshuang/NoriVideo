@@ -126,10 +126,10 @@ export function DailyUsageCell({ usage }: { usage?: DailyUsagePayload | null }) 
 
 export function AccountCapabilitiesNotice() {
   return (
-    <section className="mb-5 overflow-hidden rounded-[12px] border border-white/[.07] bg-[rgb(var(--nori-bg-2))]">
+    <section className="mb-5 overflow-hidden rounded-[9px] border border-white/[.07] bg-[rgb(var(--nori-bg-2))]">
       <div className="px-5 py-4">
-        <h2 className="text-[13px] font-bold text-white">统一创作能力</h2>
-        <p className="mt-1 text-[10px] leading-5 text-white/45">子账号均可使用剧本、资产、分镜、工具箱和无限画布。管理员仅管理账号、额度和项目组长身份；项目访问范围由项目成员关系决定。</p>
+        <h2 className="text-[13px] font-bold text-[var(--fos-text-1)]">统一创作能力</h2>
+        <p className="mt-1 text-[10px] leading-5 text-[var(--fos-text-3)]">子账号均可使用剧本、资产、分镜、工具箱和无限画布。管理员仅管理账号、额度和项目组长身份；项目访问范围由项目成员关系决定。</p>
       </div>
     </section>
   )

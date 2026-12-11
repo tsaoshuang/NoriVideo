@@ -366,7 +366,7 @@ export const CanvasChrome = React.memo(function CanvasChrome({
             <div className="nori-canvas-theme-setting">
               <span>外观</span>
               <div className="nori-canvas-theme-switch" role="group" aria-label="画布外观">
-                {CANVAS_THEMES.map(({ value, label }) => <button type="button" key={value} title={label} aria-label={label} aria-pressed={preference === value} onClick={() => setPreference(value)}><CanvasThemeIcon theme={value} /></button>)}
+                {CANVAS_THEMES.map(({ value, label }) => <button type="button" key={value} title={label} aria-label={label} aria-pressed={preference === value} onClick={(event) => setPreference(value, event)}><CanvasThemeIcon theme={value} /></button>)}
               </div>
             </div>
           </ViewportPopover>

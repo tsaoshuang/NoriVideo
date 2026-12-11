@@ -2134,7 +2134,7 @@ export function CanvasStudio3DDialog({
     <>
       <div
         ref={dialogRef}
-        className={'nori-canvas-studio-dialog nori-force-dark' + (fullscreen ? ' is-fullscreen' : '') + (!studioDocumentReady || studioConflict || closing ? ' is-document-blocked' : '')}
+        className={'nori-canvas-studio-dialog fos-viewport-theme' + (fullscreen ? ' is-fullscreen' : '') + (!studioDocumentReady || studioConflict || closing ? ' is-document-blocked' : '')}
         role="dialog"
         aria-modal="true"
         aria-label="3D 导演台"
@@ -2283,7 +2283,7 @@ export function CanvasStudio3DDialog({
             {message ? <div className="nori-canvas-studio-message">{message}</div> : null}
 
             <div className="nori-canvas-studio-dock-shell" onPointerDown={(event) => event.stopPropagation()}>
-              {dockMenu === 'add' ? <ViewportPopover anchorRef={addMenuRef} onClose={() => setDockMenu(null)} preferredSide="above" width={260} maxHeight={440} className="nori-canvas-studio-dock-menu is-add" role="menu" aria-label="添加对象">
+              {dockMenu === 'add' ? <ViewportPopover anchorRef={addMenuRef} onClose={() => setDockMenu(null)} preferredSide="above" width={260} maxHeight={440} className="nori-canvas-studio-dock-menu fos-viewport-theme is-add" role="menu" aria-label="添加对象">
                 <button type="button" onClick={() => modelInputRef.current?.click()}><Upload />本地上传</button>
                 <button type="button" onClick={() => { setPickerType('model3d'); setDockMenu(null) }}><Box />素材库选择</button>
                 {MANNEQUIN_VARIANTS.map((variant) => <button type="button" key={variant.value} onClick={() => {
@@ -2318,17 +2318,17 @@ export function CanvasStudio3DDialog({
                 </div>
               </ViewportPopover> : null}
 
-              {dockMenu === 'panorama' ? <ViewportPopover anchorRef={panoramaMenuRef} onClose={() => setDockMenu(null)} preferredSide="above" width={220} className="nori-canvas-studio-dock-menu is-panorama" role="menu" aria-label="720 全景">
+              {dockMenu === 'panorama' ? <ViewportPopover anchorRef={panoramaMenuRef} onClose={() => setDockMenu(null)} preferredSide="above" width={220} className="nori-canvas-studio-dock-menu fos-viewport-theme is-panorama" role="menu" aria-label="720 全景">
                 <button type="button" onClick={() => panoramaInputRef.current?.click()}><Upload />本地上传</button>
                 <button type="button" onClick={() => { setPickerType('image'); setDockMenu(null) }}><ImageIcon />素材库选择</button>
               </ViewportPopover> : null}
 
-              {dockMenu === 'camera' ? <ViewportPopover anchorRef={cameraMenuRef} onClose={() => setDockMenu(null)} preferredSide="above" width={330} className="nori-canvas-studio-dock-menu is-camera-presets" role="menu" aria-label="添加机位预设">
+              {dockMenu === 'camera' ? <ViewportPopover anchorRef={cameraMenuRef} onClose={() => setDockMenu(null)} preferredSide="above" width={330} className="nori-canvas-studio-dock-menu fos-viewport-theme is-camera-presets" role="menu" aria-label="添加机位预设">
                 <button type="button" className="is-current" onClick={() => { addCamera(); setDockMenu(null) }}><Camera />当前视角</button>
                 {CAMERA_PRESETS.map((preset) => <button type="button" key={preset.name} onClick={() => { addCamera(preset); setDockMenu(null) }}>{preset.name}</button>)}
               </ViewportPopover> : null}
 
-              {dockMenu === 'ratio' ? <ViewportPopover anchorRef={ratioMenuRef} onClose={() => setDockMenu(null)} preferredSide="above" width={180} className="nori-canvas-studio-dock-menu is-ratio" role="menu" aria-label="截图比例">
+              {dockMenu === 'ratio' ? <ViewportPopover anchorRef={ratioMenuRef} onClose={() => setDockMenu(null)} preferredSide="above" width={180} className="nori-canvas-studio-dock-menu fos-viewport-theme is-ratio" role="menu" aria-label="截图比例">
                 {CAPTURE_RATIOS.map((ratio) => <button type="button" key={ratio} className={studio.screenshotAspectRatio === ratio ? 'is-active' : ''} onClick={() => {
                   commit((current) => ({ ...current, screenshotAspectRatio: ratio }))
                   setDockMenu(null)
