@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react'
 import { Link } from '@/i18n/navigation'
+import { NoriBrandMark } from '@/components/brand/NoriBrandMark'
 import { AppIcon, type AppIconName } from '@/components/ui/icons'
 import { useFosCanvasShell } from '@/components/frameos/FosCanvasShellContext'
 import type { Canvas, CanvasProjectOption, CanvasStoryNavigation } from '../types'
@@ -10,7 +11,18 @@ import { chapterHref } from '@/lib/interactive/routes'
 import { ViewportPopover } from '@/components/ui/viewport-popover'
 import { useNoriTheme } from '@/lib/theme/useNoriTheme'
 
-const THEME_LABELS = { dark: '深色', light: '日间', system: '跟随系统' } as const
+const CANVAS_THEMES = [
+  { value: 'light', label: '日间' },
+  { value: 'dark', label: '深色' },
+  { value: 'system', label: '跟随系统' },
+] as const
+
+function CanvasThemeIcon({ theme }: { theme: typeof CANVAS_THEMES[number]['value'] }) {
+  if (theme === 'system') return <AppIcon name="monitor" aria-hidden="true" />
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {theme === 'light' ? <><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4" /></> : <path d="M20.9 13.3A9 9 0 0 1 10.7 3.1 9 9 0 1 0 20.9 13.3Z" />}
+  </svg>
+}
 
 export type CanvasSaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'conflict' | 'error' | 'offline' | 'recovery'
 
@@ -182,6 +194,7 @@ export const CanvasChrome = React.memo(function CanvasChrome({
           title={story ? '返回影游总览' : activeWorkId ? `返回项目：${activeWorkName}` : '返回我的项目'}
           data-testid="canvas-parent-back"
         ><AppIcon name="chevronLeft" /></Link>
+        {!story ? <span className="canvas-workspace-brand"><NoriBrandMark size={23} alt="" /><b>LanmiaoTV</b></span> : null}
         {canvasShell.enabled && !canvasShell.sidebarCollapsed ? (
             <button
               type="button"
@@ -343,13 +356,18 @@ export const CanvasChrome = React.memo(function CanvasChrome({
               </div>
             )}
             <div className="nori-canvas-dropdown-utilities">
-              <button type="button" data-testid="canvas-theme-cycle" title="切换深色、日间或跟随系统" aria-label={`外观：${THEME_LABELS[preference]}`} onClick={() => setPreference(preference === 'dark' ? 'light' : preference === 'light' ? 'system' : 'dark')}><AppIcon name="settingsHex" /><span>外观</span><small>{THEME_LABELS[preference]}</small></button>
               <button type="button" className="nori-canvas-project-assets-button" title={readOnly ? '当前账号只有查看权限' : '打开作品资产'} disabled={readOnly} onClick={() => { onOpenProjectAssets(); setMenu(null) }}><AppIcon name="folderOpen" /><span>作品资产</span></button>
               <button type="button" className="nori-canvas-sync-button" title={canSyncProduction ? '同步作品剧本、分镜、图片和视频到当前画布' : '当前账号只有查看权限'} disabled={!canSyncProduction || syncingProduction} onClick={() => { onSyncProduction(); setMenu(null) }}>
                 <AppIcon name="refresh" className={syncingProduction ? 'animate-spin' : ''} /><span>{syncingProduction ? '同步中' : '同步作品'}</span>
               </button>
               <button type="button" className="nori-canvas-history-button" title="历史版本" onClick={() => { onOpenRevisions(); setMenu(null) }}><AppIcon name="history" /><span>历史</span></button>
               {readOnly ? <span className="nori-canvas-readonly-state" title="当前账号只有查看权限"><AppIcon name="lock" /><span>只读</span></span> : <SaveStatus state={saveState} onRetry={onRetrySave} />}
+            </div>
+            <div className="nori-canvas-theme-setting">
+              <span>外观</span>
+              <div className="nori-canvas-theme-switch" role="group" aria-label="画布外观">
+                {CANVAS_THEMES.map(({ value, label }) => <button type="button" key={value} title={label} aria-label={label} aria-pressed={preference === value} onClick={() => setPreference(value)}><CanvasThemeIcon theme={value} /></button>)}
+              </div>
             </div>
           </ViewportPopover>
         ) : null}

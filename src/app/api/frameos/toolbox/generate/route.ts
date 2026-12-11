@@ -821,6 +821,7 @@ async function executeToolboxGeneration(
       title: material.title?.trim() || '未命名素材',
       type: material.type,
       role: referenceRoleByMaterialId.get(material.id) || 'REF',
+      ...(type === 'video' ? { url: material.storageKey || material.resultUrl || null } : {}),
       ...(material.type === 'video' || material.type === 'audio'
         ? { durationSeconds: readMediaDurationSeconds(material.metadata) }
         : {}),

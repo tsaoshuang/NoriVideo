@@ -789,7 +789,7 @@ try {
   await comparison.locator('.nori-story-bar').waitFor()
   await comparisonGenerator.locator('textarea[role="combobox"]').fill('雨停之后，角色转身看向镜头')
   const comparisonSubmission = comparison.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/generate'))
-  await comparisonGenerator.getByRole('button', { name: '生成', exact: true }).click()
+  await comparisonGenerator.getByRole('button', { name: '生成对照', exact: true }).click()
   const comparisonRequest = (await comparisonSubmission).postDataJSON()
   await comparison.waitForFunction(() => document.querySelectorAll('.react-flow__node').length === 22)
   assert.notEqual(comparisonRequest.nodeId, 'gen-1')
@@ -1833,7 +1833,7 @@ try {
   for (const viewport of [{ width: 1024, height: 600 }, { width: 768, height: 480 }, { width: 390, height: 700 }]) {
     for (const kind of ['history', 'revisions', 'asset', 'workflow', 'management', 'image-edit', 'image-grid', 'image-focus', 'image-upscale', 'video-upscale', 'video-subtitles', 'image-preview', 'video-preview', 'video-preview-readonly', 'model3d', 'studio', 'panorama']) {
       const page = await open(viewport, `?view=dialogs&kind=${kind}`)
-      const panel = page.locator('.nori-canvas-dialog, .nori-canvas-media-preview, .nori-canvas-studio-dialog, .nori-canvas-panorama-dialog').first()
+      const panel = page.locator('.nori-canvas-dialog, .nori-canvas-history-dialog, .nori-canvas-media-preview, .nori-canvas-studio-dialog, .nori-canvas-panorama-dialog').first()
       await panel.waitFor()
       await bounded(panel, `${kind} modal`)
       assert.equal(await panel.evaluate((el) => el.scrollWidth > el.clientWidth + 2), false, `${kind}: no horizontal content clipping`)
@@ -1845,7 +1845,7 @@ try {
         assert.equal(await panel.getByRole('button', { name: '标记关键帧', exact: true }).isDisabled(), true, 'Read-only preview must not add keyframe markers')
       }
       if (kind === 'history') {
-        const text = panel.locator('.nori-canvas-history-prompt p').first()
+        const text = panel.locator('.canvas-history-prompt').first()
         assert.equal(await text.evaluate((el) => el.scrollHeight > el.clientHeight + 1), false, 'History prompt must not be line-clamped')
       }
       if (kind === 'studio') {
