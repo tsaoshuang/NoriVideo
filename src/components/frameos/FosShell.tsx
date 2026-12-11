@@ -17,6 +17,7 @@ import { FosCanvasShellContext } from './FosCanvasShellContext'
 import { FosSidebarResizer } from './FosSidebarResizer'
 import { useFosSidebarResize } from './useFosSidebarResize'
 import { NoriBrandMark } from '@/components/brand/NoriBrandMark'
+import { NoriThemeToggle } from '@/components/theme/NoriThemeToggle'
 
 export type FosNavKey =
   | 'projects'
@@ -199,7 +200,7 @@ function BalancePill({ points, dailyUsage, isMember, pointMode, creditAvailable 
   )
 }
 
-export function FosHeader({ canvasMode = false }: { canvasMode?: boolean }) {
+export function FosHeader({ canvasMode = false, showThemeToggle = false }: { canvasMode?: boolean; showThemeToggle?: boolean }) {
   const { data: session } = useSession()
   const { points, dailyUsage, isMember, pointMode, creditAvailable } = useAccountBalance()
   const role = session?.user?.role
@@ -222,6 +223,7 @@ export function FosHeader({ canvasMode = false }: { canvasMode?: boolean }) {
             {roleLabel}
           </span>
         ) : null}
+        {showThemeToggle ? <NoriThemeToggle /> : null}
         <BalancePill points={points} dailyUsage={dailyUsage} isMember={isMember} pointMode={pointMode} creditAvailable={creditAvailable} />
       </div>
     </div>
@@ -231,7 +233,7 @@ export function FosHeader({ canvasMode = false }: { canvasMode?: boolean }) {
 function NavLink({ item, active, count }: { item: NavItem; active: boolean; count?: number }) {
   const attention = typeof count === 'number' && count > 0 ? count : 0
   return (
-    <Link href={{ pathname: item.href }} className={`fos-nav-item${active ? ' active' : ''}`} data-nav={item.key}>
+    <Link href={{ pathname: item.href }} className={`fos-nav-item${active ? ' active' : ''}`} data-nav={item.key} aria-current={active ? 'page' : undefined}>
       <span className="fos-nav-icon"><AppIcon name={item.icon} /></span>
       <span className="min-w-0 truncate">
         {item.label}
@@ -618,11 +620,11 @@ export function FosShell({
   return (
     <FosCanvasShellContext.Provider value={canvasShellState}>
       <div
-        className={`fos-app${canvasShell ? ` is-canvas-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : 'is-sidebar-expanded'}` : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}`}
+        className={`fos-app${canvasShell ? '' : ' fos-workspace-shell'}${canvasShell ? ` is-canvas-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : 'is-sidebar-expanded'}` : ''}${sidebarResizing ? ' is-sidebar-resizing' : ''}`}
         style={{ '--fos-sidebar-width': `${sidebarWidth}px` } as CSSProperties}
       >
         <FosTitlebar title={titlebarTitle} />
-        <FosHeader canvasMode={canvasShell} />
+        <FosHeader canvasMode={canvasShell} showThemeToggle={!canvasShell} />
         <div className="fos-content">
           {hideSidebar ? null : (
             <Sidebar

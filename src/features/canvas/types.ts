@@ -88,6 +88,7 @@ export type CanvasNodeHistoryV1 = {
   kind: 'history-v1'
   detailVersion: string
   items: CanvasHistorySummaryItemV1[]
+  total?: number
   nextCursor: string | null
 }
 

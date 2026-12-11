@@ -296,10 +296,11 @@ function TreeRow({
       type="button"
       onClick={onClick}
       aria-label={path || label}
-      aria-current={active ? 'page' : undefined}
+      aria-current={active && depth > 0 ? 'page' : undefined}
+      data-active-source={active && depth === 0 ? 'true' : undefined}
       title={path || label}
-      className="flex w-full items-center gap-2 rounded-[8px] py-2 pr-3 text-left text-[13px]"
-      style={{ paddingLeft: 12 + depth * 16, background: active ? 'var(--fos-primary-soft)' : 'transparent', color: active ? 'var(--fos-primary-text)' : 'var(--fos-text-2)', fontWeight: active ? 700 : 500 }}
+      className="fal-tree-row flex w-full flex-none items-center gap-2 py-2 pr-3 text-left text-[13px]"
+      style={{ paddingLeft: 12 + depth * 16 }}
     >
       {caret ? <AppIcon name="chevronDown" className="h-3 w-3 shrink-0 text-[var(--fos-text-4)]" /> : <span className="w-3 shrink-0" />}
       {icon ? <AppIcon name={icon as never} className="h-4 w-4 shrink-0" /> : null}

@@ -9,7 +9,7 @@ export function TeamManagementTabs({ active }: { active: 'members' | 'activity' 
     { key: 'ledger' as const, label: '算力账本', href: '/account-management/ledger' },
   ]
   return (
-    <nav className="fos-seg mb-5" aria-label="团队管理标签" data-testid="team-management-tabs">
+    <nav className="fos-seg team-management-tabs mb-5" aria-label="团队管理标签" data-testid="team-management-tabs">
       {tabs.map((tab) => (
         <Link
           key={tab.key}
@@ -17,7 +17,7 @@ export function TeamManagementTabs({ active }: { active: 'members' | 'activity' 
           className={`fos-seg-opt${active === tab.key ? ' active' : ''}`}
           aria-current={active === tab.key ? 'page' : undefined}
         >
-          {tab.label}
+          <span>{tab.label}</span>
         </Link>
       ))}
     </nav>

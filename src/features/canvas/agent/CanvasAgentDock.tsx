@@ -8,19 +8,24 @@ import './canvas-agent.css'
 
 const Panel = lazy(() => import('./CanvasAgentPanel'))
 
-export const CanvasAgentDock = memo(function CanvasAgentDock({ bridge, title, open, onOpenChange, feedback }: {
+export function CanvasAgentLauncher({ onOpen }: { onOpen: () => void }) {
+  return <button type="button" className="nori-canvas-agent-launcher" onClick={onOpen} aria-label="打开喵导" title="喵导 · 画布助手（⌘J）">
+    <AppIcon name="sparkles" />喵导 <kbd>⌘J</kbd>
+  </button>
+}
+
+export const CanvasAgentDock = memo(function CanvasAgentDock({ bridge, title, open, onOpenChange, feedback, showLauncher = true }: {
   bridge: CanvasAgentBridge
   title: string
   open: boolean
   onOpenChange(open: boolean): void
   feedback: AgentFeedbackStore
+  showLauncher?: boolean
 }) {
   const [activated, setActivated] = useState(open)
   useEffect(() => { if (open) setActivated(true) }, [open])
   return <>
-    {!open && <button type="button" className="nori-canvas-agent-launcher" onClick={() => onOpenChange(true)} aria-label="打开喵导" title="喵导 · 画布助手（⌘J）">
-      <AppIcon name="sparkles" />喵导 <kbd>⌘J</kbd>
-    </button>}
+    {!open && showLauncher && <CanvasAgentLauncher onOpen={() => onOpenChange(true)} />}
     {(open || activated) && <Suspense fallback={open ? <aside className="nori-canvas-agent-panel" aria-label="喵导">正在加载喵导…</aside> : null}>
       <Panel bridge={bridge} title={title} open={open} feedback={feedback} onClose={() => onOpenChange(false)} />
     </Suspense>}
