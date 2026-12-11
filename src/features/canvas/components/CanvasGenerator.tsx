@@ -109,13 +109,11 @@ import {
 } from '@/lib/canvas/generation-input-schema'
 import { buildCanvasGenerateRequest, buildQuoteParams, canvasProviderResolution, compatibleIncomingReferences, mediaTypeForReference, modelOptions, nodeKind, normalizeStoryboardCount, orderedReferenceSummaries, referenceSummary, STORYBOARD_COUNTS, usesCanvasProviderDefaultResolution, type CanvasGenerateRequest as CoreCanvasGenerateRequest, type CanvasGenerationModelOption as ModelOption, type CanvasGenerationServiceConfig as GenerationConfig } from '../generation/generate-request-core'
 export { quoteInputVideoSeconds, estimateTtsSeconds } from '../generation/generate-request-core'
-import { shouldCreateVideoComparison } from '../video-comparison'
 import type { CanvasFlowNode } from '../editor-types'
 import type { CanvasGenerationConfig, CanvasGenerationReferenceSummary, CanvasNodeData, CanvasOmniReferenceTaskType } from '../types'
 
 export type CanvasGenerateRequest = CoreCanvasGenerateRequest & {
   omniReferenceTaskType?: CanvasOmniReferenceTaskType
-  createComparison?: boolean
 }
 
 const OMNI_REFERENCE_TASK_MODES = [
@@ -150,6 +148,7 @@ import {
 import { describeUnknownPromptMentions, unknownPromptMentionMessage } from '@/lib/prompt-mentions'
 import { matchCanvasPromptAssets } from './canvas-auto-match'
 
+const ArrowUp = createIcon('ArrowUp', 'M205.66,117.66a8,8,0,0,1-11.32,0L136,59.31V216a8,8,0,0,1-16,0V59.31L61.66,117.66a8,8,0,0,1-11.32-11.32l72-72a8,8,0,0,1,11.32,0l72,72A8,8,0,0,1,205.66,117.66Z')
 
 type VoiceOption = { value: string; label: string }
 type AudioMode = 'tts'
@@ -366,7 +365,6 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   referenceNodes,
   onDraftChange,
   onGenerate,
-  onOpenHistory,
   onReplace,
   onClose,
   onFocus,
@@ -396,7 +394,6 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   referenceNodes: CanvasFlowNode[]
   onDraftChange: (patch: Record<string, unknown>) => void
   onGenerate: (request: CanvasGenerateRequest) => Promise<void>
-  onOpenHistory?: () => void
   onReplace: () => void
   onClose: () => void
   onFocus: () => void
@@ -1698,7 +1695,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     return { ok: true, ids, created, names: Object.fromEntries(names) }
   }
 
-  const submit = async (createComparison = false) => {
+  const submit = async () => {
     if (!generationAllowed) { setError(generationDisabledReason || '当前账号不可生成'); return }
     const upstreamText = incomingNodes
       .filter((item) => item.type === 'text' || item.type === 'note' || item.data.mediaType === 'text')
@@ -1778,7 +1775,6 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       : undefined
     try {
       await onGenerate({
-        createComparison,
         ...buildCanvasGenerateRequest({
           nodeId: node.id,
           type,
@@ -1965,7 +1961,6 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     : type === 'video'
       ? `${isOmniVideoEditMode ? '自适应(编辑)' : aspectRatio === 'adaptive' ? '自适应' : aspectRatio} · ${superresolveTarget ? superresolveParameterSummary : resolutionLabel(selectedResolution || '默认')} · ${isOmniVideoEditMode ? '跟随原时长' : `${duration}s`}${fps !== null ? ` · ${fps}FPS` : ''}`
       : ''
-  const submitDisabled = !generationAllowed || submitting || Boolean(superresolveResolutionError) || availableModels.length === 0 || currentModel?.raw?.available === false || imageEditModelUnavailable || (type === 'audio' && audioMode === 'tts' && !audioVoice)
   const editor = (
     <aside ref={panelRef} className={`nori-canvas-generator${fullscreen ? ' is-fullscreen' : viewportLayerTarget ? ' is-node-anchored' : ''}`} data-editor-mode={fullscreen ? 'expanded' : 'anchored'} data-canvas-editor-resized={editorSize ? 'true' : undefined} style={editorSize ? { width: fullscreen ? editorSize.width : panelWidth, height: editorSize.height } : fullscreen ? undefined : { width: panelWidth }} onPointerDown={(event) => event.stopPropagation()} onWheel={keepWheelInEditor}>
       <div className="nori-canvas-generator-scroll">
@@ -2286,7 +2281,6 @@ export const CanvasGenerator = memo(function CanvasGenerator({
         {(type === 'image' || type === 'video') ? <button ref={parameterTriggerRef} type="button" className={`nori-canvas-parameter-trigger${moreOpen ? ' is-active' : ''}`} aria-label="生成参数" aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => { setEditorModelOpen(false); setMoreOpen((value) => !value) }}><SlidersHorizontal /><span><b>生成参数</b><small>{parameterSummary}</small></span><ChevronDown /></button> : null}
         </div>
         <div className="nori-canvas-generator-submit-row">
-        {type === 'video' && onOpenHistory && Boolean(node.data.history?.length || node.data.historyCount) ? <button type="button" className="nori-canvas-compare-button" onClick={onOpenHistory}>生成历史</button> : null}
         {type === 'video' ? <label className="nori-canvas-generator-sound" title={currentModel?.raw?.supportGenerateAudio ? '默认生成有声视频，可按需关闭' : '当前模型不支持生成声音'}><input type="checkbox" checked={generateAudio} disabled={!currentModel?.raw?.supportGenerateAudio} onChange={(event) => { setGenerateAudio(changeGenerationSetting(event.target.checked)) }} /><span>生成声音</span></label> : null}
         {quotable ? (
           <span
@@ -2297,8 +2291,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
             {quoteError ? '暂无法报价' : quote ? <><span className="sr-only">预计消耗</span>{quotePoints}<span className="sr-only">积分</span></> : quoteLoading ? '…' : '—'}
           </span>
         ) : null}
-        {type === 'video' && shouldCreateVideoComparison(node) ? <button type="button" className="nori-canvas-compare-button" disabled={submitDisabled} onClick={() => void submit(true)}>生成对照</button> : null}
-        <button type="button" className="nori-canvas-generate-button" aria-busy={submitting} disabled={submitDisabled} onClick={() => void submit()} title={superresolveResolutionError || (!generationAllowed ? generationDisabledReason || '当前账号不可生成' : imageEditModelUnavailable ? '当前模型不支持蒙版重绘' : currentModel?.raw?.available === false ? currentModel.raw.unavailableReason || '服务未配置' : type === 'audio' && audioMode === 'tts' && !audioVoice ? '请先在资产库创建并选择音色' : '生成')}>{submitting ? <LoaderCircle className="animate-spin" aria-label="提交中" /> : <span>生成</span>}</button>
+        <button type="button" className="nori-canvas-generate-button" aria-busy={submitting} disabled={!generationAllowed || submitting || Boolean(superresolveResolutionError) || availableModels.length === 0 || currentModel?.raw?.available === false || imageEditModelUnavailable || (type === 'audio' && audioMode === 'tts' && !audioVoice)} onClick={() => void submit()} title={superresolveResolutionError || (!generationAllowed ? generationDisabledReason || '当前账号不可生成' : imageEditModelUnavailable ? '当前模型不支持蒙版重绘' : currentModel?.raw?.available === false ? currentModel.raw.unavailableReason || '服务未配置' : type === 'audio' && audioMode === 'tts' && !audioVoice ? '请先在资产库创建并选择音色' : '生成')}>{submitting ? <LoaderCircle className="animate-spin" /> : <ArrowUp />}<span>{submitting ? '提交中…' : '生成'}</span></button>
         </div>
       </div>
 

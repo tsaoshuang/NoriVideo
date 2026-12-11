@@ -5,10 +5,6 @@ import { useCallback, useEffect, useState } from 'react'
 export type NoriThemePreference = 'dark' | 'light' | 'system'
 export type NoriResolvedTheme = 'dark' | 'light'
 
-type ThemeSwitchOrigin = { clientX: number; clientY: number; currentTarget: HTMLElement }
-let activeThemeTransition: ViewTransition | undefined
-let themeSwitchSequence = 0
-
 export function systemTheme(): NoriResolvedTheme {
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
 }
@@ -40,45 +36,6 @@ export function useNoriTheme() {
     sync()
     return () => { observer.disconnect(); media.removeEventListener('change', change) }
   }, [])
-  const setPreference = useCallback((next: NoriThemePreference, origin?: ThemeSwitchOrigin) => {
-    const root = document.documentElement
-    const sequence = ++themeSwitchSequence
-    const nextTheme = next === 'system' ? systemTheme() : next
-    const update = () => {
-      if (sequence !== themeSwitchSequence) return
-      applyNoriTheme(next)
-      setPreferenceState(next)
-      setResolved(root.dataset.noriTheme === 'light' ? 'light' : 'dark')
-    }
-    if (!origin || !document.startViewTransition || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      activeThemeTransition?.skipTransition()
-      update()
-      return
-    }
-    if (root.dataset.noriTheme === nextTheme && !activeThemeTransition) {
-      update()
-      return
-    }
-    const rect = origin.currentTarget.getBoundingClientRect()
-    const hasPointer = origin.clientX !== 0 || origin.clientY !== 0
-    const x = hasPointer ? origin.clientX : rect.left + rect.width / 2
-    const y = hasPointer ? origin.clientY : rect.top + rect.height / 2
-    const radius = Math.ceil(Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y)))
-    activeThemeTransition?.skipTransition()
-    root.style.setProperty('--nori-theme-switch-center', `${x}px ${y}px`)
-    root.style.setProperty('--nori-theme-switch-radius', `${radius}px`)
-    root.classList.add('nori-theme-switching')
-    const transition = document.startViewTransition(update)
-    activeThemeTransition = transition
-    const cleanup = () => {
-      if (activeThemeTransition !== transition) return
-      activeThemeTransition = undefined
-      root.classList.remove('nori-theme-switching')
-      root.style.removeProperty('--nori-theme-switch-center')
-      root.style.removeProperty('--nori-theme-switch-radius')
-    }
-    void transition.ready.catch(() => undefined)
-    void transition.finished.then(cleanup, cleanup)
-  }, [])
+  const setPreference = useCallback((next: NoriThemePreference) => applyNoriTheme(next), [])
   return { preference, resolved, setPreference }
 }

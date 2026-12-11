@@ -341,8 +341,8 @@ export function FosAccountManagementClient() {
         <section className="mx-auto w-full max-w-[1180px] px-8 py-7">
           <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h1 className="text-[24px] font-bold text-[var(--fos-text-1)]">团队管理</h1>
-              <p className="mt-1 text-[12px] text-[var(--fos-text-3)]">统一创作能力，集中管理账号、项目组长、状态、密码、积分和用量。</p>
+              <h1 className="text-[24px] font-bold text-white">团队管理</h1>
+              <p className="mt-1 text-[12px] text-white/40">统一创作能力，集中管理账号、项目组长、状态、密码、积分和用量。</p>
             </div>
             <button type="button" className="fos-btn fos-btn-primary" onClick={openCreate}>
               <AppIcon name="plus" className="h-4 w-4" />添加子账号
@@ -363,7 +363,7 @@ export function FosAccountManagementClient() {
               ))),
             ] as Array<[string, string, string | number]>).map(([key, label, value]) => (
               <div key={label} style={statTileStyle(key)} className="fos-stat-tile px-5 py-4">
-                <span className="text-[12px] text-[var(--fos-text-3)]">{label}</span>
+                <span className="text-[12px] text-white/50">{label}</span>
                 <strong className="mt-2 block text-[22px] text-[var(--hue)]">{value}</strong>
               </div>
             ))}
@@ -379,54 +379,54 @@ export function FosAccountManagementClient() {
             </div>
           ) : null}
 
-          <section className="workspace-account-table overflow-hidden rounded-[9px] border border-[var(--fos-border-soft)] bg-[var(--fos-bg-2)]">
-            <div className="flex items-center justify-between border-b border-[var(--fos-border-soft)] px-5 py-4">
+          <section className="overflow-hidden rounded-[12px] border border-white/[.07] bg-[rgb(var(--nori-bg-2))]">
+            <div className="flex items-center justify-between border-b border-white/[.07] px-5 py-4">
               <div>
-                <h2 className="text-[13px] font-bold text-[var(--fos-text-1)]">{workspace?.manager.username || '当前管理账号'}的子账号</h2>
-                <p className="mt-1 text-[11px] leading-5 text-[var(--fos-text-3)]">成员点生成，积分记在成员自己的账上。“无限积分”的成员积分不够时，自动从你的账号补足差额；“分配积分”的成员只用分配给他的积分。每日额度 0 禁止生成，unlimited 不限每日用量。</p>
+                <h2 className="text-[13px] font-bold text-white">{workspace?.manager.username || '当前管理账号'}的子账号</h2>
+                <p className="mt-1 text-[11px] leading-5 text-white/45">成员点生成，积分记在成员自己的账上。“无限积分”的成员积分不够时，自动从你的账号补足差额；“分配积分”的成员只用分配给他的积分。每日额度 0 禁止生成，unlimited 不限每日用量。</p>
               </div>
               <button type="button" data-testid="bulk-allocate-open" className="fos-btn fos-btn-ghost" disabled={!selectedIds.size} onClick={openBulkAllocate}>批量分配（{selectedIds.size}）</button>
             </div>
             <div className="overflow-x-auto">
               <div className="min-w-[1660px] w-full">
-                <div className="grid grid-cols-[36px_minmax(170px,1.2fr)_120px_80px_130px_120px_130px_210px_130px_360px] gap-3 border-b border-white/[.055] px-5 py-3 text-[11px] font-semibold text-[var(--fos-text-3)] [&>*]:min-w-0">
+                <div className="grid grid-cols-[36px_minmax(170px,1.2fr)_120px_80px_130px_120px_130px_210px_130px_360px] gap-3 border-b border-white/[.055] px-5 py-3 text-[11px] font-semibold text-white/40 [&>*]:min-w-0">
                   <span><input type="checkbox" data-testid="account-select-all" aria-label="全选启用子账号" checked={subaccounts.some((account) => account.status === 'active' && selectedIds.has(account.id)) && subaccounts.filter((account) => account.status === 'active').every((account) => selectedIds.has(account.id))} onChange={() => setSelectedIds(new Set(subaccounts.filter((account) => account.status === 'active' && !selectedIds.has(account.id)).length ? subaccounts.filter((account) => account.status === 'active').map((account) => account.id) : []))} /></span><span>子账号</span><span>身份</span><span>状态</span><span>个人积分</span><span title="近 90 天管理账号为该成员承担的积分：切换前直接从管理账号扣的生成，加上切换后自动补足给该成员的积分。">近90天代付</span><span>今日额度 / 用量</span><span>模型金额</span><span>最后登录</span>
-                  <span className="sticky right-0 z-10 -my-3 flex items-center justify-end border-l border-[var(--fos-border-soft)] bg-[var(--fos-bg-2)] py-3 pl-3 text-[var(--fos-text-3)]">操作</span>
+                  <span className="sticky right-0 z-10 -my-3 flex items-center justify-end border-l border-white/[.055] bg-[rgb(var(--nori-bg-2))] py-3 pl-3 text-white/55 shadow-[-12px_0_18px_rgba(19,19,25,.92)]">操作</span>
                 </div>
                 {loading ? (
-                  <div className="px-5 py-12 text-center text-[11px] text-[var(--fos-text-3)]">正在加载子账号…</div>
+                  <div className="px-5 py-12 text-center text-[11px] text-white/30">正在加载子账号…</div>
                 ) : subaccounts.length === 0 ? (
-                  <div className="px-5 py-12 text-center text-[11px] text-[var(--fos-text-3)]">当前工作区还没有子账号</div>
+                  <div className="px-5 py-12 text-center text-[11px] text-white/25">当前工作区还没有子账号</div>
                 ) : subaccounts.map((account) => (
                     <div key={account.id} className="grid grid-cols-[36px_minmax(170px,1.2fr)_120px_80px_130px_120px_130px_210px_130px_360px] items-center gap-3 border-b border-white/[.045] px-5 py-4 last:border-b-0 [&>*]:min-w-0">
                       <input type="checkbox" data-testid={`account-select-${account.id}`} aria-label={`选择 ${account.username}`} checked={selectedIds.has(account.id)} disabled={account.status !== 'active'} title={account.status !== 'active' ? '已停用的账号不能分配' : '选择成员'} onChange={() => toggleSelected(account.id)} />
                       <div className="flex min-w-0 items-center gap-2">
                         <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--fos-primary-soft)] text-[var(--fos-primary-text)]"><AppIcon name="user" className="h-4 w-4" /></span>
-                        <span className="truncate text-[12px] font-semibold text-[var(--fos-text-1)]">{account.username}</span>
+                        <span className="truncate text-[12px] font-semibold text-white">{account.username}</span>
                       </div>
-                      <span className={`w-fit rounded-full border px-2 py-1 text-[10px] font-semibold ${account.projectLeader ? 'border-sky-400/25 bg-sky-400/[.08] text-sky-200' : 'border-white/15 bg-white/[.04] text-[var(--fos-text-3)]'}`}>{account.projectLeader ? '项目组长' : '创作成员'}</span>
-                      <span className={`flex w-fit items-center gap-1.5 text-[10px] ${account.status === 'active' ? 'text-emerald-300' : 'text-[var(--fos-text-3)]'}`}>
+                      <span className={`w-fit rounded-full border px-2 py-1 text-[10px] font-semibold ${account.projectLeader ? 'border-sky-400/25 bg-sky-400/[.08] text-sky-200' : 'border-white/15 bg-white/[.04] text-white/60'}`}>{account.projectLeader ? '项目组长' : '创作成员'}</span>
+                      <span className={`flex w-fit items-center gap-1.5 text-[10px] ${account.status === 'active' ? 'text-emerald-300' : 'text-white/35'}`}>
                         <i className={`h-1.5 w-1.5 rounded-full ${account.status === 'active' ? 'bg-emerald-400' : 'bg-white/25'}`} />
                         {account.status === 'active' ? '启用' : '停用'}
                       </span>
                       <span className="flex flex-col gap-1">
                         <Credits credits={account.credits} />
-                        <span className={`w-fit rounded-full border px-2 py-1 text-[10px] font-semibold ${account.pointMode === 'allocated' ? 'border-white/15 bg-white/[.04] text-[var(--fos-text-3)]' : 'border-emerald-400/25 bg-emerald-400/[.08] text-emerald-200'}`}>
+                        <span className={`w-fit rounded-full border px-2 py-1 text-[10px] font-semibold ${account.pointMode === 'allocated' ? 'border-white/15 bg-white/[.04] text-white/60' : 'border-emerald-400/25 bg-emerald-400/[.08] text-emerald-200'}`}>
                           {account.pointMode === 'allocated' ? '分配积分' : '无限积分'}
                         </span>
                       </span>
-                      <span className="text-[11px] text-[var(--fos-text-3)]">{formatNumber(account.managerPaid90dPoints || 0)}</span>
+                      <span className="text-[11px] text-white/60">{formatNumber(account.managerPaid90dPoints || 0)}</span>
                       <DailyUsageCell usage={account.usageToday} />
-                      <span className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] text-[var(--fos-text-3)]">
+                      <span className="grid grid-cols-2 gap-x-3 gap-y-1 text-[10px] text-white/55">
                         {(account.usage.byType || emptyModelUsageSummary().byType).map((row) => (
                           <span key={row.type}>
                             {row.label}
-                            <strong className="ml-1 text-[12px] text-[var(--fos-text-1)]">{formatUsageMoney(row.cost)}</strong>
+                            <strong className="ml-1 text-[12px] text-white">{formatUsageMoney(row.cost)}</strong>
                           </span>
                         ))}
                       </span>
-                      <span className="text-[10px] text-[var(--fos-text-3)]">{formatDate(account.lastLoginAt)}</span>
-                      <span className="sticky right-0 z-10 -my-4 flex shrink-0 items-center justify-end gap-2 border-l border-[var(--fos-border-soft)] bg-[var(--fos-bg-2)] py-4 pl-3">
+                      <span className="text-[10px] text-white/35">{formatDate(account.lastLoginAt)}</span>
+                      <span className="sticky right-0 z-10 -my-4 flex shrink-0 items-center justify-end gap-2 border-l border-white/[.055] bg-[rgb(var(--nori-bg-2))] py-4 pl-3 shadow-[-12px_0_18px_rgba(19,19,25,.92)]">
                         <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm" onClick={() => setLedgerTarget(account)}>流水</button>
                         <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm" onClick={() => openCreditOperation('allocate', account)}>分配</button>
                         <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm" disabled={account.credits.points <= 0} title="把该成员的积分收回到管理账号" onClick={() => openCreditOperation('reclaim', account)}>收回</button>

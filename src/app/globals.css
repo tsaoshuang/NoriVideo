@@ -4,7 +4,6 @@
 @import "../styles/frameos-tokens.css";
 @import "../styles/theme.css";
 @import "../styles/frameos-replica.css";
-@import "../styles/workspace-surfaces.css";
 @import "../styles/nori-auth.css";
 
 @custom-variant dark (&:is(.dark *));

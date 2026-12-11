@@ -7,7 +7,7 @@ import { confirmAction } from '@/lib/ui/feedback'
 import type { AgentGraphChange } from './agent/bridge-types'
 import { createCanvasAgentTurnController } from './agent/turn-record'
 import { useCanvasAgentBridge } from './agent/useCanvasAgentBridge'
-import { CanvasAgentDock, CanvasAgentLauncher } from './agent/CanvasAgentDock'
+import { CanvasAgentDock } from './agent/CanvasAgentDock'
 import { CanvasAgentGhostSlot } from './agent/CanvasAgentGhostSlot'
 import { createAgentFeedbackStore } from './agent/feedback-store'
 import { fitCanvasAgentBounds, followCanvasAgentNodes } from './agent/viewport'
@@ -21,7 +21,6 @@ import {
   ReactFlow,
   ReactFlowProvider,
   SelectionMode,
-  ViewportPortal,
   applyEdgeChanges,
   applyNodeChanges,
   getViewportForBounds,
@@ -39,7 +38,6 @@ import {
 import '@xyflow/react/dist/style.css'
 import './canvas.css'
 import './story/story-canvas.css'
-import './canvas-workspace.css'
 import { useNoriTheme } from '@/lib/theme/useNoriTheme'
 import { canvasThemeColors } from './theme-colors'
 
@@ -52,8 +50,7 @@ import { removeDeletedCanvasReferences, requireExistingReferenceNodeIds } from '
 import { isTextEntryTarget } from './context-menu-target'
 import { selectServerOnlyEntities } from './graph-merge'
 import { resolvePasteDecision } from './paste-target'
-import { createMaterialFlowNode, readCanvasUploadDimensions } from './material-node'
-import { canvasAlignment, CANVAS_ALIGNMENTS, snapCanvasMedia, type CanvasAlignment, type CanvasAlignmentGuide, type CanvasSnapBounds } from './canvas-alignment'
+import { createMaterialFlowNode } from './material-node'
 import { downloadFrameosMaterial } from '@/components/frameos/materials/download-material'
 import { getProjectDownloadDirectory, saveProjectDownload } from '@/lib/media/project-download-directory'
 import { buildNovelVideoExportFileName } from '@/lib/novel-promotion/video-export-name'
@@ -584,20 +581,6 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
     element.style.height = `${rect.height}px`
   }, [])
   const wrapperRef = useRef<HTMLDivElement>(null)
-  const footerRef = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    const footer = footerRef.current
-    const workspace = wrapperRef.current
-    if (mode !== 'canvas' || !footer || !workspace) return
-    const measure = () => workspace.style.setProperty('--workspace-footer-height', `${footer.offsetHeight}px`)
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(footer)
-    return () => {
-      observer.disconnect()
-      workspace.style.removeProperty('--workspace-footer-height')
-    }
-  }, [mode])
   const uploadRef = useRef<HTMLInputElement>(null)
   const replacementUploadRef = useRef<HTMLInputElement>(null)
   const replacementNodeIdRef = useRef<string | null>(null)
@@ -1717,62 +1700,6 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
     setToast(mode === 'horizontal' ? '已水平排列选中节点' : '已按连线顺序纵向整理选中节点')
   }, [animateNodeLayout, markChanged, readOnly, record])
 
-  const [alignmentGuide, setAlignmentGuide] = useState<ReturnType<typeof canvasAlignment>['guide'] | null>(null)
-  const alignmentGuideTimer = useRef<number | undefined>(undefined)
-  const [dragGuides, setDragGuides] = useState<CanvasAlignmentGuide[]>([])
-  const dragSnapRef = useRef<{
-    anchorId: string
-    size: ReturnType<typeof nodeSize>
-    targets: CanvasSnapBounds[]
-    positions: Map<string, CanvasFlowNode['position']>
-  } | null>(null)
-  const beginDragSnap = useCallback((anchor: CanvasFlowNode, dragged: CanvasFlowNode[], altKey: boolean) => {
-    window.clearTimeout(alignmentGuideTimer.current)
-    setAlignmentGuide(null)
-    setDragGuides((current) => current.length ? [] : current)
-    dragSnapRef.current = null
-    if (altKey || dragged.some((node) => node.type === 'group' || node.parentId)) return
-    const movingIds = new Set(dragged.map((node) => node.id))
-    const targets = nodesRef.current.filter((node) => !movingIds.has(node.id) && !(anchor.selected && node.selected) && !node.hidden
-      && !node.parentId && node.type !== 'group' && node.type !== 'playlist')
-    if (targets.length) dragSnapRef.current = {
-      anchorId: anchor.id,
-      size: nodeSize(anchor),
-      targets: targets.map((node) => ({ ...node.position, ...nodeSize(node) })),
-      positions: new Map(),
-    }
-  }, [])
-  const readSnappedDragNode = useCallback((node: CanvasFlowNode) => {
-    const position = dragSnapRef.current?.positions.get(node.id)
-    return position ? { ...node, position } : node
-  }, [])
-  const endDragSnap = useCallback(() => {
-    setDragGuides((current) => current.length ? [] : current)
-    const finished = dragSnapRef.current
-    // React Flow can emit the node and selection drop callbacks in the same tick.
-    queueMicrotask(() => { if (dragSnapRef.current === finished) dragSnapRef.current = null })
-  }, [])
-  useEffect(() => () => window.clearTimeout(alignmentGuideTimer.current), [])
-  const alignSelection = useCallback((alignment: CanvasAlignment) => {
-    if (writeLocked) return
-    const selected = nodesRef.current.filter((node) => node.selected && node.type !== 'group')
-    if (selected.length < 2) return
-    const { positions, guide } = canvasAlignment(selected, alignment)
-    const selectedIds = new Set(positions.keys())
-    record('对齐选中节点')
-    animateNodeLayout((current) => {
-      const moved = current.map((node) => {
-        const position = positions.get(node.id)
-        return position ? { ...node, position } : node
-      })
-      return fitCanvasGroupsToMembers(moved, canvasGroupIdsContainingMembers(current, selectedIds))
-    })
-    markChanged('对齐选中节点')
-    setAlignmentGuide(guide)
-    window.clearTimeout(alignmentGuideTimer.current)
-    alignmentGuideTimer.current = window.setTimeout(() => setAlignmentGuide(null), 1800)
-  }, [animateNodeLayout, markChanged, record, writeLocked])
-
   const nudgeSelection = useCallback((delta: { x: number; y: number }) => {
     if (readOnly) return
     const requestedIds = nodesRef.current.filter((node) => node.selected).map((node) => node.id)
@@ -2048,7 +1975,7 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
     const generationPrompt = request.type === 'video'
       ? composeCanvasVideoPrefixPrompt(styledPrompt, readCanvasVideoPrefixPrompt(nodesRef.current))
       : styledPrompt
-    const isVideoComparison = request.type === 'video' && request.createComparison === true && shouldCreateVideoComparison(target)
+    const isVideoComparison = request.type === 'video' && shouldCreateVideoComparison(target)
     const additionalNodes = request.storyboard ? request.count : request.type === 'image' ? Math.max(0, request.count - 1) : isVideoComparison ? 1 : 0
     if (!ensureNodeCapacity(additionalNodes)) throw new Error('画布节点数量已达到上限')
     if (isVideoComparison && edgesRef.current.length + edgesRef.current.filter((edge) => edge.target === target.id).length > CANVAS_EDGE_HARD_LIMIT) {
@@ -2350,8 +2277,7 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
       await restoreAuthoritativeTarget()
       throw new Error('生成服务没有返回任务')
     }
-    const draftItem = createHistoryItem(request.type === 'video' ? { ...request, prompt: generationPrompt } : request, task.assetId, task.taskId)
-    const item = request.type === 'video' ? { ...draftItem, id: `asset:${task.assetId}` } : draftItem
+    const item = createHistoryItem(request, task.assetId, task.taskId)
     setNodes((current) => current.map((node) => node.id === generationTargetId ? { ...node, data: { ...node.data, origin: 'generate', history: prependCanvasGenerationHistory(item, node.data.history), generation: { ...generation, assetId: task.assetId, taskId: task.taskId }, progress: 2, __server: { ...node.data.__server!, status: 'RUNNING', taskId: task.taskId } } } : node))
     markChanged('生成任务已提交')
     setToast(videoComparison ? '对照视频已提交，原视频和输入连线已保留' : `已提交 ${payload.tasks.length} 个生成任务`)
@@ -3137,23 +3063,9 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
   }), [duplicateNodes, flushAutosave, listPlaylistVideoSources, loadPlaylistRender, loadPlaylistReview, redo, removeNodes, runNodeAction, setTextEditing, startPlaylistRender, submitPlaylistReview, undo, updateNodeData, writeLocked])
   const editorPersistence = useMemo(() => ({ canUndo, canRedo, saveState: autosave.saveState }), [autosave.saveState, canRedo, canUndo])
 
-  const onNodesChange = useCallback((rawChanges: NodeChange<CanvasFlowNode>[]) => {
-    let changes = rawChanges
+  const onNodesChange = useCallback((changes: NodeChange<CanvasFlowNode>[]) => {
     if (productionSyncing || (readOnly && changes.some((change) => change.type !== 'select'))) return
     if (layoutAnimating && changes.some((change) => change.type === 'position' || change.type === 'dimensions')) return
-    const snap = dragSnapRef.current
-    const anchorChange = snap && changes.find((change) => change.type === 'position' && change.id === snap.anchorId)
-    if (snap && anchorChange && anchorChange.type === 'position' && anchorChange.position) {
-      const { offset, guides } = snapCanvasMedia({ ...anchorChange.position, ...snap.size }, snap.targets, viewportRef.current.zoom)
-      snap.positions.clear()
-      changes = changes.map((change) => {
-        if (change.type !== 'position' || !change.position) return change
-        const position = { x: change.position.x + offset.x, y: change.position.y + offset.y }
-        snap.positions.set(change.id, position)
-        return { ...change, position }
-      })
-      if (anchorChange.dragging) setDragGuides((current) => guides.length || current.length ? guides : current)
-    }
     // Fast path for active drag ticks: only coordinates changed; skip selection/remove/
     // dimension scans, autosave scheduling (held until drop), and content-tick bumps.
     if (isPurePositionDragChanges(changes)) {
@@ -3318,7 +3230,6 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
     beginUnmountedSelectionDrag(node)
     const dragNodes = node.selected ? nodesRef.current.filter((current) => current.selected) : [node]
     beginBatchNodeDrag(event, dragNodes)
-    beginDragSnap(node, dragNodes, event.altKey)
     const selectedNodeCount = node.selected
       ? nodesRef.current.filter((current) => current.selected && current.type !== 'group').length
       : 1
@@ -3347,26 +3258,23 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
       const memberIds = new Set(node.data.memberIds || [])
       groupDragRef.current = { id: node.id, start: { ...node.position }, members: new Map(nodesRef.current.filter((item) => memberIds.has(item.id)).map((item) => [item.id, { ...item.position }])) }
     }
-  }, [beginBatchNodeDrag, beginDragSnap, beginUnmountedSelectionDrag, expandGroupNodeIds, holdAutosave, record, writeLocked])
+  }, [beginBatchNodeDrag, beginUnmountedSelectionDrag, expandGroupNodeIds, holdAutosave, record, writeLocked])
 
   const onNodeDrag = useCallback((event: React.MouseEvent, node: CanvasFlowNode) => {
     if (writeLocked) return
     if (batchNodeDragRef.current) setBatchDropTargetId(batchTargetAtPointer(event))
     const playlistDrag = playlistNodeDragRef.current
     if (playlistDrag?.id === node.id) {
-      setPlaylistDropTargetId(findCanvasPlaylistDropTargetId(playlistDrag.playlistNodes, readSnappedDragNode(node)))
+      setPlaylistDropTargetId(findCanvasPlaylistDropTargetId(playlistDrag.playlistNodes, node))
     }
     const group = groupDragRef.current
     if (!group || group.id !== node.id) return
     const dx = node.position.x - group.start.x
     const dy = node.position.y - group.start.y
     setNodesGeometryOnly((current) => current.map((item) => group.members.has(item.id) ? { ...item, position: { x: group.members.get(item.id)!.x + dx, y: group.members.get(item.id)!.y + dy } } : item))
-  }, [batchTargetAtPointer, readSnappedDragNode, setNodesGeometryOnly, writeLocked])
+  }, [batchTargetAtPointer, setNodesGeometryOnly, writeLocked])
 
-  const onNodeDragStop = useCallback((event: React.MouseEvent, rawNode: CanvasFlowNode, rawNodes: CanvasFlowNode[]) => {
-    const draggedNode = readSnappedDragNode(rawNode)
-    const draggedNodes = rawNodes?.map(readSnappedDragNode)
-    endDragSnap()
+  const onNodeDragStop = useCallback((event: React.MouseEvent, draggedNode: CanvasFlowNode, draggedNodes: CanvasFlowNode[]) => {
     holdAutosave(false)
     setNodeDragging(false)
     const unmountedDrag = unmountedDragRef.current
@@ -3453,28 +3361,23 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
     groupDragRef.current = null
     dragRecordedRef.current = false
     markChanged('移动节点')
-  }, [endDragSnap, ensureNodeCapacity, finishBatchNodeDrag, finishUnmountedSelectionDrag, holdAutosave, markChanged, readSnappedDragNode, writeLocked])
+  }, [ensureNodeCapacity, finishBatchNodeDrag, finishUnmountedSelectionDrag, holdAutosave, markChanged, writeLocked])
 
   const onSelectionDragStart = useCallback((event: React.MouseEvent, draggedNodes: CanvasFlowNode[]) => {
     if (writeLocked) return
     holdAutosave(true)
     setNodeDragging(true)
-    if (draggedNodes[0]) {
-      beginUnmountedSelectionDrag(draggedNodes[0])
-      beginDragSnap(draggedNodes[0], draggedNodes, event.altKey)
-    }
+    if (draggedNodes[0]) beginUnmountedSelectionDrag(draggedNodes[0])
     beginBatchNodeDrag(event, draggedNodes)
     if (!dragRecordedRef.current) {
       record('移动多个节点')
       dragRecordedRef.current = true
     }
-  }, [beginBatchNodeDrag, beginDragSnap, beginUnmountedSelectionDrag, holdAutosave, record, writeLocked])
+  }, [beginBatchNodeDrag, beginUnmountedSelectionDrag, holdAutosave, record, writeLocked])
   const onSelectionDrag = useCallback((event: React.MouseEvent) => {
     if (batchNodeDragRef.current) setBatchDropTargetId(batchTargetAtPointer(event))
   }, [batchTargetAtPointer])
-  const onSelectionDragStop = useCallback((event: React.MouseEvent, rawNodes: CanvasFlowNode[]) => {
-    const draggedNodes = rawNodes.map(readSnappedDragNode)
-    endDragSnap()
+  const onSelectionDragStop = useCallback((event: React.MouseEvent, draggedNodes: CanvasFlowNode[]) => {
     holdAutosave(false)
     setNodeDragging(false)
     const unmountedDrag = unmountedDragRef.current
@@ -3496,7 +3399,7 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
     })
     dragRecordedRef.current = false
     markChanged('移动多个节点')
-  }, [endDragSnap, finishBatchNodeDrag, finishUnmountedSelectionDrag, holdAutosave, markChanged, readSnappedDragNode, writeLocked])
+  }, [finishBatchNodeDrag, finishUnmountedSelectionDrag, holdAutosave, markChanged, writeLocked])
 
   const insertMaterials = useCallback((entries: Array<{ material: FrameosMaterialItem; position: { x: number; y: number } }>) => {
     if (readOnly) return []
@@ -3727,10 +3630,7 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
     if (files.length === 0) return
     if (!ensureNodeCapacity(files.length)) return
     setToast(`正在上传 ${files.length} 个文件…`)
-    const results = await settleWithConcurrency(files, CANVAS_UPLOAD_CONCURRENCY, async (file) => {
-      const [material, dimensions] = await Promise.all([uploadMaterial(file), readCanvasUploadDimensions(file)])
-      return dimensions ? { ...material, metadata: { ...material.metadata, ...dimensions } } : material
-    })
+    const results = await settleWithConcurrency(files, CANVAS_UPLOAD_CONCURRENCY, uploadMaterial)
     const materials = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
     const failed = results.length - materials.length
     const anchor = position || centerPosition()
@@ -4260,7 +4160,7 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
     if (videoPrefixNode) updateNodeData(videoPrefixNode.id, { text: value })
   })
   const renderGenerator = () => selectedCreativeNode && wrapperRef.current
-    ? <CanvasGenerator projectId={projectId} canvasId={initialGraph.canvas.id} node={selectedCreativeNode} incomingNodes={incomingNodes} secondaryNodeIds={secondaryIncomingNodeIds} referenceNodes={stableContentNodes} viewportLayerTarget={wrapperRef.current} panelWidth={renderedGeneratorPanelWidth} onPanelWidthChange={updateGeneratorPanelWidth} onDraftChange={handleGeneratorDraftChange} onGenerate={handleGenerate} onOpenHistory={() => setHistoryNodeId(selectedCreativeNode.id)} onReplace={handleGeneratorReplace} onClose={handleGeneratorClose} onAddReferences={handleGeneratorAddReferences} onRemoveReference={handleGeneratorRemoveReference} onToggleReferenceVoice={handleGeneratorToggleReferenceVoice} onSelectLibraryMaterial={handleGeneratorSelectLibraryMaterial} onMatchPromptMaterials={writeLocked ? undefined : handleGeneratorMatchPromptMaterials} injectedReferenceNodeIds={generatorReferenceInjection.nodeId === selectedCreativeNode.id ? generatorReferenceInjection.ids : EMPTY_REFERENCE_NODE_IDS} onFocus={handleGeneratorFocus} globalStyleNodeId={globalStyleNode?.id} globalStyleSourceTitle={globalStyleNode?.data.title || '未命名文本'} globalStylePrompt={typeof globalStyleNode?.data.text === 'string' ? globalStyleNode.data.text : ''} onGlobalStylePromptChange={handleGeneratorGlobalStylePromptChange} videoPrefixNodeId={videoPrefixNode?.id} videoPrefixSourceTitle={videoPrefixNode?.data.title || '未命名文本'} videoPrefixPrompt={typeof videoPrefixNode?.data.text === 'string' ? videoPrefixNode.data.text : ''} onVideoPrefixPromptChange={handleGeneratorVideoPrefixPromptChange} />
+    ? <CanvasGenerator projectId={projectId} canvasId={initialGraph.canvas.id} node={selectedCreativeNode} incomingNodes={incomingNodes} secondaryNodeIds={secondaryIncomingNodeIds} referenceNodes={stableContentNodes} viewportLayerTarget={wrapperRef.current} panelWidth={renderedGeneratorPanelWidth} onPanelWidthChange={updateGeneratorPanelWidth} onDraftChange={handleGeneratorDraftChange} onGenerate={handleGenerate} onReplace={handleGeneratorReplace} onClose={handleGeneratorClose} onAddReferences={handleGeneratorAddReferences} onRemoveReference={handleGeneratorRemoveReference} onToggleReferenceVoice={handleGeneratorToggleReferenceVoice} onSelectLibraryMaterial={handleGeneratorSelectLibraryMaterial} onMatchPromptMaterials={writeLocked ? undefined : handleGeneratorMatchPromptMaterials} injectedReferenceNodeIds={generatorReferenceInjection.nodeId === selectedCreativeNode.id ? generatorReferenceInjection.ids : EMPTY_REFERENCE_NODE_IDS} onFocus={handleGeneratorFocus} globalStyleNodeId={globalStyleNode?.id} globalStyleSourceTitle={globalStyleNode?.data.title || '未命名文本'} globalStylePrompt={typeof globalStyleNode?.data.text === 'string' ? globalStyleNode.data.text : ''} onGlobalStylePromptChange={handleGeneratorGlobalStylePromptChange} videoPrefixNodeId={videoPrefixNode?.id} videoPrefixSourceTitle={videoPrefixNode?.data.title || '未命名文本'} videoPrefixPrompt={typeof videoPrefixNode?.data.text === 'string' ? videoPrefixNode.data.text : ''} onVideoPrefixPromptChange={handleGeneratorVideoPrefixPromptChange} />
     : null
   const historyNode = historyNodeId ? stableContentNodes.find((node) => node.id === historyNodeId) || null : null
   const hydrationKey = useMemo(() => {
@@ -4676,7 +4576,6 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
         setMediaPreviewNodeId(null)
         setModelPreviewNodeId(null)
         setPanoramaPreviewNodeId(null)
-        setHistoryNodeId(null)
         dismissTransientUi()
         return
       }
@@ -5172,9 +5071,6 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
       <CanvasNodeSourceProvider source={projectionActive ? nodeSource : null}>
       <div
         data-canvas-hand={handTool ? "true" : undefined}
-        data-canvas-mode={mode}
-        data-canvas-history-open={historyNode ? 'true' : undefined}
-        data-canvas-minimap-open={minimapVisible ? 'true' : undefined}
         className={`nori-canvas-workspace${readOnly ? ' is-readonly' : ''}${productionSyncing ? ' is-syncing' : ''}${layoutAnimating ? ' is-layout-animating' : ''}${nodeDragging ? ' is-node-dragging' : ''}${agentOpen && !readOnly && mode === 'canvas' ? ' has-agent-panel' : ''}`}
         ref={wrapperRef}
         tabIndex={0}
@@ -5182,12 +5078,11 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
           wireReleaseClickRef.current = false
           // Close popover panels when the click lands outside them.
           const target = event.target instanceof Element ? event.target : null
-          if (target && !target.closest('.nori-canvas-alignment-menu')) event.currentTarget.querySelector('.nori-canvas-alignment-menu[open]')?.removeAttribute('open')
           if (target?.closest('.nori-canvas-agent-panel, .nori-canvas-agent-launcher')) return
           if (nodeTypeMenuRef.current && target && !target.closest('.nori-canvas-wire-menu')) setNodeTypeMenu(null)
           if (addOpenRef.current && target && !target.closest('.nori-canvas-add-panel, .nori-canvas-tool-rail')) setAddOpen(false)
           if (assetsOpenRef.current && target && !target.closest('.nori-canvas-project-assets, .nori-canvas-tool-rail, .nori-canvas-chrome')) setAssetsOpen(false)
-          if (helpOpenRef.current && target && !target.closest('.nori-canvas-help-panel, .nori-canvas-tool-rail, .canvas-canvas-key-tools')) setHelpOpen(false)
+          if (helpOpenRef.current && target && !target.closest('.nori-canvas-help-panel, .nori-canvas-tool-rail')) setHelpOpen(false)
           if (startMiniMapDrag(event)) return
           if (event.button === 1 && !hasInputFocus()) {
             panPointerIdRef.current = event.pointerId
@@ -5437,7 +5332,6 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
             panOnDrag={handTool ? [0, 1] : FLOW_PAN_ON_DRAG}
             onlyRenderVisibleElements={!projectionActive && stableContentNodes.length > FLOW_VISIBLE_ONLY_NODE_THRESHOLD}
             panActivationKeyCode="Space"
-            panOnScroll
             zoomOnScroll={false}
             zoomActivationKeyCode={["Control", "Meta"]}
             zoomOnPinch
@@ -5446,11 +5340,7 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
             proOptions={FLOW_PRO_OPTIONS}
             colorMode={resolvedTheme}
           >
-            {alignmentGuide || dragGuides.length ? <ViewportPortal>{(alignmentGuide ? [alignmentGuide] : dragGuides).map((guide) => <div key={guide.axis} aria-hidden="true" className={`nori-canvas-alignment-guide is-${guide.axis}`} style={guide.axis === 'x'
-              ? { left: guide.coordinate, top: guide.start, height: guide.length }
-              : { top: guide.coordinate, left: guide.start, width: guide.length }} />)}</ViewportPortal> : null}
-            <Background id="minor-grid" color={mode === 'canvas' ? 'var(--workspace-grid-dot)' : themeColors.background}
-              gap={mode === 'canvas' ? 21 : 24} size={mode === 'canvas' ? 2 : 1} />
+            <Background id="minor-grid" color={themeColors.background} gap={24} size={1} />
             {mode === 'canvas' && !readOnly && <CanvasAgentGhostSlot feedback={agentFeedback} />}
             {projectionActive ? (
               <CanvasOverviewLayer
@@ -5502,8 +5392,26 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
 
         <CanvasChrome projectId={projectId} projectName={projectName} canvases={canvases} activeCanvas={activeCanvasWithCount} saveState={autosave.saveState} canUndo={canUndo} canRedo={canRedo} onSelectCanvas={onSelectCanvas} onCreateCanvas={onCreateCanvas} onRenameCanvas={onRenameCanvas} onDeleteCanvas={onDeleteCanvas} projectOptions={projectOptions} storyNavigation={storyNavigation} parentProjectId={parentProjectId} parentProjectName={parentProjectName} onSelectProject={onSelectProject} canvasHomeHref={canvasHomeHref} createProjectHref={createProjectHref} batchWorkflowHref={batchWorkflowHref} onUndo={undo} onRedo={redo} onRetrySave={autosave.retry} onOpenRevisions={openRevisions} syncingProduction={productionSyncing} canSyncProduction={!readOnly} readOnly={readOnly} onOpenProjectAssets={handleOpenProjectAssets} onSyncProduction={handleSyncProduction} />
 
-        <div className="canvas-workspace-tools">
         <CanvasToolRail editable={!readOnly} addOpen={addOpen} assetsOpen={assetsOpen} onToggleAdd={handleToggleAdd} onToggleAssets={handleToggleAssets} onOpenLibrary={handleOpenLibrary} onUpload={handleToolbarUpload} />
+        {!readOnly && addOpen ? <CanvasAddPanel storyItems={mode === 'story' && storyCanvas ? STORY_ADD_NODE_ITEMS : undefined} interactionItems={mode === 'story' && storyCanvas ? STORY_INTERACTION_ADD_ITEMS : undefined} onAddNode={(type, interaction) => { const position = pendingInsertPositionRef.current || undefined; pendingInsertPositionRef.current = null; addNode(type, position, interaction) }} onUpload={() => { const position = pendingInsertPositionRef.current || undefined; pendingInsertPositionRef.current = null; openUploadPicker(position) }} /> : null}
+        {!readOnly && assetsOpen ? <CanvasProjectAssets projectId={projectId} onInsert={insertMaterial} onInsertWorkflow={insertWorkflow} onClose={handleCloseProjectAssets} refreshKey={workflowRefreshKey} /> : null}
+        <CanvasViewportControls minimapVisible={minimapVisible} zoom={viewport.zoom} organizeMode={organizeMode} organizeOpen={organizeOpen} canOrganize={!readOnly} storyOrganize={mode === 'story' && storyCanvas ? storyActions.organize : undefined} onToggleMinimap={handleToggleMinimap} onZoomIn={handleZoomIn} onZoomOut={handleZoomOut} onFitView={handleFitAllView} onResetViewport={handleResetViewport} onToggleOrganize={handleToggleOrganize} onOrganize={organize} />
+        {projectionActive ? (
+          <CanvasFoldedEdgesEntry
+            store={projection.overviewStore}
+            describe={projection.describeFoldedEdges}
+            onLocate={locateFoldedEdge}
+            onDisconnect={writeLocked ? undefined : handleDisconnectFoldedEdge}
+            aboveMinimap={minimapVisible}
+          />
+        ) : null}
+        {stableContentNodes.length === 0 ? <CanvasEmptyState readOnly={readOnly} onAdd={(type) => addNode(type)} onUpload={handleToolbarUpload} /> : null}
+        <div className="canvas-canvas-key-tools">
+          <button type="button" aria-pressed={handTool} title="抓手工具 (H) / 选择 (V)" onClick={() => setHandTool(!handTool)}>{handTool ? '抓手' : '选择'}</button>
+          <button type="button" aria-expanded={helpOpen} onClick={() => setHelpOpen((open) => !open)}>快捷键</button>
+        </div>
+        {helpOpen ? <CanvasHelpPanel onClose={() => setHelpOpen(false)} /> : null}
+        {mode === 'canvas' && !readOnly && <CanvasAgentDock bridge={agentBridge} title={canvasRef.current.title} open={agentOpen} onOpenChange={setAgentOpen} feedback={agentFeedback} />}
         {(selectedNodes.length > 1 || selectedEdges.length > 0) && !readOnly ? <div className="nori-canvas-selection-toolbar">{selectedNodes.length > 1 ? <>
           <button type="button" className="nori-canvas-batch-connect-handle is-primary" disabled={writeLocked} aria-label="拖到目标节点批量连接" title="按住拖到目标节点；也可直接拖动已选节点。Esc 取消"
             onPointerDown={(event) => {
@@ -5518,38 +5426,7 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
               event.stopPropagation()
             }}>拖拽批量连接</button>
           <button type="button" disabled={selectionDownloadNodes.length === 0} title={selectionDownloadNodes.length > 0 ? `打包下载选中的 ${selectionDownloadNodes.length} 个节点内容` : '选中的节点暂无可下载内容'} onClick={() => downloadCanvasNodes(selectionDownloadNodes, '画布批量下载')}>下载</button>
-          <button type="button" onClick={createGroup}>成组</button><button type="button" className="is-primary" onClick={() => organizeSelection('vertical')}>纵向整理</button><button type="button" onClick={() => organizeSelection('horizontal')}>横向排列</button><span className="canvas-workspace-selection-count">选中 {selectedNodes.length} 个节点</span><details className="nori-canvas-alignment-menu"><summary>对齐</summary><div>{CANVAS_ALIGNMENTS.map(({ value, label }) => <button key={value} type="button" onClick={(event) => {
-            event.currentTarget.closest('details')?.removeAttribute('open')
-            alignSelection(value)
-          }}>{label}</button>)}</div></details></> : null}<button type="button" className="is-danger" onClick={removeCurrentSelection}>删除选中{selectedEdges.length ? `连线 ${selectedEdges.length}` : ''}</button></div> : null}
-        </div>
-        {!readOnly && addOpen ? <CanvasAddPanel storyItems={mode === 'story' && storyCanvas ? STORY_ADD_NODE_ITEMS : undefined} interactionItems={mode === 'story' && storyCanvas ? STORY_INTERACTION_ADD_ITEMS : undefined} onAddNode={(type, interaction) => { const position = pendingInsertPositionRef.current || undefined; pendingInsertPositionRef.current = null; addNode(type, position, interaction) }} onUpload={() => { const position = pendingInsertPositionRef.current || undefined; pendingInsertPositionRef.current = null; openUploadPicker(position) }} /> : null}
-        {!readOnly && assetsOpen ? <CanvasProjectAssets projectId={projectId} onInsert={insertMaterial} onInsertWorkflow={insertWorkflow} onClose={handleCloseProjectAssets} refreshKey={workflowRefreshKey} /> : null}
-
-        {projectionActive ? (
-          <CanvasFoldedEdgesEntry
-            store={projection.overviewStore}
-            describe={projection.describeFoldedEdges}
-            onLocate={locateFoldedEdge}
-            onDisconnect={writeLocked ? undefined : handleDisconnectFoldedEdge}
-            aboveMinimap={minimapVisible}
-          />
-        ) : null}
-        {stableContentNodes.length === 0 ? <CanvasEmptyState readOnly={readOnly} onAdd={(type) => addNode(type)} onUpload={handleToolbarUpload} /> : null}
-        <div className="canvas-workspace-footer" ref={footerRef}>
-          <div className="canvas-workspace-footer-buttons">
-            <CanvasViewportControls minimapVisible={minimapVisible} zoom={viewport.zoom} organizeMode={organizeMode} organizeOpen={organizeOpen} canOrganize={!readOnly} storyOrganize={mode === 'story' && storyCanvas ? storyActions.organize : undefined} onToggleMinimap={handleToggleMinimap} onZoomIn={handleZoomIn} onZoomOut={handleZoomOut} onFitView={handleFitAllView} onResetViewport={handleResetViewport} onToggleOrganize={handleToggleOrganize} onOrganize={organize} />
-            <div className="canvas-canvas-key-tools">
-              <button type="button" aria-pressed={handTool} title="抓手工具 (H) / 选择 (V)" onClick={() => setHandTool(!handTool)}>{handTool ? '抓手' : '选择'}</button>
-              <button type="button" aria-expanded={helpOpen} onClick={() => { setOrganizeOpen(false); setHelpOpen((open) => !open) }}>快捷键</button>
-            </div>
-            {mode === 'canvas' && !readOnly && !agentOpen ? <CanvasAgentLauncher onOpen={() => setAgentOpen(true)} /> : null}
-          </div>
-          {mode === 'canvas' ? <div className="canvas-workspace-gesture-hints"><span>滚轮上下移动</span><span><kbd>⌘</kbd> / <kbd>Ctrl</kbd> + 滚轮缩放</span><span><kbd>Shift</kbd> 点击多选</span></div> : null}
-        </div>
-        {helpOpen ? <CanvasHelpPanel onClose={() => setHelpOpen(false)} /> : null}
-        {mode === 'canvas' && !readOnly && <CanvasAgentDock showLauncher={false} bridge={agentBridge} title={canvasRef.current.title} open={agentOpen} onOpenChange={setAgentOpen} feedback={agentFeedback} />}
-
+          <button type="button" onClick={createGroup}>成组</button><button type="button" className="is-primary" onClick={() => organizeSelection('vertical')}>纵向整理</button><button type="button" onClick={() => organizeSelection('horizontal')}>横向排列</button></> : null}<button type="button" className="is-danger" onClick={removeCurrentSelection}>删除选中{selectedEdges.length ? `连线 ${selectedEdges.length}` : ''}</button></div> : null}
         {!readOnly ? renderGenerator() : null}
         {contextMenu ? <CanvasContextMenu state={contextMenu} canPaste={!readOnly && clipboardCanPaste} canRegenerate={!readOnly && canRegenerateContextNode} canUploadToAssetLibrary={canUploadToAssetLibrary} nodeMediaType={contextNode ? getMediaType(contextNode) : null} isGlobalStylePrompt={contextNode?.data.globalStylePrompt === true} isVideoPrefixPrompt={contextNode?.data.videoPrefixPrompt === true} readOnly={readOnly} onAction={handleContextAction} onDismiss={dismissContextMenu} /> : null}
         <CanvasViewportLayer>
@@ -5558,10 +5435,11 @@ function CanvasEditor({ mode, projectId, projectName, canvases, initialGraph, li
           ? <StoryWireMenu state={wireMenu} onPick={handleWirePick} />
           : <CanvasWireMenu state={wireMenu} items={wireMenu.story === 'media' ? (mode === 'story' ? MEDIA_WIRE_MENU_ITEMS : CANVAS_ADD_NODE_ITEMS) : undefined} onPick={handleWirePick} />) : null}
         {nodeTypeMenu ? <CanvasNodeTypeMenu state={nodeTypeMenu} storyMode={mode === 'story' && Boolean(storyCanvas)} onDismiss={() => setNodeTypeMenu(null)} onPick={(type, interaction) => { addNode(type, nodeTypeMenu.flowPosition, interaction); setNodeTypeMenu(null) }} onUpload={() => { openUploadPicker(nodeTypeMenu.flowPosition); setNodeTypeMenu(null) }} /> : null}
-        {historyNode ? <CanvasHistoryDialog key={historyNode.id} node={historyNode} projectId={projectId} canvasId={initialGraph.canvas.id} onDemand={summaryMode} canUse={!readOnly} onClose={() => setHistoryNodeId(null)} onUse={(item) => {
+        {historyNode ? <CanvasHistoryDialog node={historyNode} projectId={projectId} canvasId={initialGraph.canvas.id} onDemand={summaryMode} canUse={!readOnly} onClose={() => setHistoryNodeId(null)} onUse={(item) => {
           void prepareNodeForWrite(historyNode.id).then(() => {
             const type = getMediaType(historyNode)
             updateNodeData(historyNode.id, { text: type === 'text' && typeof item.text === 'string' ? item.text : historyNode.data.text, ...(type === 'text' ? { textMarks: undefined } : {}), contentUrl: type === 'text' ? historyNode.data.contentUrl : item.url, imageUrl: type === 'image' ? item.url : historyNode.data.imageUrl, videoUrl: type === 'video' ? item.url : historyNode.data.videoUrl, audioUrl: type === 'audio' ? item.url : historyNode.data.audioUrl, materialId: type === 'text' ? historyNode.data.materialId : item.materialId || historyNode.data.materialId }, '选用历史版本')
+            setHistoryNodeId(null)
           }).catch((error: unknown) => setToast(error instanceof Error ? error.message : '节点详情加载失败'))
         }} /> : null}
         {revisionsOpen ? <CanvasRevisionDialog revisions={revisions} currentRevision={canvasRef.current.revision} loading={revisionsLoading} restoringId={restoringRevisionId} canRestore={!readOnly} error={revisionsError} onReload={() => void loadRevisions()} onRestore={(revision) => void restoreRevision(revision)} onClose={() => { if (!restoringRevisionId) setRevisionsOpen(false) }} /> : null}

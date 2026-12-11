@@ -6,7 +6,6 @@ import { prisma } from '@/lib/prisma'
 import { sanitizePublicCanvasData } from '@/lib/task/public-presentation'
 import { reconcileCanvasGenerationNodes } from '@/lib/canvas/generation-reconciliation'
 import { withCanonicalCanvasStudioDocumentSource } from '@/lib/canvas/studio-document-lifecycle'
-import { readCanvasVideoHistory } from '@/lib/canvas/video-history'
 import { readCanvasNodeDetailRow } from '@/lib/canvas/summary-db-reader'
 import {
   CANVAS_DETAIL_VIEW,
@@ -41,26 +40,20 @@ export const GET = apiHandler(async (
   if (view === CANVAS_DETAIL_VIEW) {
     return NextResponse.json({ kind: CANVAS_DETAIL_VIEW, detailVersion, node }, { headers: { 'Cache-Control': 'private, no-cache' } })
   }
-  const videoHistory = () => readCanvasVideoHistory(projectId, canvasId, nodeId, node.data?.history || [])
   if (view === CANVAS_HISTORY_VIEW) {
     const rawLimit = Number(request.nextUrl.searchParams.get('limit') || 20)
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(40, Math.floor(rawLimit))) : 20
-    const history = node.type === 'video' ? await videoHistory() : node.data?.history || []
-    const page = pageCanvasHistoryV1(history, { limit, cursor: request.nextUrl.searchParams.get('cursor') })
+    const page = pageCanvasHistoryV1(node.data?.history, { limit, cursor: request.nextUrl.searchParams.get('cursor') })
     return NextResponse.json({
       kind: CANVAS_HISTORY_VIEW,
       detailVersion,
       items: page.items.map(summarizeCanvasHistoryItemV1),
       nextCursor: page.nextCursor,
-      total: history.length,
     }, { headers: { 'Cache-Control': 'private, no-cache' } })
   }
   if (view === CANVAS_HISTORY_ITEM_VIEW) {
     const entryId = request.nextUrl.searchParams.get('entryId')
-    const recent = (node.data?.history || []).find((entry: CanvasGenerationHistoryItem) => entry.id === entryId)
-    const item = recent || (node.type === 'video' && entryId?.startsWith('asset:')
-      ? (await videoHistory()).find((entry) => entry.id === entryId)
-      : undefined)
+    const item = (node.data?.history || []).find((entry: CanvasGenerationHistoryItem) => entry.id === entryId)
     if (!item) throw new ApiError('NOT_FOUND', { message: '历史条目不存在或不属于该节点。' })
     return NextResponse.json({ kind: CANVAS_HISTORY_ITEM_VIEW, detailVersion, item }, { headers: { 'Cache-Control': 'private, no-cache' } })
   }

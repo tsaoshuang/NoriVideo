@@ -403,10 +403,9 @@ describe('canvas editor interaction contracts', () => {
       onClose: vi.fn(),
     }))
     expect(markup).toContain('当前文本版本')
-    expect(buttonContaining(markup, 'V1')).toContain('aria-pressed="false"')
-    expect(buttonContaining(markup, 'V2 · 当前')).toContain('aria-pressed="true"')
+    expect(markup).toContain('上一版文本')
     expect(buttonContaining(markup, '当前版本')).toContain('disabled')
-    expect(canvasHistoryHasRestorableValue(previous, 'text')).toBe(true)
+    expect(buttonContaining(markup, '选用此版本')).not.toContain('disabled')
 
     const graph = readSource('src/features/canvas/CanvasGraph.tsx')
     expect(graph).toContain("const text = typeof task.result?.text === 'string' ? task.result.text.trim() : ''")

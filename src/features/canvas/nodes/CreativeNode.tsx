@@ -152,11 +152,6 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
   const [imageUrl, setImageUrl] = useState(() => toCanvasDisplayImageUrl(imageSource, 480))
   const imageContainerRef = useRef<HTMLDivElement>(null)
   const videoUrl = toPlayableVideoUrl(data.videoUrl || data.contentUrl || null)
-  const generatedVideoPoster = mediaType === 'video' ? toVideoPosterUrl(data.videoUrl || data.contentUrl, 480) : null
-  const videoPoster = (data.origin === 'generate' ? generatedVideoPoster || imageUrl : imageUrl || generatedVideoPoster) || undefined
-  const versionCount = Math.max(data.historyCount || 0, data.history?.length || 0)
-  const currentVideoIndex = data.history?.findIndex((item) => item.url && (item.url === data.videoUrl || item.url === data.contentUrl)) ?? -1
-  const videoVersionLabel = currentVideoIndex >= 0 && versionCount < 40 ? `当前 V${versionCount - currentVideoIndex}` : '当前版本'
   const audioUrl = toDisplayImageUrl(data.audioUrl || data.contentUrl || null)
   const hasContent = mediaType === 'text'
     ? Boolean(data.text?.trim())
@@ -498,11 +493,10 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
         ) : null}
         {mediaType === 'video' && videoUrl ? (
           <>
-            {videoActive ? <CanvasNodeVideo key={`${videoUrl}:${videoAttempt}`} src={videoUrl} poster={videoPoster} autoPlay onExpand={() => editor.runNodeAction(id, 'preview')} onLoadedData={() => setVideoFailed(false)} onError={() => setVideoFailed(true)} onPlayingChange={(isPlaying) => { videoPlayingRef.current = isPlaying }} onOffscreenPause={() => setVideoActive(false)} /> : <CanvasNodeVideoPoster posterUrl={videoPoster || null} onPlay={() => setVideoActive(true)} />}
+            {videoActive ? <CanvasNodeVideo key={`${videoUrl}:${videoAttempt}`} src={videoUrl} poster={imageUrl || undefined} autoPlay onExpand={() => editor.runNodeAction(id, 'preview')} onLoadedData={() => setVideoFailed(false)} onError={() => setVideoFailed(true)} onPlayingChange={(isPlaying) => { videoPlayingRef.current = isPlaying }} onOffscreenPause={() => setVideoActive(false)} /> : <CanvasNodeVideoPoster posterUrl={imageUrl || toVideoPosterUrl(data.videoUrl || data.contentUrl, 480)} onPlay={() => setVideoActive(true)} />}
             {videoFailed ? <div className="nori-canvas-video-load-error nodrag nowheel" role="status"><Film /><span>视频已生成，播放加载失败</span><button type="button" onClick={(event) => { event.stopPropagation(); setVideoFailed(false); setVideoAttempt((value) => value + 1) }}><RefreshCw />重新加载</button><button type="button" onClick={() => editor.runNodeAction(id, 'preview')}>打开预览</button></div> : null}
           </>
         ) : null}
-        {mediaType === 'video' && videoUrl && versionCount > 0 ? <small className="canvas-workspace-video-version">{videoVersionLabel}</small> : null}
         {mediaType === 'video' && references.length > 0 ? (
           <div className="nori-canvas-reference-strip nowheel" aria-label={`视频引用素材，共 ${references.length} 项`}>
             <div className="nori-canvas-reference-thumbnails">

@@ -102,18 +102,3 @@ html[data-nori-theme="light"] :not(.nori-force-dark):not(.nori-force-dark *) {
   --fos-warning: #b45309;
   --fos-info: #2563ad;
 }
-
-@media (prefers-reduced-motion: no-preference) {
-  html.nori-theme-switching::view-transition-old(root),
-  html.nori-theme-switching::view-transition-new(root) {
-    animation: none;
-    mix-blend-mode: normal;
-  }
-  html.nori-theme-switching::view-transition-new(root) {
-    animation: nori-theme-reveal 560ms steps(12, end) both;
-  }
-  @keyframes nori-theme-reveal {
-    from { clip-path: circle(0 at var(--nori-theme-switch-center)); }
-    to { clip-path: circle(var(--nori-theme-switch-radius) at var(--nori-theme-switch-center)); }
-  }
-}

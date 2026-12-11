@@ -2674,46 +2674,6 @@
 .nori-canvas-dropdown-utilities button:disabled { cursor: not-allowed; opacity: .45; }
 .nori-canvas-dropdown-utilities svg { width: 13px; height: 13px; flex: none; }
 
-.nori-canvas-theme-setting {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px 7px;
-  border-top: 1px solid rgb(var(--nori-ink) / calc(.09 * var(--nori-a)));
-  color: rgb(var(--nori-text-2));
-  font-size: 11px;
-  font-weight: 550;
-}
-.nori-canvas-theme-switch {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid rgb(var(--nori-ink) / calc(.13 * var(--nori-a)));
-  border-radius: 7px;
-  background: rgb(var(--nori-bg-2));
-}
-.nori-canvas-dropdown .nori-canvas-theme-switch button {
-  display: grid;
-  width: 29px;
-  height: 26px;
-  place-items: center;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: 5px;
-  color: rgb(var(--nori-text-2));
-  cursor: pointer;
-}
-.nori-canvas-theme-switch button svg { width: 15px; height: 15px; }
-.nori-canvas-dropdown .nori-canvas-theme-switch button:hover { color: rgb(var(--nori-text-1)); background: rgb(var(--nori-primary) / .10); }
-.nori-canvas-dropdown .nori-canvas-theme-switch button[aria-pressed="true"] {
-  border-color: rgb(var(--nori-primary) / .42);
-  color: rgb(var(--nori-primary-text));
-  background: rgb(var(--nori-primary) / .15);
-}
-.nori-canvas-dropdown .nori-canvas-theme-switch button:focus-visible { outline: 2px solid rgb(var(--nori-primary-text)); outline-offset: 1px; }
-
-
 .nori-canvas-tool-rail {
   position: absolute;
   top: 50%;
@@ -7260,7 +7220,8 @@ body:has(.nori-canvas-studio-dialog) > .ph-no-capture { display: none !important
 }
 .nori-canvas-generator-refs-label,
 .nori-canvas-generator-ref-name,
-.nori-canvas-generator-ref.is-icon:has(.nori-canvas-generator-ref-voice) .nori-canvas-generator-ref-name {
+.nori-canvas-generator-ref.is-icon:has(.nori-canvas-generator-ref-voice) .nori-canvas-generator-ref-name,
+.nori-canvas-generator-controls .nori-canvas-generate-button > span {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -7479,7 +7440,7 @@ body:has(.nori-canvas-studio-dialog) > .ph-no-capture { display: none !important
   background: transparent;
 }
 .nori-canvas-generator-settings-row { display: flex; min-width: 0; flex: 1 1 200px; align-items: center; gap: 4px; }
-.nori-canvas-generator-submit-row { display: flex; flex-wrap: wrap; max-width: 100%; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.nori-canvas-generator-submit-row { display: flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
 .nori-canvas-generator-settings-row .nori-canvas-generator-select {
   position: relative;
   display: inline-flex;
@@ -7617,18 +7578,18 @@ body:has(.nori-canvas-studio-dialog) > .ph-no-capture { display: none !important
 .nori-canvas-generator-controls .nori-canvas-generate-button {
   position: relative;
   display: inline-flex;
-  min-width: 54px;
+  width: 32px;
+  min-width: 32px;
   height: 32px;
+  min-height: 32px;
   flex: none;
   align-items: center;
   justify-content: center;
   margin: 0;
   border: 0;
-  border-radius: 7px;
-  padding: 0 10px;
-  font-size: 12px;
-  font-weight: 650;
-  color: var(--fos-on-cta, #fff);
+  border-radius: 999px;
+  padding: 0;
+  color: rgb(var(--nori-text-1));
   background: var(--dm-cta);
   box-shadow: none;
   cursor: pointer;
@@ -8360,71 +8321,4 @@ body:has(.nori-canvas-studio-dialog) > .ph-no-capture { display: none !important
   .nori-canvas-workspace .nori-canvas-generator-prompt .mention-prompt-highlight{font-size:16px}
   .nori-canvas-workspace .canvas-editor-resize-corner{display:none}
   .fos-app.is-canvas-shell .fos-cr-label{display:none}
-}
-
-.nori-canvas-workspace .nori-canvas-node:not(.is-error) .nori-canvas-node-body {
-  border-radius: 9px;
-  box-shadow: none;
-}
-.nori-canvas-workspace .nori-canvas-node.is-selected:not(.is-error) .nori-canvas-node-body {
-  border-color: #8ac3f4;
-  outline: 1px solid #8ac3f4;
-  outline-offset: 1px;
-}
-.nori-canvas-workspace:not(.is-readonly) .nori-canvas-node--video .nori-canvas-video-poster { cursor: grab; }
-.nori-canvas-workspace:not(.is-readonly) .nori-canvas-node--video .nori-canvas-video-poster:active { cursor: grabbing; }
-.nori-canvas-workspace:not(.is-readonly) .nori-canvas-node--video .nori-canvas-video-poster button { cursor: pointer; }
-.nori-canvas-alignment-menu { position: relative; }
-.nori-canvas-alignment-menu summary {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  cursor: pointer;
-  list-style: none;
-  font-size: 11px;
-}
-.nori-canvas-alignment-menu summary::-webkit-details-marker { display: none; }
-.nori-canvas-alignment-menu summary::after { content: '⌄'; }
-.nori-canvas-alignment-menu > div {
-  position: absolute;
-  top: calc(100% + 7px);
-  left: 0;
-  display: grid;
-  min-width: 108px;
-  padding: 4px;
-  border: 1px solid var(--dm-line-strong);
-  border-radius: 8px;
-  background: rgb(var(--nori-bg-3));
-  box-shadow: 0 8px 20px #0003;
-}
-.nori-canvas-alignment-menu button { text-align: left; white-space: nowrap; }
-.nori-canvas-alignment-guide { position: absolute; pointer-events: none; z-index: 50; }
-.nori-canvas-alignment-guide.is-x { border-left: 1px dashed #38bda0; }
-.nori-canvas-alignment-guide.is-y { border-top: 1px dashed #38bda0; }
-.nori-canvas-generator-controls .nori-canvas-compare-button {
-  flex: none;
-  min-height: 32px;
-  padding: 0 8px;
-  border: 1px solid var(--dm-line-strong);
-  border-radius: 7px;
-  color: rgb(var(--nori-text-2));
-  font-size: 11px;
-  white-space: nowrap;
-}
-.nori-canvas-generator-controls .nori-canvas-compare-button:disabled { opacity: .45; }
-.nori-canvas-history-reference { margin-top: 5px; }
-.nori-canvas-history-reference summary { cursor: pointer; }
-.nori-canvas-history-reference img,
-.nori-canvas-history-reference video,
-.nori-canvas-history-reference audio { display: block; max-width: 100%; margin-top: 4px; }
-
-html[data-nori-theme="dark"] .nori-canvas-workspace[data-canvas-mode="canvas"] {
-  --dm-bg: #101921;
-  --dm-card: #172632;
-  --dm-line: #303f4d;
-  --dm-line-strong: #465c6d;
-  --dm-cta: #a0d0f8;
-  --fos-on-cta: #142638;
 }

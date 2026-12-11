@@ -19,7 +19,6 @@ export type CanvasReferenceMediaSummary = {
   title: string
   type: CanvasGenerationMediaType
   previewUrl?: string | null
-  url?: string | null
   durationSeconds?: number | null
   role?: CanvasGenerationReferenceRole
 }
