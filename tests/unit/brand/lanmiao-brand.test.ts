@@ -78,13 +78,38 @@ describe('Lanmiao IP cutout and complete brand handoff', () => {
     }
   })
 
-  it('retains old image URLs as new-IP aliases', async () => {
+  const legacyAssets = [
+    ['banner.png', 'banner 2.png', '1de61a7ee8344b1329677bed7f247c53cb7ae52cef5cd276f43b1b78924ae03d'],
+    ['logo.png', 'logo 2.png', '9724e35352688c4ba0c559d923f79d18f552c000c0d51085ad46d6c970a3eea3'],
+    ['logo-small.png', 'logo-small 2.png', 'd5ba584c57c0bbcf5885cc3d47365d6693c1abfcf490533b4c7b8cd8525f7736'],
+    ['icon.png', 'icon 2.png', 'a95ff9417c55607bbe36c8a91ca6ae03a5c7b04b6aa84d1859b62713b3ded098'],
+    ['logo.ico', 'logo 2.ico', '6d016e2f8b4d70ffb71fbf0b7e834fb8048bdf58ed6005262721f6ac5b1c2508'],
+  ] as const
+
+  it('keeps legacy URLs on their deployed bytes or the regenerated brand asset', async () => {
+    for (const [current, old, deployed] of legacyAssets) {
+      const canonical = digest(await readFile(path.join(root, 'public', current)))
+      expect([deployed, canonical], old).toContain(digest(await readFile(path.join(root, 'public', old))))
+    }
     for (const [current, old] of [
-      ['logo.png', 'logo 2.png'], ['logo-small.png', 'logo-small 2.png'],
-      ['icon.png', 'icon 2.png'], ['logo.ico', 'logo 2.ico'], ['logo.ico', 'favicon.ico'],
+      ['logo.ico', 'favicon.ico'],
       ['logo-small.png', 'nori-view/nori-onion-logo.png'],
     ]) {
       expect(digest(await readFile(path.join(root, 'public', old)))).toBe(digest(await readFile(path.join(root, 'public', current))))
+    }
+  })
+
+  it('generates identical aliases for all legacy logo and icon URLs', async () => {
+    const temp = await mkdtemp(path.join(os.tmpdir(), 'nori-brand-aliases-'))
+    try {
+      await buildLanmiaoAssets(originalPath, temp)
+      for (const [current, old] of legacyAssets) {
+        if (current === 'banner.png') continue // The brand generator does not produce banners.
+        const bytes = await readFile(path.join(temp, 'public', current))
+        expect(digest(await readFile(path.join(temp, 'public', old))), old).toBe(digest(bytes))
+      }
+    } finally {
+      await rm(temp, { recursive: true, force: true })
     }
   })
 
