@@ -14,6 +14,8 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   regenerate_group: '批量重新生成',
   asset_hub_image: '资产库图片生成',
   asset_hub_modify: '资产库图片修改',
+  workflow_image: '工作流图片生成',
+  workflow_video: '工作流视频生成',
   toolbox_image: '工具箱图片生成',
   toolbox_video: '工具箱视频生成',
   toolbox_audio: '工具箱音频生成',

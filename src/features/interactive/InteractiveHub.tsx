@@ -88,7 +88,7 @@ export function InteractiveHub() {
             </div>
           ) : stories.length === 0 ? (
             <div className="nori-ix-empty">
-              <strong>还没有影游</strong>
+              <strong className="fos-display">还没有影游</strong>
               <p>新建一个影游，选择竖屏或横屏，第一章的画布会自动带好入口节点。</p>
               <button type="button" className="fos-btn fos-btn-primary" onClick={() => setCreating(true)}><Plus />新建影游</button>
             </div>

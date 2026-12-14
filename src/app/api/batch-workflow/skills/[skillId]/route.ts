@@ -169,7 +169,16 @@ export const DELETE = apiHandler(async (
   const result = await deleteWorkflowSkill({
     workspaceOwnerId: actor.workspaceOwnerId,
     skillId: trimmedId,
+    actorId: actor.actorId,
+    actorName: authResult.session.user.name ?? null,
+    actorRole: authResult.session.user.role ?? null,
   })
 
-  return NextResponse.json({ ok: true, success: true, skillId: result.id })
+  return NextResponse.json({
+    ok: true,
+    success: true,
+    skillId: result.id,
+    deletedIds: result.deletedIds,
+    fallbackSkill: result.fallbackSkill,
+  })
 })

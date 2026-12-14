@@ -5,6 +5,7 @@ import { AppIcon } from '@/components/ui/icons'
 import type { AppIconName } from '@/components/ui/icons'
 import { ModelCapabilityDropdown } from '@/components/ui/config-modals/ModelCapabilityDropdown'
 import type { CapabilityValue, ModelCapabilities } from '@/lib/model-config-contract'
+import { MAX_WORKFLOW_CONCURRENCY } from '@/lib/workflow-concurrency'
 
 // ---------- types ----------
 type ModelType = 'llm' | 'image' | 'video' | 'audio' | 'lipsync' | 'voicedesign'
@@ -53,6 +54,8 @@ interface DefaultModelCardsProps {
     updateCapabilityDefault: (modelKey: string, field: string, value: CapabilityValue | null) => void
     parseBySample: (input: string, sample: CapabilityValue) => CapabilityValue
     workflowConcurrency: { analysis: number; image: number; video: number }
+    workflowConcurrencyCap?: number
+    canEditWorkspaceModels?: boolean
     handleWorkflowConcurrencyChange: (field: 'analysis' | 'image' | 'video', rawValue: string) => void
 }
 
@@ -123,6 +126,7 @@ function SmartSelector({
                 }))}
                 value={normalizedKey || undefined}
                 onModelChange={(newModelKey) => {
+                    if (props.canEditWorkspaceModels === false) return
                     const newModel = options.find((opt) => opt.modelKey === newModelKey)
                     const newCapFields = props.extractCapabilityFieldsFromModel(
                         newModel?.capabilities as Record<string, unknown> | undefined,
@@ -144,7 +148,7 @@ function SmartSelector({
                         : {}
                 }
                 onCapabilityChange={(capField, rawValue, sample) => {
-                    if (!current) return
+                    if (props.canEditWorkspaceModels === false || !current) return
                     if (!rawValue) {
                         props.updateCapabilityDefault(current.modelKey, capField, null)
                         return
@@ -161,8 +165,12 @@ function SmartSelector({
         <div className="relative">
             <select
                 value={normalizedKey}
-                onChange={(event) => props.updateDefaultModel(field, event.target.value)}
-                className="glass-input-base w-full appearance-none px-3 py-2 text-[13px] rounded-xl outline-none transition-all text-[var(--glass-text-primary)]"
+                disabled={props.canEditWorkspaceModels === false}
+                onChange={(event) => {
+                    if (props.canEditWorkspaceModels === false) return
+                    props.updateDefaultModel(field, event.target.value)
+                }}
+                className="glass-input-base w-full appearance-none px-3 py-2 text-[13px] rounded-xl outline-none transition-all text-[var(--glass-text-primary)] disabled:cursor-not-allowed disabled:opacity-60"
             >
                 <option value="">{placeholder}</option>
                 {options.map((option, index) => (
@@ -178,6 +186,45 @@ function SmartSelector({
     )
 }
 
+function ConcurrencyInlineControl({
+    field,
+    label,
+    value,
+    cap,
+    onChange,
+}: {
+    field: 'analysis' | 'image' | 'video'
+    label: string
+    value: number
+    cap: number
+    onChange: (field: 'analysis' | 'image' | 'video', rawValue: string) => void
+}) {
+    return (
+        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+            <span className="text-[10px] font-medium text-[var(--glass-text-secondary)] whitespace-nowrap">
+                {label}
+            </span>
+            <span
+                data-testid={`concurrency-cap-pill-${field}`}
+                className="rounded-md border border-[var(--glass-stroke-base)] bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-[var(--glass-text-tertiary)] tabular-nums whitespace-nowrap"
+            >
+                默认5 · 上限{cap}
+            </span>
+            <input
+                type="number"
+                aria-label={`${label}（上限 ${cap}）`}
+                data-testid={`concurrency-input-${field}`}
+                min={1}
+                max={cap}
+                step={1}
+                value={value}
+                onChange={(event) => onChange(field, event.target.value)}
+                className="glass-input-base h-6 w-12 px-1.5 py-0 text-[11px]"
+            />
+        </div>
+    )
+}
+
 // ---------- main component ----------
 
 export function DefaultModelCards(allProps: DefaultModelCardsProps) {
@@ -189,8 +236,12 @@ export function DefaultModelCards(allProps: DefaultModelCardsProps) {
         encodeModelKey,
         extractCapabilityFieldsFromModel,
         workflowConcurrency,
+        workflowConcurrencyCap,
+        canEditWorkspaceModels,
         handleWorkflowConcurrencyChange,
     } = allProps
+    const effectiveCap = Math.max(1, Math.min(MAX_WORKFLOW_CONCURRENCY, workflowConcurrencyCap ?? MAX_WORKFLOW_CONCURRENCY))
+    const modelEditEnabled = canEditWorkspaceModels ?? true
 
     // Pipeline unified override state
     const [pipelineGlobalKey, setPipelineGlobalKey] = useState('')
@@ -200,6 +251,7 @@ export function DefaultModelCards(allProps: DefaultModelCardsProps) {
     const pipelineGlobalCapFields = computeCapabilityFields(pipelineGlobalCurrent, 'image')
 
     const handlePipelineGlobalChange = useCallback((newModelKey: string) => {
+        if (!modelEditEnabled) return
         setPipelineGlobalKey(newModelKey)
         setPipelineGlobalCapOverrides({})
         if (newModelKey) {
@@ -211,10 +263,10 @@ export function DefaultModelCards(allProps: DefaultModelCardsProps) {
             )
             allProps.batchUpdateDefaultModels(pipelineFields, newModelKey, newCapFields)
         }
-    }, [pipelineGlobalOptions, extractCapabilityFieldsFromModel, allProps])
+    }, [modelEditEnabled, pipelineGlobalOptions, extractCapabilityFieldsFromModel, allProps])
 
     const handlePipelineGlobalCapChange = useCallback((field: string, rawValue: string, sample: CapabilityValue) => {
-        if (!pipelineGlobalCurrent) return
+        if (!modelEditEnabled || !pipelineGlobalCurrent) return
         const parsed = allProps.parseBySample(rawValue, sample)
         setPipelineGlobalCapOverrides((prev) => ({ ...prev, [field]: parsed }))
         // Batch update all 4 pipeline fields
@@ -227,7 +279,7 @@ export function DefaultModelCards(allProps: DefaultModelCardsProps) {
                 allProps.updateCapabilityDefault(resolvedField, field, parsed)
             }
         }
-    }, [pipelineGlobalCurrent, allProps, defaultModels])
+    }, [modelEditEnabled, pipelineGlobalCurrent, allProps, defaultModels])
 
     // Resolve all models
     const textModel = resolveModel('analysisModel', 'llm', defaultModels, getEnabledModelsByType, parseModelKey, encodeModelKey)
@@ -262,6 +314,18 @@ export function DefaultModelCards(allProps: DefaultModelCardsProps) {
                         <h2 className="text-xl font-bold text-[var(--glass-text-primary)]">{t('defaultModels')}</h2>
                     </div>
                     <p className="text-[13px] text-[var(--glass-text-secondary)] ml-[38px]">{t('defaultModel.hint')}</p>
+                    {!modelEditEnabled ? (
+                        <div
+                            role="status"
+                            data-testid="subaccount-readonly-models-banner"
+                            className="mt-4 flex items-start gap-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-3.5 py-2.5 text-[12px] text-[var(--glass-text-secondary)]"
+                        >
+                            <AppIcon name="info" className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+                            <span>
+                                当前为团队子账号：工作区默认模型跟随团队主账号配置（只读），你可以在下方独立设置个人流程并发（默认 5，当前上限 {effectiveCap}）。
+                            </span>
+                        </div>
+                    ) : null}
                 </div>
 
                 {/* ===== Section 1: Core Foundation ===== */}
@@ -272,62 +336,54 @@ export function DefaultModelCards(allProps: DefaultModelCardsProps) {
                 <div className="flex flex-col md:flex-row gap-4 mb-8">
                     {/* Text Model Card */}
                     <div className="flex-1 glass-surface p-4 rounded-2xl border border-[var(--glass-stroke-base)] hover:border-white/25 transition-colors shadow-sm bg-[var(--glass-bg-surface)]">
-                        <div className="flex items-start justify-between mb-2">
+                        <div className="flex items-start justify-between gap-2 mb-2">
                             <div className="w-8 h-8 rounded-lg bg-white/8 flex items-center justify-center shrink-0">
                                 <AppIcon name="fileText" className="w-4 h-4 text-[rgb(var(--nori-primary-text))]" />
                             </div>
-                            <div className="flex items-center gap-1.5">
-                                <span className="text-[10px] font-medium text-[var(--glass-text-secondary)] whitespace-nowrap">
-                                    {t('workflowConcurrency.analysis')}
-                                </span>
-                                <input
-                                    type="number"
-                                    min={1}
-                                    step={1}
-                                    value={workflowConcurrency.analysis}
-                                    onChange={(event) => handleWorkflowConcurrencyChange('analysis', event.target.value)}
-                                    className="glass-input-base h-6 w-12 px-1.5 py-0 text-[11px]"
-                                />
-                            </div>
+                            <ConcurrencyInlineControl
+                                field="analysis"
+                                label={t('workflowConcurrency.analysis')}
+                                value={workflowConcurrency.analysis}
+                                cap={effectiveCap}
+                                onChange={handleWorkflowConcurrencyChange}
+                            />
                         </div>
                         <h4 className="text-[14px] font-bold text-[var(--glass-text-primary)] mb-0.5">{t('defaultModelSection.coreTextTitle')}</h4>
                         <p className="text-[11px] text-[var(--glass-text-tertiary)] mb-3">{t('defaultModelDesc.analysisModel')}</p>
-                        <SmartSelector
-                            field="analysisModel" modelType="llm"
-                            options={textModel.options} normalizedKey={textModel.normalizedKey} current={textModel.current}
-                            placeholder={t('defaultModelSection.corePlaceholder')}
-                            props={allProps}
-                        />
+                        <fieldset disabled={!modelEditEnabled} className="min-w-0 border-0 p-0 m-0 disabled:opacity-60">
+                            <SmartSelector
+                                field="analysisModel" modelType="llm"
+                                options={textModel.options} normalizedKey={textModel.normalizedKey} current={textModel.current}
+                                placeholder={t('defaultModelSection.corePlaceholder')}
+                                props={allProps}
+                            />
+                        </fieldset>
                     </div>
 
                     {/* Video Model Card */}
                     <div className="flex-1 glass-surface p-4 rounded-2xl border border-[var(--glass-stroke-base)] hover:border-purple-500/30 transition-colors shadow-sm bg-[var(--glass-bg-surface)]">
-                    <div className="flex items-start justify-between mb-2">
-                        <div className="w-8 h-8 rounded-lg bg-purple-500/10 flex items-center justify-center">
+                    <div className="flex items-start justify-between gap-2 mb-2">
+                        <div className="w-8 h-8 rounded-lg bg-purple-500/10 flex items-center justify-center shrink-0">
                             <AppIcon name="clapperboard" className="w-4 h-4 text-purple-500" />
                         </div>
-                        <div className="flex items-center gap-1.5">
-                            <span className="text-[10px] font-medium text-[var(--glass-text-secondary)] whitespace-nowrap">
-                                {t('workflowConcurrency.video')}
-                            </span>
-                            <input
-                                type="number"
-                                min={1}
-                                step={1}
-                                value={workflowConcurrency.video}
-                                onChange={(event) => handleWorkflowConcurrencyChange('video', event.target.value)}
-                                className="glass-input-base h-6 w-12 px-1.5 py-0 text-[11px]"
-                            />
-                        </div>
+                        <ConcurrencyInlineControl
+                            field="video"
+                            label={t('workflowConcurrency.video')}
+                            value={workflowConcurrency.video}
+                            cap={effectiveCap}
+                            onChange={handleWorkflowConcurrencyChange}
+                        />
                     </div>
                         <h4 className="text-[14px] font-bold text-[var(--glass-text-primary)] mb-0.5">{t('defaultModelSection.coreVideoTitle')}</h4>
                         <p className="text-[11px] text-[var(--glass-text-tertiary)] mb-3">{t('defaultModelDesc.videoModel')}</p>
-                        <SmartSelector
-                            field="videoModel" modelType="video"
-                            options={videoModel.options} normalizedKey={videoModel.normalizedKey} current={videoModel.current}
-                            placeholder={t('defaultModelSection.corePlaceholder')}
-                            props={allProps}
-                        />
+                        <fieldset disabled={!modelEditEnabled} className="min-w-0 border-0 p-0 m-0 disabled:opacity-60">
+                            <SmartSelector
+                                field="videoModel" modelType="video"
+                                options={videoModel.options} normalizedKey={videoModel.normalizedKey} current={videoModel.current}
+                                placeholder={t('defaultModelSection.corePlaceholder')}
+                                props={allProps}
+                            />
+                        </fieldset>
                     </div>
                 </div>
 
@@ -338,20 +394,15 @@ export function DefaultModelCards(allProps: DefaultModelCardsProps) {
                         <AppIcon name="sparklesAlt" className="w-5 h-5 text-[rgb(var(--nori-primary-text))]" />
                         {t('defaultModelSection.creativePipeline')}
                     </h3>
-                    <div className="flex items-center gap-1.5">
-                        <span className="text-[10px] font-medium text-[var(--glass-text-secondary)] whitespace-nowrap">
-                            {t('workflowConcurrency.image')}
-                        </span>
-                        <input
-                            type="number"
-                            min={1}
-                            step={1}
-                            value={workflowConcurrency.image}
-                            onChange={(event) => handleWorkflowConcurrencyChange('image', event.target.value)}
-                            className="glass-input-base h-6 w-12 px-1.5 py-0 text-[11px]"
-                        />
-                    </div>
+                    <ConcurrencyInlineControl
+                        field="image"
+                        label={t('workflowConcurrency.image')}
+                        value={workflowConcurrency.image}
+                        cap={effectiveCap}
+                        onChange={handleWorkflowConcurrencyChange}
+                    />
                 </div>
+                <fieldset disabled={!modelEditEnabled} className="min-w-0 border-0 p-0 m-0 disabled:opacity-60">
                 <div className="glass-surface p-6 rounded-3xl border border-white/15 bg-white/[0.02] shadow-sm mb-8">
                     <div className="flex items-start gap-2 mb-4 px-3 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-400">
                         <AppIcon name="alert" className="w-4 h-4 shrink-0 mt-0.5" />
@@ -403,6 +454,7 @@ export function DefaultModelCards(allProps: DefaultModelCardsProps) {
                         })}
                     </div>
                 </div>
+                </fieldset>
 
                 {/* ===== Section 3: Extensions ===== */}
                 <h3 className="text-[17px] font-bold text-[var(--glass-text-primary)] mb-5 flex items-center gap-2">
@@ -413,12 +465,14 @@ export function DefaultModelCards(allProps: DefaultModelCardsProps) {
                     {/* TTS */}
                     <div className="glass-surface p-5 rounded-2xl shadow-sm bg-[var(--glass-bg-surface)]">
                         <h4 className="text-[13px] font-semibold text-[var(--glass-text-primary)] mb-4">{t('defaultModelSection.extTTS')}</h4>
-                        <SmartSelector
-                            field="audioModel" modelType="audio"
-                            options={audioModel.options} normalizedKey={audioModel.normalizedKey} current={audioModel.current}
-                            placeholder={t('defaultModelSection.extPlaceholder')}
-                            props={allProps}
-                        />
+                        <fieldset disabled={!modelEditEnabled} className="min-w-0 border-0 p-0 m-0 disabled:opacity-60">
+                            <SmartSelector
+                                field="audioModel" modelType="audio"
+                                options={audioModel.options} normalizedKey={audioModel.normalizedKey} current={audioModel.current}
+                                placeholder={t('defaultModelSection.extPlaceholder')}
+                                props={allProps}
+                            />
+                        </fieldset>
                     </div>
                 </div>
             </div>

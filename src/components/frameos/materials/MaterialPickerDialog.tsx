@@ -62,6 +62,7 @@ interface Props {
   multiple?: boolean
   confirmLabel?: string
   /** A domain-scoped upload route may grant the current editor upload access. */
+  canvasId?: string
   uploadEndpoint?: string
   onSelect?: (material: FrameosMaterialItem) => void
   onConfirm?: (materials: FrameosMaterialItem[]) => void
@@ -101,7 +102,8 @@ function formatDate(value: string): string {
 }
 
 export function MaterialPickerDialog({
-  projectId,
+  canvasId,
+  projectId: rawProjectId,
   type = 'image',
   allowAllTypes = false,
   assetCategory,
@@ -115,8 +117,13 @@ export function MaterialPickerDialog({
   onConfirm,
   onClose,
 }: Props) {
+  const trimmedProjectId = rawProjectId?.trim() || ''
+  const projectId = trimmedProjectId && !['personal', 'global', 'global-asset-hub'].includes(trimmedProjectId)
+    ? trimmedProjectId
+    : null
   const { data: session } = useSession()
   const canManageMaterials = hasAccountPermissions({ role: session?.user?.role, permissions: session?.user?.permissions }, ['assetWrite'])
+  const forCanvas = canvasId || uploadEndpoint?.match(/\/canvas\/([^/]+)\/materials$/)?.[1]
   const canUpload = Boolean(uploadEndpoint) || canManageMaterials
   const currentUserName = session?.user?.name?.trim() || ''
   const inputRef = useRef<HTMLInputElement>(null)
@@ -222,7 +229,9 @@ export function MaterialPickerDialog({
     const controller = new AbortController()
     // Keep the controls independent of any particular material page. This also
     // avoids interpreting a page envelope for metadata the shared helper omits.
-    void apiFetch('/api/frameos/materials?available=1&limit=1&pageVersion=1&deduplicate=1', { cache: 'no-store', signal: controller.signal }).then(async (response) => {
+    const metaParams = new URLSearchParams({available:'1',limit:'1',pageVersion:'1',deduplicate:'1'})
+    if(forCanvas && projectId){metaParams.set('projectId',projectId);metaParams.set('forCanvas',forCanvas)}
+    void apiFetch(`/api/frameos/materials?${metaParams}`, { cache: 'no-store', signal: controller.signal }).then(async (response) => {
       if (!response.ok) throw new Error(await readApiErrorMessage(response, '加载素材筛选项失败'))
       const metadata = await response.json() as {
         projects?: FrameosMaterialProjectOption[]
@@ -286,6 +295,10 @@ export function MaterialPickerDialog({
         createdTo,
         sync,
       })
+      if(forCanvas && projectId){
+        params.set('projectId',projectId);params.set('forCanvas',forCanvas)
+        if(activeScope==='project') params.set('onlyWork',selectedProjectId||projectId)
+      }
       params.set('limit', String(MATERIAL_PAGE_SIZE))
       params.set('pageVersion', '1')
       params.set('sort', sort)
@@ -510,7 +523,7 @@ export function MaterialPickerDialog({
         <div className="fos-dialog-head shrink-0">
           <div>
             <div className="fos-dialog-title">{title}</div>
-            <div className="mt-1 text-[12px] text-[var(--fos-text-4)]">{SCOPE_HINTS[activeScope]}{projectId ? activeScope === 'all' && browseAllProjects ? ' · 全部可访问资产' : ' · 项目共享' : ''}{assetCategory ? ` · 仅${FRAMEOS_ASSET_CATEGORY_LABELS[assetCategory]}` : ''} · 已选 {selectedCount} 个</div>
+            <div className="mt-1 text-[12px] text-[var(--fos-text-4)]">{forCanvas ? '当前项目共享及本人素材，按所选范围显示' : <>{SCOPE_HINTS[activeScope]}{projectId ? activeScope === 'all' && browseAllProjects ? ' · 全部可访问资产' : ' · 项目共享' : ''}</>}{assetCategory ? ` · 仅${FRAMEOS_ASSET_CATEGORY_LABELS[assetCategory]}` : ''} · 已选 {selectedCount} 个</div>
           </div>
           <button type="button" className="fos-dialog-x" disabled={uploading} aria-label="关闭素材选择器" onClick={onClose}><AppIcon name="close" className="h-4 w-4" /></button>
         </div>
@@ -593,7 +606,7 @@ export function MaterialPickerDialog({
             <div className="material-picker-type-filters flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--fos-border-soft)] px-4 py-2.5">
               <div className="flex items-center gap-1.5" aria-label="素材类型">
                 {(allowAllTypes ? TYPE_FILTERS : TYPE_FILTERS.filter((item) => item.value === type)).map((item) => (
-                  <button key={item.value} type="button" className={`rounded-md border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${activeType === item.value ? 'border-[rgba(255,255,255,.26)] bg-[rgba(255,255,255,.1)] text-white' : 'border-[var(--fos-border-soft)] bg-[var(--fos-bg-2)] text-[var(--fos-text-3)]'}`} onClick={() => { setActiveType(item.value); if (categoryFilter === 'voice' && item.value !== 'audio') setCategoryFilter('all') }}>{item.label}</button>
+                  <button key={item.value} type="button" className={`rounded-md border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${activeType === item.value ? 'border-[var(--fos-primary-border)] bg-[var(--fos-primary-soft)] text-[var(--fos-primary-text)]' : 'border-[var(--fos-border-soft)] bg-[var(--fos-bg-2)] text-[var(--fos-text-3)]'}`} onClick={() => { setActiveType(item.value); if (categoryFilter === 'voice' && item.value !== 'audio') setCategoryFilter('all') }}>{item.label}</button>
                 ))}
               </div>
               <select aria-label="资产分类" className="fos-input" style={{ width: 128 }} value={categoryFilter} disabled={Boolean(assetCategory)} onChange={(event) => {
@@ -643,8 +656,8 @@ export function MaterialPickerDialog({
               </div>
             ) : null}
 
-              {pageError ? <div className="mx-4 mt-3 flex shrink-0 items-center justify-between gap-3 rounded-lg border border-red-400/25 bg-red-500/10 px-3 py-2 text-[12px] text-red-200"><span>{pageError}</span><button type="button" className="fos-btn fos-btn-ghost fos-btn-sm shrink-0" onClick={() => { if (nextCursor) void load(false, nextCursor) }}>重试</button></div> : null}
-              {error || workError ? <div className="mx-4 mt-3 flex shrink-0 items-center justify-between gap-3 rounded-lg border border-red-400/25 bg-red-500/10 px-3 py-2 text-[12px] text-red-200"><span>{workError || error}</span>{workError ? <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm shrink-0" onClick={() => setWorkResolutionAttempt((value) => value + 1)}>重新加载项目归属</button> : null}</div> : null}
+              {pageError ? <div className="mx-4 mt-3 flex shrink-0 items-center justify-between gap-3 rounded-lg border border-[color-mix(in_srgb,var(--fos-danger)_28%,transparent)] bg-[var(--fos-danger-soft)] px-3 py-2 text-[12px] text-[var(--fos-danger-text)]"><span>{pageError}</span><button type="button" className="fos-btn fos-btn-ghost fos-btn-sm shrink-0" onClick={() => { if (nextCursor) void load(false, nextCursor) }}>重试</button></div> : null}
+              {error || workError ? <div className="mx-4 mt-3 flex shrink-0 items-center justify-between gap-3 rounded-lg border border-[color-mix(in_srgb,var(--fos-danger)_28%,transparent)] bg-[var(--fos-danger-soft)] px-3 py-2 text-[12px] text-[var(--fos-danger-text)]"><span>{workError || error}</span>{workError ? <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm shrink-0" onClick={() => setWorkResolutionAttempt((value) => value + 1)}>重新加载项目归属</button> : null}</div> : null}
             <div ref={scrollerRef} onScroll={handleResultsScroll} className="material-picker-results min-h-0 flex-1 overflow-y-auto p-4">
               {loading ? <div className="py-16 text-center text-[13px] text-[var(--fos-text-4)]">正在加载素材…</div> : null}
               {!loading && visibleMaterials.length === 0 ? <div className="py-16 text-center text-[13px] text-[var(--fos-text-4)]">{browsingTrash ? '回收站为空。' : hasFilters ? '当前筛选条件下没有素材。' : canUpload ? '暂无可用素材，可点击“本地上传”。' : '暂无可用素材；请联系资产师上传后再选择。'}</div> : null}
@@ -656,20 +669,20 @@ export function MaterialPickerDialog({
                   const src = toCanvasDisplayImageUrl(material.url, 480)
                   const characterVoice = characterVoiceBindingState(material)
                   return (
-                    <article key={material.id} className="material-picker-card absolute overflow-hidden rounded-[10px] border transition-colors" style={{ position: 'absolute', top: Math.floor(index / columnCount) * rowStride, left: `calc(${(index % columnCount) * (100 / columnCount)}% + ${(index % columnCount) * MATERIAL_GRID_GAP / columnCount}px)`, width: `calc(${100 / columnCount}% - ${(columnCount - 1) * MATERIAL_GRID_GAP / columnCount}px)`, borderColor: selected ? 'rgba(255,255,255,.4)' : 'var(--fos-border-mid)', background: 'var(--fos-bg-2)' }}>
+                    <article key={material.id} className="material-picker-card absolute overflow-hidden rounded-[10px] border transition-colors" style={{ position: 'absolute', top: Math.floor(index / columnCount) * rowStride, left: `calc(${(index % columnCount) * (100 / columnCount)}% + ${(index % columnCount) * MATERIAL_GRID_GAP / columnCount}px)`, width: `calc(${100 / columnCount}% - ${(columnCount - 1) * MATERIAL_GRID_GAP / columnCount}px)`, borderColor: selected ? 'var(--fos-primary)' : 'var(--fos-border-mid)', boxShadow: selected ? '0 0 0 1px var(--fos-primary-border)' : undefined, background: 'var(--fos-bg-2)' }}>
                       <button type="button" disabled={browsingTrash || uploading || disabled || material.status !== 'ready' || !material.url || (!multiple && selected && Boolean(onSelect))} title={material.status !== 'ready' || !material.url ? '素材尚未就绪，暂不可引用' : undefined} onClick={() => chooseMaterial(material)} className="block w-full text-left disabled:opacity-55">
-                        <div className="material-picker-card-media relative aspect-[4/3] overflow-hidden bg-black/40">
-                          {src && material.type === 'image' ? <MediaImage src={src} alt={material.title || '素材'} fill sizes="220px" style={{ objectFit: 'cover' }} /> : <AppIcon name={material.type === 'video' ? 'video' : material.type === 'audio' ? 'audioWave' : material.type === 'model3d' ? 'cube' : 'image'} className="absolute left-1/2 top-1/2 h-9 w-9 -translate-x-1/2 -translate-y-1/2 text-white/15" />}
-                          <span className="material-picker-type-label absolute bottom-2 left-2 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-bold text-white">{material.type === 'image' ? '图片' : material.type === 'video' ? '视频' : material.type === 'audio' ? '音频' : '3D'}</span>
+                        <div className="material-picker-card-media relative aspect-[4/3] overflow-hidden bg-[var(--fos-bg-4)]">
+                          {src && material.type === 'image' ? <MediaImage src={src} alt={material.title || '素材'} fill sizes="220px" style={{ objectFit: 'cover' }} /> : <AppIcon name={material.type === 'video' ? 'video' : material.type === 'audio' ? 'audioWave' : material.type === 'model3d' ? 'cube' : 'image'} className="absolute left-1/2 top-1/2 h-9 w-9 -translate-x-1/2 -translate-y-1/2 text-[var(--fos-text-5)]" />}
+                          <span className="material-picker-type-label absolute bottom-2 left-2 rounded bg-black/70 px-1.5 py-0.5 text-[9px] font-bold text-[#ffffff]">{material.type === 'image' ? '图片' : material.type === 'video' ? '视频' : material.type === 'audio' ? '音频' : '3D'}</span>
                           {characterVoice ? <span className="material-picker-voice-badge" title={characterVoice === 'bound' ? `已绑定角色音色${material.voice?.title ? `：${material.voice.title}` : ''}；视频全能参考且开启声音时会自动带入` : '该角色未绑定音色；视频全能参考时不会带入音频'}><span className={`nori-voice-badge ${characterVoice === 'bound' ? 'nori-voice-badge-bound' : 'nori-voice-badge-missing'}`}><AppIcon name={characterVoice === 'bound' ? 'audioWave' : 'infoCircle'} className="h-3 w-3" />{characterVoice === 'bound' ? '有音色' : '缺音色'}</span></span> : null}
                           {selected ? <span className="absolute right-2 top-2 rounded-md bg-[var(--fos-brand-solid)] px-2 py-1 text-[10px] font-bold text-on-brand">{multiple ? '已选择' : '已添加'}</span> : null}
                         </div>
-                        <div className="truncate px-2.5 pt-2 text-[12px] font-bold text-white" title={material.title || ''}>{material.title || '未命名素材'}</div>
+                        <div className="truncate px-2.5 pt-2 text-[12px] font-bold text-[var(--fos-text-1)]" title={material.title || ''}>{material.title || '未命名素材'}</div>
                         <div className="flex items-center justify-between gap-2 px-2.5 pt-1 text-[10px] text-[var(--fos-text-4)]"><span className="min-w-0 truncate">{material.projectName}</span>{isInheritedMaterial(material) ? <span className="nori-origin-inherited shrink-0 rounded px-1.5 py-0.5" title={materialSourceLabel(material)}>继承</span> : <span className="shrink-0 rounded bg-[var(--fos-fill-mid)] px-1.5 py-0.5">{MATERIAL_SOURCE_LABELS[material.source]}</span>}</div>
                         <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1.5 text-[9px] text-[var(--fos-text-4)]"><span className="min-w-0 truncate">{material.ownerName || '未记录创建者'}</span><span className="shrink-0">{formatDate(material.createdAt)}</span></div>
                       </button>
                       {browsingTrash ? (
-                        <button type="button" disabled={!canManageMaterials || material.canEdit === false} aria-label={`恢复 ${material.title || '素材'}`} title={canManageMaterials ? '恢复素材' : '恢复需要资产编辑权限'} className="absolute left-2 top-2 flex items-center gap-1 rounded-md bg-black/70 px-2 py-1.5 text-[10px] font-semibold text-white/85 hover:text-white disabled:cursor-not-allowed disabled:opacity-40" onClick={() => void restoreMaterial(material)}><AppIcon name="refresh" className="h-3.5 w-3.5" />恢复</button>
+                        <button type="button" disabled={!canManageMaterials || material.canEdit === false} aria-label={`恢复 ${material.title || '素材'}`} title={canManageMaterials ? '恢复素材' : '恢复需要资产编辑权限'} className="absolute left-2 top-2 flex items-center gap-1 rounded-md border border-[var(--fos-border-mid)] bg-[rgb(var(--nori-bg-2)/0.94)] px-2 py-1.5 text-[10px] font-semibold text-[var(--fos-text-1)] hover:bg-[var(--fos-bg-3)] disabled:cursor-not-allowed disabled:opacity-40" onClick={() => void restoreMaterial(material)}><AppIcon name="refresh" className="h-3.5 w-3.5" />恢复</button>
                       ) : null}
                     </article>
                   )

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
+import type { AccountPermission } from '@/lib/account/permissions'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { resolveWorkflowScope } from '@/lib/workflow/episode-scope'
 import { runStage } from '@/lib/workflow/run-stage'
@@ -7,6 +8,12 @@ import { WORKFLOW_STAGES, type WorkflowStage } from '@/lib/workflow/types'
 
 function isValidStage(value: string): value is WorkflowStage {
   return WORKFLOW_STAGES.includes(value as WorkflowStage)
+}
+
+function requiredWritePermissionForStage(stage: WorkflowStage): AccountPermission[] {
+  if (stage === 'config') return ['scriptWrite']
+  if (stage === 'script') return ['assetWrite']
+  return ['storyboardWrite']
 }
 
 export const POST = apiHandler(async (
@@ -19,7 +26,7 @@ export const POST = apiHandler(async (
     throw new ApiError('INVALID_PARAMS', { message: `invalid stage: ${stage}` })
   }
 
-  const authResult = await requireProjectAuthLight(projectId)
+  const authResult = await requireProjectAuthLight(projectId, requiredWritePermissionForStage(stage))
   if (isErrorResponse(authResult)) return authResult
 
   const body = await request.json().catch(() => ({})) as {

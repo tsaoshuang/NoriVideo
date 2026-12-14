@@ -16,8 +16,14 @@ import type {
   VideoUnderstandingSamplingPreset,
 } from '@/lib/volcengine/video-understanding'
 
-export const OPENLUX_GEMINI_VIDEO_MODEL_ID = 'gemini-3.8-flash'
+export const OPENLUX_GEMINI_VIDEO_MODEL_ID = 'gemini-3.6-flash'
 export const OPENLUX_GEMINI_VIDEO_MODEL_KEY = `openlux::${OPENLUX_GEMINI_VIDEO_MODEL_ID}`
+
+function normalizeOpenLuxGeminiVideoModelId(modelId?: string | null): string {
+  const trimmed = typeof modelId === 'string' ? modelId.trim() : ''
+  if (!trimmed || trimmed === 'gemini-3.8-flash') return OPENLUX_GEMINI_VIDEO_MODEL_ID
+  return trimmed
+}
 const DEFAULT_OPENLUX_BASE_URL = 'https://api.openlux.ai/v1'
 
 // OpenLux proxies native Gemini generateContent with inline_data (Files API is not proxied).
@@ -48,6 +54,9 @@ export interface UnderstandStorageVideoWithGeminiInput extends UnderstandStorage
   userId: string
   projectId?: string
   modelId?: string
+  /** Optional already-downloaded local file path to avoid re-downloading from object storage. */
+  localFilePath?: string
+  knownDurationSeconds?: number | null
   compressVideo?: (params: {
     buffer: Buffer
     fileName: string
@@ -55,6 +64,14 @@ export interface UnderstandStorageVideoWithGeminiInput extends UnderstandStorage
     samplingPreset?: VideoUnderstandingSamplingPreset
     signal?: AbortSignal
   }) => Promise<{ buffer: Buffer; mimeType: string; fps: number }>
+}
+
+export interface UnderstandLocalVideoFileWithGeminiInput extends Omit<UnderstandStorageVideoWithGeminiInput, 'storageKey'> {
+  filePath: string
+  alreadyCompressed?: boolean
+  knownDurationSeconds?: number | null
+  knownCutHints?: number[]
+  fpsOverride?: number
 }
 
 function compact(value: unknown): string {
@@ -91,7 +108,8 @@ export function resolveOpenLuxGeminiVideoEndpoint(
 ): string {
   const normalizedBase = (compact(baseUrl) || DEFAULT_OPENLUX_BASE_URL).replace(/\/+$/, '')
   const root = normalizedBase.replace(/\/v1(?:beta)?$/i, '')
-  return `${root}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`
+  const resolvedModelId = normalizeOpenLuxGeminiVideoModelId(modelId)
+  return `${root}/v1beta/models/${encodeURIComponent(resolvedModelId)}:generateContent`
 }
 
 function resolveGeminiPresetFps(preset?: VideoUnderstandingSamplingPreset): number {
@@ -299,21 +317,21 @@ function combineSignals(timeoutMs: number, external?: AbortSignal): { signal: Ab
   }
 }
 
-/**
- * Server-side Gemini 3.8 Flash video understanding via OpenLux native Gemini endpoint.
- * Preserves ffmpeg duration & scene cut hints, automatically compresses large videos for inline_data,
- * and returns the exact `UnderstandStorageVideoWithSkillResult` shape used by Stage 1.
- */
-export async function understandStorageVideoWithGemini(
-  input: UnderstandStorageVideoWithGeminiInput,
-): Promise<UnderstandStorageVideoWithSkillResult> {
-  const storageKey = compact(input.storageKey)
-  if (!storageKey) {
-    throw new Error('GEMINI_VIDEO_UNDERSTANDING_FILE_INVALID: missing storageKey')
+async function analyzeVideoBufferWithGemini(params: {
+  rawBuffer: Buffer
+  fileName: string
+  mimeType: string
+  input: Omit<UnderstandStorageVideoWithGeminiInput, 'storageKey'> & {
+    alreadyCompressed?: boolean
+    knownDurationSeconds?: number | null
+    knownCutHints?: number[]
+    fpsOverride?: number
   }
+}): Promise<UnderstandStorageVideoWithSkillResult> {
+  const { rawBuffer, fileName, mimeType, input } = params
   throwIfAborted(input.signal)
 
-  const modelId = compact(input.modelId) || OPENLUX_GEMINI_VIDEO_MODEL_ID
+  const modelId = normalizeOpenLuxGeminiVideoModelId(input.modelId)
   let apiKey = ''
   let baseUrl = DEFAULT_OPENLUX_BASE_URL
   try {
@@ -333,30 +351,43 @@ export async function understandStorageVideoWithGemini(
   }
 
   const startedAt = Date.now()
-  const rawBuffer = await getObjectBuffer(storageKey)
-  throwIfAborted(input.signal)
-
-  const { fileName, mimeType } = resolveVideoFileNameAndMime(storageKey, input.fileName)
-  const probeFile = new File([new Uint8Array(rawBuffer)], fileName, { type: mimeType })
-  const probe = startVideoTimingProbe(probeFile, { signal: input.signal })
+  const hasKnownDuration = typeof input.knownDurationSeconds === 'number'
+    && Number.isFinite(input.knownDurationSeconds)
+    && input.knownDurationSeconds > 0
+  const skipProbe = hasKnownDuration && (input.detectSceneCuts === false || Array.isArray(input.knownCutHints))
+  const probeFile = skipProbe ? null : new File([new Uint8Array(rawBuffer)], fileName, { type: mimeType })
+  const probe = probeFile ? startVideoTimingProbe(probeFile, { signal: input.signal }) : null
 
   try {
     const detectCuts = input.detectSceneCuts !== false
     input.onProgress?.({ stage: 'preprocess' })
 
+    const canSendDirectly = input.alreadyCompressed === true
+      && rawBuffer.byteLength <= HARD_INLINE_MAX_BYTES
+      && (mimeType === 'video/mp4' || mimeType === 'video/webm')
     const compressFn = input.compressVideo || prepareInlineVideoPayload
     const [durationSeconds, cutScan, prepared] = await Promise.all([
-      probe.duration.catch(() => null),
-      detectCuts
-        ? probe.cuts.catch(() => ({ status: 'failed' as const, cutTimes: [] as number[] }))
-        : Promise.resolve({ status: 'skipped' as const, cutTimes: [] as number[] }),
-      compressFn({
-        buffer: rawBuffer,
-        fileName,
-        mimeType,
-        samplingPreset: input.samplingPreset,
-        signal: input.signal,
-      }),
+      hasKnownDuration
+        ? Promise.resolve(input.knownDurationSeconds as number)
+        : (probe ? probe.duration.catch(() => null) : Promise.resolve(null)),
+      Array.isArray(input.knownCutHints)
+        ? Promise.resolve({ status: 'done' as const, cutTimes: input.knownCutHints })
+        : detectCuts && probe
+          ? probe.cuts.catch(() => ({ status: 'failed' as const, cutTimes: [] as number[] }))
+          : Promise.resolve({ status: 'skipped' as const, cutTimes: [] as number[] }),
+      canSendDirectly
+        ? Promise.resolve({
+            buffer: rawBuffer,
+            mimeType,
+            fps: input.fpsOverride ?? 1,
+          })
+        : compressFn({
+            buffer: rawBuffer,
+            fileName,
+            mimeType,
+            samplingPreset: input.samplingPreset,
+            signal: input.signal,
+          }),
     ])
 
     const cutHints = cutScan.status === 'done'
@@ -526,6 +557,55 @@ export async function understandStorageVideoWithGemini(
       incomplete: extracted.incomplete,
     }
   } finally {
-    await probe.dispose().catch(() => undefined)
+    if (probe) {
+      await probe.dispose().catch(() => undefined)
+    }
   }
+}
+
+/**
+ * Analyzes a local video file (e.g. a compressed 5-min segment on `/tmp`) directly with Gemini 3.8 Flash
+ * without re-downloading from TOS.
+ */
+export async function understandLocalVideoFileWithGemini(
+  input: UnderstandLocalVideoFileWithGeminiInput,
+): Promise<UnderstandStorageVideoWithSkillResult> {
+  const filePath = compact(input.filePath)
+  if (!filePath) {
+    throw new Error('GEMINI_VIDEO_UNDERSTANDING_FILE_INVALID: missing filePath')
+  }
+  throwIfAborted(input.signal)
+  const rawBuffer = await readFile(filePath)
+  const { fileName, mimeType } = resolveVideoFileNameAndMime(filePath, input.fileName)
+  return await analyzeVideoBufferWithGemini({
+    rawBuffer,
+    fileName,
+    mimeType,
+    input,
+  })
+}
+
+/**
+ * Server-side Gemini 3.8 Flash video understanding via OpenLux native Gemini endpoint.
+ * Preserves ffmpeg duration & scene cut hints, automatically compresses large videos for inline_data,
+ * and returns the exact `UnderstandStorageVideoWithSkillResult` shape used by Stage 1.
+ */
+export async function understandStorageVideoWithGemini(
+  input: UnderstandStorageVideoWithGeminiInput,
+): Promise<UnderstandStorageVideoWithSkillResult> {
+  const storageKey = compact(input.storageKey)
+  if (!storageKey) {
+    throw new Error('GEMINI_VIDEO_UNDERSTANDING_FILE_INVALID: missing storageKey')
+  }
+  throwIfAborted(input.signal)
+
+  const localPath = compact(input.localFilePath)
+  const rawBuffer = localPath ? await readFile(localPath) : await getObjectBuffer(storageKey)
+  const { fileName, mimeType } = resolveVideoFileNameAndMime(storageKey, input.fileName)
+  return await analyzeVideoBufferWithGemini({
+    rawBuffer,
+    fileName,
+    mimeType,
+    input,
+  })
 }

@@ -2,8 +2,13 @@ import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { cnyToPoints, pointsToCny } from './credit-policy'
 import { toMoneyNumber } from './money'
+import {
+  expireUserDueBucketsInTx,
+  hasBucketDelegate,
+  syncBucketsForTransferInTx,
+} from './credit-buckets'
 
-export type CreditOperation = 'recharge' | 'allocate' | 'reclaim' | 'auto_allocate'
+export type CreditOperation = 'recharge' | 'allocate' | 'reclaim' | 'auto_allocate' | 'auto_allocate_revert'
 
 export class CreditLedgerError extends Error {
   constructor(
@@ -95,6 +100,18 @@ function prismaErrorCode(error: unknown): string {
   return error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
     ? error.code
     : ''
+}
+
+export function isDeadlockOrSerializationError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const rec = error as { code?: unknown; message?: unknown; meta?: { code?: unknown }; cause?: unknown }
+  if (rec.code === 'P2034') return true
+  if (rec.meta?.code === '1213' || rec.meta?.code === 1213) return true
+  const msg = typeof rec.message === 'string' ? rec.message.toLowerCase() : ''
+  if (msg.includes('deadlock found') || msg.includes('er_lock_deadlock') || msg.includes('1213')) {
+    return true
+  }
+  return rec.cause && rec.cause !== error ? isDeadlockOrSerializationError(rec.cause) : false
 }
 
 function assertIdempotentAmount(stored: Prisma.Decimal | number, expectedCny: number) {
@@ -194,8 +211,8 @@ export async function rechargeAccountPoints(
       }, { maxWait: 10_000, timeout: 10_000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable })
     } catch (error) {
       const code = prismaErrorCode(error)
-      if (code === 'P2034' && attempt < 2) return await execute(attempt + 1)
-      if (code === 'P2002' || code === 'P2034') {
+      if (isDeadlockOrSerializationError(error) && attempt < 2) return await execute(attempt + 1)
+      if (code === 'P2002' || isDeadlockOrSerializationError(error)) {
         const existing = await replay()
         if (existing) return existing
       }
@@ -213,7 +230,7 @@ async function lockAccounts(tx: Prisma.TransactionClient, ids: string[]) {
 }
 
 type TransferPointsInTxInput = {
-  operation: 'allocate' | 'reclaim' | 'auto_allocate'
+  operation: 'allocate' | 'reclaim' | 'auto_allocate' | 'auto_allocate_revert'
   sourceUserId: string
   targetUserId: string
   points: number
@@ -222,6 +239,7 @@ type TransferPointsInTxInput = {
   idempotencyKey: string | null
   note?: string | null
   freezeId?: string | null
+  now?: Date
 }
 
 export async function transferPointsInTx(
@@ -248,6 +266,17 @@ export async function transferPointsInTx(
       update: { balance: { increment: amountCny } },
     }),
   ])
+
+  await syncBucketsForTransferInTx(tx, {
+    operation,
+    sourceUserId,
+    targetUserId,
+    points,
+    note: input.note,
+    freezeId: input.freezeId,
+    now: input.now,
+    skipUserLock: true,
+  })
   await tx.balanceTransaction.createMany({
     data: [
       {
@@ -327,6 +356,9 @@ async function transferPoints(input: {
     try {
       return await prisma.$transaction(async (tx) => {
         await lockAccounts(tx, [input.sourceUserId, input.targetUserId])
+        if (hasBucketDelegate(tx)) {
+          await expireUserDueBucketsInTx(tx, input.sourceUserId)
+        }
         const existing = await tx.balanceTransaction.findFirst({
       where: {
         userId: input.sourceUserId,
@@ -364,8 +396,8 @@ async function transferPoints(input: {
       }, { maxWait: 10_000, timeout: 10_000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable })
     } catch (error) {
       const code = prismaErrorCode(error)
-      if (code === 'P2034' && attempt < 2) return await execute(attempt + 1)
-      if (code === 'P2002' || code === 'P2034') {
+      if (isDeadlockOrSerializationError(error) && attempt < 2) return await execute(attempt + 1)
+      if (code === 'P2002' || isDeadlockOrSerializationError(error)) {
         const existing = await replay()
         if (existing) return existing
       }
@@ -418,6 +450,9 @@ export async function allocateAccountPointsBulk(input: {
     try {
       return await prisma.$transaction(async (tx) => {
         await lockAccounts(tx, [input.operatorId, ...targetUserIds])
+        if (hasBucketDelegate(tx)) {
+          await expireUserDueBucketsInTx(tx, input.operatorId)
+        }
         const replayRows = await tx.balanceTransaction.findMany({
           where: { userId: input.operatorId, type: 'allocate_out', idempotencyKey: { in: keys } },
           select: { relatedId: true, amount: true },
@@ -453,7 +488,7 @@ export async function allocateAccountPointsBulk(input: {
         }
       }, { maxWait: 10_000, timeout: 30_000, isolationLevel: Prisma.TransactionIsolationLevel.Serializable })
     } catch (error) {
-      if (prismaErrorCode(error) === 'P2034' && attempt < 2) return await execute(attempt + 1)
+      if (isDeadlockOrSerializationError(error) && attempt < 2) return await execute(attempt + 1)
       throw error
     }
   }

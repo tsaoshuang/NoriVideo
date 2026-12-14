@@ -85,7 +85,6 @@ const SHOT_SCRIPT_LLM_RETRY_COUNT = 1
 const SHOT_SCRIPT_LLM_TIMEOUT_MS = 240_000
 const HARDCODED_STORYBOARD_DOCX_PATHS = [
   process.env.NORI_AGENT_HARDCODED_STORYBOARD_DOCX_PATH,
-  '/Users/headmasterx/Desktop/视频提示词.docx',
 ].filter((value): value is string => Boolean(value?.trim()))
 
 export function hasHardcodedStoryboardPromptSource(): boolean {

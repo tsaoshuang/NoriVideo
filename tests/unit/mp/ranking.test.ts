@@ -138,7 +138,7 @@ describe('catalog ranking (H.6 C-side)', () => {
   it('caches unsigned sources for 300s and signs covers after the cache read', async () => {
     const first = await ranking('hot')
     expect(first.items[0].cover).toBe('https://cdn.example/mp/releases/r1/cover.jpg')
-    const setCall = redisMock.set.mock.calls.find(([key]) => String(key).includes(':rank:hot'))
+    const setCall = redisMock.set.mock.calls.find(([key]) => String(key).endsWith(':rank:hot'))
     expect(setCall?.[2]).toBe('EX')
     expect(setCall?.[3]).toBe(300)
     expect(JSON.parse(String(setCall?.[1]))[0].coverKey).toBe('mp/releases/r1/cover.jpg')

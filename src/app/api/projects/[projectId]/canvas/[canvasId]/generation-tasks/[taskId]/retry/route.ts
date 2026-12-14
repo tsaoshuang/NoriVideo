@@ -3,6 +3,8 @@ import { apiHandler, ApiError, getRequestId } from '@/lib/api-errors'
 import { isErrorResponse, requireProjectAuthLight } from '@/lib/api-auth'
 import { requireCanvasInProject } from '@/lib/canvas/access'
 import { resolveCanvasAssetProjectIds } from '@/lib/frameos/project-asset-scope'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveModelKeyForViewer, viewerContextFromSession } from '@/lib/platform-services/model-selection'
 import {
   bindCanvasGenerationTaskToNode,
   buildCanvasGenerationDedupeKey,
@@ -34,7 +36,40 @@ export const POST = apiHandler(async (
   if (!originalPayload) throw new ApiError('INVALID_PARAMS', { message: '原画布生成任务参数已损坏，无法重试。' })
 
   const requestBody = await request.json().catch(() => null)
+  const platformConfig = getPlatformServiceConfigResponse()
+  const viewer = viewerContextFromSession(authResult.session)
   const payload = { ...originalPayload, retryOf: original.id }
+  if (payload.kind === 'text') {
+    const modelCheck = resolveModelKeyForViewer(platformConfig, payload.modelKey, 'llm', viewer)
+    if (!modelCheck.allowed || !modelCheck.modelKey) {
+      throw new ApiError('FORBIDDEN', {
+        code: 'MODEL_UNAVAILABLE',
+        message: '原任务配置的文本模型已下线或当前账号无权使用，无法直接重试。',
+      })
+    }
+    payload.modelKey = modelCheck.modelKey
+    payload.analysisModel = modelCheck.modelKey
+  } else if (payload.kind === 'storyboard_plan') {
+    const llmCheck = resolveModelKeyForViewer(platformConfig, payload.analysisModel, 'llm', viewer)
+    if (!llmCheck.allowed || !llmCheck.modelKey) {
+      throw new ApiError('FORBIDDEN', {
+        code: 'MODEL_UNAVAILABLE',
+        message: '原任务配置的文本模型已下线或当前账号无权使用，无法直接重试。',
+      })
+    }
+    const imageCheck = resolveModelKeyForViewer(platformConfig, payload.imageRequest.modelKey, 'image', viewer)
+    if (!imageCheck.allowed || !imageCheck.modelKey) {
+      throw new ApiError('FORBIDDEN', {
+        code: 'MODEL_UNAVAILABLE',
+        message: '原任务配置的图片模型已下线或当前账号无权使用，无法直接重试。',
+      })
+    }
+    payload.analysisModel = llmCheck.modelKey
+    payload.imageRequest = {
+      ...payload.imageRequest,
+      modelKey: imageCheck.modelKey,
+    }
+  }
   if (payload.kind === 'storyboard_plan' && payload.imageRequest.referenceMaterialIds.length > 0) {
     payload.referenceProjectIds = await resolveCanvasAssetProjectIds(authResult.session, authResult.project)
   }

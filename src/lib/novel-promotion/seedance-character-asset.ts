@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/prisma'
 import type { Prisma } from '@prisma/client'
-import { extractStorageKey, getSignedObjectUrl, getStorageType } from '@/lib/storage'
+import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
+import { getSignedObjectUrl, getStorageType } from '@/lib/storage'
 import { getSeedanceAssetsProvider } from '@/lib/volcengine/seedance-assets-provider'
 import type { SeedanceAssetsApi, SeedanceAssetResult } from '@/lib/volcengine/seedance-assets-contract'
 import { ensureSeedanceProjectAssetGroup } from './seedance-project-asset-group'
@@ -53,7 +54,7 @@ function isPublicHttpUrl(value: string): boolean {
 
 async function resolvePublicImageUrl(imageValue: string): Promise<string> {
   if (isPublicHttpUrl(imageValue)) return imageValue
-  const storageKey = extractStorageKey(imageValue)
+  const storageKey = await resolveStorageKeyFromMediaValue(imageValue)
   if (!storageKey) throw new Error('SEEDANCE_ASSET_IMAGE_URL_INVALID: 角色图片没有可上传的存储地址')
   if (getStorageType() === 'local') {
     throw new Error('SEEDANCE_ASSET_PUBLIC_URL_REQUIRED: 真人素材注册需要公网 TOS 图片地址')
@@ -181,12 +182,27 @@ export async function ensureSeedanceCharacterAsset(input: {
     }
   }
 
-  const active = await waitForActiveAsset({
-    client,
-    assetId,
-    projectName: config.projectName,
-    onStatus: input.onStatus,
-  })
+  let active: SeedanceAssetResult
+  try {
+    active = await waitForActiveAsset({
+      client,
+      assetId,
+      projectName: config.projectName,
+      onStatus: input.onStatus,
+    })
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('SEEDANCE_ASSET_CREATE_FAILED')) {
+      await prisma.characterAppearance.update({
+        where: { id: appearance.id },
+        data: {
+          seedanceAssetStatus: 'Failed',
+          seedanceAssetError: error.message,
+          seedanceAssetSyncedAt: new Date(),
+        },
+      }).catch(() => undefined)
+    }
+    throw error
+  }
   const activeId = active.Id || assetId
   const assetUri = `asset://${activeId}`
   await prisma.characterAppearance.update({

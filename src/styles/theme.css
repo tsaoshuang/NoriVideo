@@ -15,6 +15,10 @@
   --nori-primary: 110 123 255;
   --nori-primary-hover: 95 108 245;
   --nori-primary-text: 163 172 255;
+  --nori-cta: 110 123 255;
+  --nori-cta-hover: 95 108 245;
+  --nori-brand: 110 123 255;
+  --nori-brand-hover: 95 108 245;
   --nori-ink: 255 255 255;
   --nori-a: 1;
   --nori-page-bg: 13 13 13;
@@ -34,71 +38,146 @@
 }
 
 html[data-nori-theme="light"] {
-  --nori-bg-0: 236 238 245;
-  --nori-bg-1: 245 246 250;
+  --nori-bg-0: 246 246 243;
+  --nori-bg-1: 251 251 249;
   --nori-bg-2: 255 255 255;
   --nori-bg-3: 255 255 255;
-  --nori-bg-4: 240 241 246;
-  --nori-bg-5: 228 231 240;
-  --nori-text-1: 22 24 39;
-  --nori-text-2: 61 64 84;
-  --nori-text-3: 88 93 110;
-  --nori-text-4: 94 97 114;
-  --nori-text-5: 112 115 135;
-  --nori-primary: 75 86 216;
-  --nori-primary-hover: 68 76 190;
-  --nori-primary-text: 59 73 183;
-  --nori-ink: 22 24 39;
+  --nori-bg-4: 241 241 236;
+  --nori-bg-5: 231 231 224;
+  --nori-text-1: 23 24 28;
+  --nori-text-2: 69 71 79;
+  --nori-text-3: 99 102 110;
+  --nori-text-4: 111 114 122;
+  --nori-text-5: 154 157 164;
+  --nori-cta: 27 29 34;
+  --nori-cta-hover: 44 47 54;
+  --nori-brand: 42 111 191;
+  --nori-brand-hover: 31 87 153;
+  --nori-primary: 42 111 191;
+  --nori-primary-hover: 31 87 153;
+  --nori-primary-text: 31 87 153;
+  --nori-ink: 23 24 28;
   --nori-a: 1.7;
-  --nori-page-bg: 245 246 250;
+  --nori-page-bg: 246 246 243;
   --nori-color-scheme: light;
+  color-scheme: light;
   --nori-asset-tab-active-bg: var(--fos-primary-soft);
   --nori-asset-tab-active-text: var(--fos-primary-text);
   --nori-text-placeholder-alpha: .7;
   --color-white: #161827;
   --fos-on-cta: #ffffff;
-  --fos-brand-solid: rgb(var(--nori-primary));
-  --fos-brand-solid-hover: rgb(var(--nori-primary-hover));
-  --fos-shadow-card: 0 1px 2px rgb(22 24 39 / .06), 0 8px 24px -12px rgb(22 24 39 / .14);
-  --fos-shadow-pop: 0 24px 64px -16px rgb(22 24 39 / .28), 0 0 0 1px rgb(22 24 39 / .08);
+  --fos-cta: rgb(var(--nori-cta));
+  --fos-cta-hover: rgb(var(--nori-cta-hover));
+  --fos-brand-solid: rgb(var(--nori-brand));
+  --fos-brand-solid-hover: rgb(var(--nori-brand-hover));
+  --fos-shadow-card: 0 1px 2px rgb(23 24 28 / .04), 0 8px 24px -14px rgb(23 24 28 / .10);
+  --fos-shadow-pop: 0 20px 48px -16px rgb(23 24 28 / .22), 0 0 0 1px rgb(23 24 28 / .06);
   --fos-grain: none;
+  --fos-danger: #c42b31;
   --fos-danger-text: #c42b31;
+  --fos-danger-soft: #fceded;
   --fos-warning: #b45309;
-  --fos-success: #146c37;
-  --nori-dm-line: #d6d9e4;
-  --nori-dm-line-strong: #9a9db0;
+  --fos-warning-soft: #fcf1df;
+  --fos-success: #1f7a4d;
+  --fos-success-soft: #e9f5ee;
+  --fos-info: #2a6fbf;
+  --fos-info-soft: #eaf2fb;
+  --nori-dm-line: #e2e1da;
+  --nori-dm-line-strong: #c8c7be;
   --fos-hue-project: #2563ad;
   --fos-hue-tool: #6d43bc;
   --fos-hue-video: #6d43bc;
   --fos-hue-asset: #a03d08;
   --fos-hue-canvas: #a42d70;
-  --nori-s-a9aabb: 92 96 112;
-  --nori-s-d5d6e0: 61 64 84;
-  --nori-s-8d8ea0: 92 96 112;
-  --nori-s-c0c6ff: 59 73 183;
-  --nori-t-fca5a5: 194 43 49;
-  --nori-t-fecaca: 194 43 49;
+  --nori-s-a9aabb: 99 102 110;
+  --nori-s-d5d6e0: 69 71 79;
+  --nori-s-8d8ea0: 99 102 110;
+  --nori-t-fca5a5: 196 43 49;
+  --nori-t-fecaca: 196 43 49;
   --nori-t-fbbf24: 180 83 9;
-  --nori-t-fca5a5: 194 43 49;
-  --nori-t-fecaca: 194 43 49;
-  --nori-s-5b9dff: 37 99 173;
+  --nori-s-5b9dff: 42 111 191;
   --nori-s-fb923c: 160 61 8;
   --nori-s-a78bfa: 109 67 188;
-  --nori-s-34d399: 21 128 61;
-  --nori-t-62d99b: 20 108 55;
-  --nori-t-8ff0b9: 20 108 55;
-  --nori-t-fbbf24: 180 83 9;
+  --nori-s-34d399: 31 122 77;
+  --nori-t-62d99b: 31 122 77;
+  --nori-t-8ff0b9: 31 122 77;
   --nori-t-f59e0b: 180 83 9;
   --nori-s-fbbf24: 180 83 9;
-  --nori-s-38bdf8: 37 99 173;
+  --nori-s-38bdf8: 42 111 191;
   --nori-s-f472b6: 164 45 112;
 }
 
 html[data-nori-theme="light"] :not(.nori-force-dark):not(.nori-force-dark *) {
-  --nori-s-a9aabb: 92 96 112;
-  --nori-s-d5d6e0: 61 64 84;
-  --nori-s-8d8ea0: 92 96 112;
-  --fos-success: #146c37;
+  --nori-s-a9aabb: 99 102 110;
+  --nori-s-d5d6e0: 69 71 79;
+  --nori-s-8d8ea0: 99 102 110;
+  --fos-success: #1f7a4d;
+  --fos-success-soft: #e9f5ee;
   --fos-warning: #b45309;
-  --fos-info: #2563ad;
+  --fos-warning-soft: #fcf1df;
+  --fos-danger: #c42b31;
+  --fos-danger-text: #c42b31;
+  --fos-danger-soft: #fceded;
+  --fos-info: #2a6fbf;
+  --fos-info-soft: #eaf2fb;
+}
+
+/* Inherit light tokens from the root. Forced-dark surfaces reset them locally. */
+html[data-nori-theme="light"] {
+  --nori-t-8f9bff: 4 61 114;
+  --nori-t-c7ccff: 1 32 64;
+  --nori-t-c9ceff: 1 31 62;
+  --nori-t-8b7bff: 2 75 138;
+  --nori-t-a5b4fc: 1 47 90;
+  --nori-t-c7d2fe: 4 30 57;
+  --nori-t-5b6cff: 7 89 161;
+  --nori-t-7c66ff: 1 86 158;
+  --nori-t-b8c0ff: 1 39 77;
+  --nori-t-7c88ff: 6 73 132;
+  --nori-t-8b9bff: 4 62 114;
+  --nori-t-2a2f63: 115 160 212;
+  --nori-s-7c66ff: 132 189 255;
+  --nori-s-7c88ff: 120 183 253;
+  --nori-s-828eff: 118 181 251;
+  --nori-s-6c5cff: 140 193 252;
+  --nori-s-8b7bff: 121 184 254;
+  --nori-s-6366f1: 138 192 254;
+  --nori-s-5b6cff: 136 191 253;
+  --nori-s-7091ff: 118 181 252;
+  --nori-s-8f9bff: 108 177 253;
+  --nori-s-3265ff: 143 194 252;
+  --nori-s-c7ccff: 175 212 255;
+  --nori-s-829aff: 115 178 250;
+  --nori-s-c9ceff: 179 214 255;
+  --nori-s-7e8aff: 121 182 251;
+  --nori-s-4b78ff: 134 189 252;
+  --nori-s-a5b4fc: 117 170 230;
+  --nori-s-c7d2fe: 183 216 253;
+  --nori-s-4656d8: 155 200 251;
+  --nori-s-c0c6ff: 124 164 209;
+  --nori-s-d6daff: 198 224 255;
+  --nori-s-5360e8: 146 195 251;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* The reveal supplies the color transition. Paint the new controls once,
+     without interpolating each descendant behind the moving clip. */
+  html.nori-theme-switching body,
+  html.nori-theme-switching body *,
+  html.nori-theme-switching body *::before,
+  html.nori-theme-switching body *::after {
+    transition: none !important;
+  }
+  html.nori-theme-switching::view-transition-old(root),
+  html.nori-theme-switching::view-transition-new(root) {
+    animation: none;
+    mix-blend-mode: normal;
+  }
+  html.nori-theme-switching::view-transition-new(root) {
+    animation: nori-theme-reveal 560ms steps(12, end) both;
+  }
+  @keyframes nori-theme-reveal {
+    from { clip-path: circle(0 at var(--nori-theme-switch-center)); }
+    to { clip-path: circle(var(--nori-theme-switch-radius) at var(--nori-theme-switch-center)); }
+  }
 }

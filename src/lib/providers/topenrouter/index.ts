@@ -1,4 +1,9 @@
-export { listTopenrouterCatalogModels, getTopenrouterModelDefinition } from './catalog'
+export {
+  listTopenrouterCatalogModels,
+  listTopenrouterSelectableModels,
+  getTopenrouterModelDefinition,
+  isTopenrouterWanModelId,
+} from './catalog'
 export type { TopenrouterModelDefinition } from './catalog'
 export { TOPENROUTER_DEFAULT_BASE_URL, TopenrouterHttpError, buildTopenrouterUrl, requestTopenrouter } from './client'
 export {
@@ -11,7 +16,7 @@ export {
   requireTopenrouterAssetId,
   resolveTopenrouterImageToAssetUri,
 } from './assets'
-export { generateTopenrouterVideo } from './video'
+export { buildTopenrouterVideoRequest, generateTopenrouterVideo } from './video'
 export { pollTopenrouterTask, queryTopenrouterTaskStatus } from './poll'
 export { decodeTopenrouterExternalToken, encodeTopenrouterExternalToken, formatTopenrouterExternalId } from './external-id'
-export type { TopenrouterGenerateRequestOptions, TopenrouterVideoModelId } from './types'
+export type { TopenrouterGenerateRequestOptions, TopenrouterVideoModelId, TopenrouterVideoProtocol } from './types'

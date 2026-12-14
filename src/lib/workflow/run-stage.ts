@@ -1,6 +1,8 @@
 import { prisma } from '@/lib/prisma'
 import { submitTask } from '@/lib/task/submitter'
 import { TASK_TYPE, type TaskType } from '@/lib/task/types'
+import { getProjectModelConfig } from '@/lib/config-service'
+import { resolveProjectModelCapabilityGenerationOptions } from '@/lib/config-service'
 import { type WorkflowStage, type WorkflowStageStatus } from './types'
 import { checkRunPreconditions, isStageActive } from './stage-machine'
 import { ApiError } from '@/lib/api-errors'
@@ -96,14 +98,89 @@ export async function runStage(params: {
   const taskType = resolveStageTaskType(stage, params.episodeId || null)
   const npProject = await prisma.novelPromotionProject.findUnique({
     where: { projectId },
-    select: { id: true },
+    select: {
+      id: true,
+      analysisModel: true,
+      videoModel: true,
+      audioModel: true,
+    },
   })
   if (!npProject) {
     throw new ApiError('NOT_FOUND', { message: 'novel_promotion_project_not_found' })
   }
 
+  // BILL-033 & BILL-042: Strip untrusted client billing/model override fields before submitting stage task,
+  // then backfill authoritative server-side project model configuration for billing & execution parity.
+  const sanitizedInput: Record<string, unknown> = { ...(params.input || {}) }
+  for (const forbiddenKey of [
+    'analysisModel',
+    'characterModel',
+    'locationModel',
+    'storyboardModel',
+    'editModel',
+    'videoModel',
+    'audioModel',
+    'model',
+    'modelKey',
+    'modelId',
+    'maxInputTokens',
+    'maxOutputTokens',
+    'billingInfo',
+    'firstLastFrame',
+    'maxSeconds',
+    'duration',
+    'count',
+    'candidateCount',
+    'resolution',
+    'generationOptions',
+  ]) {
+    delete sanitizedInput[forbiddenKey]
+  }
+
+  let authoritativeAnalysisModel = npProject.analysisModel || null
+  let authoritativeVideoModel = npProject.videoModel || null
+  let authoritativeAudioModel = npProject.audioModel || null
+  if (typeof prisma.userPreference?.findUnique === 'function') {
+    const projectModels = await getProjectModelConfig(projectId, userId).catch(() => null)
+    if (projectModels) {
+      authoritativeAnalysisModel = projectModels.analysisModel || authoritativeAnalysisModel
+      authoritativeVideoModel = projectModels.videoModel || authoritativeVideoModel
+      authoritativeAudioModel = projectModels.audioModel || authoritativeAudioModel
+    }
+  }
+
+  const authoritativeStageFields: Record<string, unknown> = {}
+  if (stage === 'config' || stage === 'script' || stage === 'storyboard') {
+    if (!authoritativeAnalysisModel) {
+      throw new ApiError('INVALID_PARAMS', { message: '请先配置分析模型后再运行该阶段。' })
+    }
+    authoritativeStageFields.analysisModel = authoritativeAnalysisModel
+  } else if (stage === 'videos') {
+    if (!authoritativeVideoModel) {
+      throw new ApiError('INVALID_PARAMS', { message: '请先配置视频模型后再运行该阶段。' })
+    }
+    authoritativeStageFields.videoModel = authoritativeVideoModel
+    if (typeof prisma.userPreference?.findUnique === 'function') {
+      const videoOptions = await resolveProjectModelCapabilityGenerationOptions({
+        projectId,
+        userId,
+        modelType: 'video',
+        modelKey: authoritativeVideoModel,
+      }).catch(() => null)
+      if (videoOptions && Object.keys(videoOptions).length > 0) {
+        authoritativeStageFields.generationOptions = videoOptions
+      }
+    }
+  } else if (stage === 'voice') {
+    if (!authoritativeAudioModel) {
+      throw new ApiError('INVALID_PARAMS', { message: '请先配置语音模型后再运行该阶段。' })
+    }
+    authoritativeStageFields.audioModel = authoritativeAudioModel
+  }
+
   const payload: Record<string, unknown> = {
-    ...(params.input || {}),
+    ...sanitizedInput,
+    ...authoritativeStageFields,
     workflowStage: stage,
     episodeId: params.episodeId || null,
     flowId: `workflow_${stage}`,
@@ -133,34 +210,49 @@ export async function runStage(params: {
     requestId: params.requestId || null,
   })
 
-  await prisma.workflowStageState.upsert({
-    where: {
-      userId_projectId_scopeId_stageKey: { userId, projectId, scopeId, stageKey: stage },
-    },
-    create: {
-      userId,
-      projectId,
-      scopeId,
-      stageKey: stage,
-      status: 'queued',
-      progress: 0,
-      lastTaskId: result.taskId,
-      lastRunId: result.runId || null,
-      blocker: null,
-      errorCode: null,
-      errorMessage: null,
-    },
-    update: {
-      status: 'queued',
-      progress: 0,
-      lastTaskId: result.taskId,
-      lastRunId: result.runId || null,
-      blocker: null,
-      errorCode: null,
-      errorMessage: null,
-      updatedAt: new Date(),
-    },
-  })
+  // Guard against a fast worker already advancing this task beyond 'queued'
+  // before runStage finishes persisting the initial stage state.
+  const existingAfterSubmit = typeof prisma.workflowStageState.findFirst === 'function'
+    ? await prisma.workflowStageState.findFirst({
+      where: { userId, projectId, scopeId, stageKey: stage },
+      select: { status: true, lastTaskId: true },
+    })
+    : null
+  const alreadyAdvancedForTask = existingAfterSubmit?.lastTaskId === result.taskId
+    && existingAfterSubmit.status !== 'queued'
+    && existingAfterSubmit.status !== 'idle'
+    && existingAfterSubmit.status !== 'stale'
+
+  if (!alreadyAdvancedForTask) {
+    await prisma.workflowStageState.upsert({
+      where: {
+        userId_projectId_scopeId_stageKey: { userId, projectId, scopeId, stageKey: stage },
+      },
+      create: {
+        userId,
+        projectId,
+        scopeId,
+        stageKey: stage,
+        status: 'queued',
+        progress: 0,
+        lastTaskId: result.taskId,
+        lastRunId: result.runId || null,
+        blocker: null,
+        errorCode: null,
+        errorMessage: null,
+      },
+      update: {
+        status: 'queued',
+        progress: 0,
+        lastTaskId: result.taskId,
+        lastRunId: result.runId || null,
+        blocker: null,
+        errorCode: null,
+        errorMessage: null,
+        updatedAt: new Date(),
+      },
+    })
+  }
 
   return {
     stage,
@@ -233,11 +325,13 @@ export async function retryStage(params: {
 
 export async function approveStage(params: {
   userId: string
+  actorId?: string | null
   projectId: string
   stage: WorkflowStage
   episodeId?: string | null
 }) {
   const { userId, projectId, stage } = params
+  const approverId = params.actorId?.trim() || userId
   const scopeId = params.episodeId || 'project'
 
   const row = await prisma.workflowStageState.findUnique({
@@ -265,13 +359,13 @@ export async function approveStage(params: {
       status: 'approved',
       reviewState: 'confirmed',
       approvedAt: now,
-      approvedBy: userId,
+      approvedBy: approverId,
     },
     update: {
       status: 'approved',
       reviewState: 'confirmed',
       approvedAt: now,
-      approvedBy: userId,
+      approvedBy: approverId,
       blocker: null,
       updatedAt: now,
     },
@@ -314,9 +408,8 @@ export async function unapproveStage(params: {
     },
   })
 
-  const { WORKFLOW_STAGES } = await import('./types')
-  const stageIdx = WORKFLOW_STAGES.indexOf(stage)
-  const downstreamStages = WORKFLOW_STAGES.slice(stageIdx + 1)
+  const { getDownstreamStages } = await import('./stage-machine')
+  const downstreamStages = getDownstreamStages(stage)
 
   if (downstreamStages.length > 0) {
     await prisma.workflowStageState.updateMany({

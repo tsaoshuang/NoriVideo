@@ -18,6 +18,7 @@ export interface FrameosMaterialItem {
   resultUrl: string | null
   storageKey: string | null
   url: string | null
+  canReturnToPersonal?: boolean
   metadata?: Record<string, unknown> | null
   voice?: { materialId: string; title: string | null; url: string | null } | null
   deletedAt?: string | null

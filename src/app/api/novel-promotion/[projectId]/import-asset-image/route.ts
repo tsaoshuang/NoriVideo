@@ -44,6 +44,8 @@ export const POST = apiHandler(async (
     throw new ApiError('INVALID_PARAMS', { message: '请选择有效的图片素材和资产。' })
   }
 
+  const { canActorAccessMaterial } = await import('@/lib/frameos/material-ownership')
+  const { requireMaterialProjectAccess } = await import('@/lib/frameos/material-access')
   const material = await prisma.frameosMaterial.findFirst({
     where: {
       id: materialId,
@@ -54,15 +56,18 @@ export const POST = apiHandler(async (
     },
     select: {
       id: true,
+      projectId: true,
+      personalOwnerId: true,
       title: true,
       storageKey: true,
       resultUrl: true,
     },
   })
   const imageValue = material?.storageKey || material?.resultUrl || ''
-  if (!material || !imageValue) {
+  if (!material || !imageValue || !canActorAccessMaterial(authResult.session, material)) {
     throw new ApiError('NOT_FOUND', { message: '所选图片素材不存在或当前账号不可用。' })
   }
+  await requireMaterialProjectAccess(prisma, authResult.session, material.projectId)
   const media = await resolveMediaRefFromLegacyValue(imageValue)
 
   if (kind === 'character') {

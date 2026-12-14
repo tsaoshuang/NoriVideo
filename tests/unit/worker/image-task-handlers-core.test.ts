@@ -97,7 +97,7 @@ describe('worker image-task-handlers-core', () => {
   })
 
   it('updates location image with expected generation options and persistence payload', async () => {
-    prismaMock.locationImage.findUnique.mockResolvedValue({
+    prismaMock.locationImage.findFirst.mockResolvedValue({
       id: 'location-image-1',
       locationId: 'location-1',
       imageUrl: 'cos/location-old.png',
@@ -138,7 +138,7 @@ describe('worker image-task-handlers-core', () => {
   })
 
   it('uses the character-matching aspect ratio when modifying project prop images', async () => {
-    prismaMock.locationImage.findUnique.mockResolvedValueOnce({
+    prismaMock.locationImage.findFirst.mockResolvedValueOnce({
       id: 'prop-image-1',
       locationId: 'prop-1',
       imageUrl: 'cos/prop-old.png',
@@ -166,7 +166,7 @@ describe('worker image-task-handlers-core', () => {
   })
 
   it('updates storyboard panel image and keeps candidateImages reset', async () => {
-    prismaMock.novelPromotionPanel.findUnique.mockResolvedValue({
+    prismaMock.novelPromotionPanel.findFirst.mockResolvedValue({
       id: 'panel-1',
       storyboardId: 'storyboard-1',
       panelIndex: 0,

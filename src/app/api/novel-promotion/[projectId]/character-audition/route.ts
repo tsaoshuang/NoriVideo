@@ -5,6 +5,7 @@ import { apiHandler, ApiError, getRequestId } from '@/lib/api-errors'
 import { submitTask } from '@/lib/task/submitter'
 import { resolveRequiredTaskLocale } from '@/lib/task/resolve-locale'
 import { TASK_TYPE } from '@/lib/task/types'
+import { resolveBuiltinCapabilitiesByModelKey } from '@/lib/model-capabilities/lookup'
 import { parseModelKeyStrict } from '@/lib/model-config-contract'
 import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
 import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
@@ -16,9 +17,15 @@ function cleanText(value: unknown, maximum: number) {
 
 function isSeedance2Model(modelKey: string) {
   const parsed = parseModelKeyStrict(resolveRuntimeModelKey(modelKey) || modelKey)
-  return (parsed?.provider === 'kuaizi' || parsed?.provider === 'topenrouter')
+  if (!parsed) return false
+  if (parsed.provider === 'bopbop') {
+    return parsed.modelId.startsWith('seedance2.0') || parsed.modelId.startsWith('seedance2.5')
+  }
+  return (parsed.provider === 'kuaizi' || parsed.provider === 'topenrouter' || parsed.provider === 'bytestream')
     && (
       /^doubao-seedance-2-0(?:-|$)/.test(parsed.modelId)
+      || parsed.modelId === 'doubao-seedance-2-5'
+      || parsed.modelId === 'doubao-seedance-2-5-flash'
       || parsed.modelId === 'doubao-seedance-2-5-260628'
       || parsed.modelId === 'doubao-seedance-2-5-260628-intl'
       || parsed.modelId === 'doubao-seedance-2-5-260628-exp'
@@ -99,9 +106,12 @@ export const POST = apiHandler(async (
     throw new ApiError('FORBIDDEN', { message: viewerAccess.reason })
   }
   const videoModel = viewerAccess.modelKey
-  if (!isSeedance2Model(videoModel)) {
+  const runtimeVideoModel = viewerAccess.runtimeModelKey || videoModel
+  if (!isSeedance2Model(runtimeVideoModel)) {
     throw new ApiError('INVALID_PARAMS', { message: '请选择 Seedance 2.0/2.5 模型并填写试镜提示词。' })
   }
+  const capabilities = resolveBuiltinCapabilitiesByModelKey('video', runtimeVideoModel)
+  const supportGenerateAudio = capabilities?.video?.supportGenerateAudio === true
 
   const character = await prisma.novelPromotionCharacter.findFirst({
     where: { id: characterId, novelPromotionProject: { projectId } },
@@ -146,11 +156,11 @@ export const POST = apiHandler(async (
     modelId: videoModel,
     duration: 5,
     resolution: '720p',
-    generateAudio: true,
+    ...(supportGenerateAudio ? { generateAudio: true } : {}),
     generationOptions: {
       duration: 5,
       resolution: '720p',
-      generateAudio: true,
+      ...(supportGenerateAudio ? { generateAudio: true } : {}),
       generationMode: 'normal',
     },
   }

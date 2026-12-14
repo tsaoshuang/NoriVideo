@@ -6,6 +6,20 @@
   "apiConfig": "API and Model Configuration",
   "apiConfigHint": "Configure text, image, video, audio, and enhancement models used by project workflow stages.",
   "logout": "Logout",
+  "editUsername": {
+    "editButton": "Edit Username",
+    "saveButton": "Save",
+    "savingButton": "Saving...",
+    "cancelButton": "Cancel",
+    "placeholder": "Enter new username (2-64 chars)",
+    "hint": "2-64 characters; phone numbers and deleted- prefix are not allowed.",
+    "savedNotice": "Username updated",
+    "saveFailed": "Failed to update username. Please try again.",
+    "errorLength": "Username must be between 2 and 64 characters.",
+    "errorChars": "Username cannot contain control characters or < >.",
+    "errorDeletedPrefix": "Username cannot start with deleted-.",
+    "errorPhone": "For privacy, a phone number cannot be used as a username."
+  },
   "quickLinks": {
     "projects": "Project Workspace",
     "projectsHint": "Return to projects, create projects, and enter the production workflow.",

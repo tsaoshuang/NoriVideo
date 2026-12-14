@@ -296,10 +296,11 @@ function TreeRow({
       type="button"
       onClick={onClick}
       aria-label={path || label}
-      aria-current={active ? 'page' : undefined}
+      aria-current={active && depth > 0 ? 'page' : undefined}
+      data-active-source={active && depth === 0 ? 'true' : undefined}
       title={path || label}
-      className="flex w-full items-center gap-2 rounded-[8px] py-2 pr-3 text-left text-[13px]"
-      style={{ paddingLeft: 12 + depth * 16, background: active ? 'var(--fos-primary-soft)' : 'transparent', color: active ? 'var(--fos-primary-text)' : 'var(--fos-text-2)', fontWeight: active ? 700 : 500 }}
+      className="fal-tree-row flex w-full flex-none items-center gap-2 py-2 pr-3 text-left text-[13px]"
+      style={{ paddingLeft: 12 + depth * 16 }}
     >
       {caret ? <AppIcon name="chevronDown" className="h-3 w-3 shrink-0 text-[var(--fos-text-4)]" /> : <span className="w-3 shrink-0" />}
       {icon ? <AppIcon name={icon as never} className="h-4 w-4 shrink-0" /> : null}
@@ -348,10 +349,14 @@ export function FosAssetLibrary() {
     ['assetWrite'],
   )
 
+  const isConcreteProjectId = (id: string | null | undefined): id is string => (
+    Boolean(id) && id !== 'personal' && id !== 'global' && id !== 'global-asset-hub'
+  )
+
   const voiceHandlerFor = (asset: Asset): (() => void) | undefined => {
     if (asset.category !== 'characters' || !canEditAssets) return undefined
     if (asset.materialId) return () => setVoiceTarget(asset)
-    if (selectedProjectId) return () => router.push({ pathname: `/workflow/${selectedProjectId}/workbench-premium2/assets/timbre`, query: { characterId: asset.id } })
+    if (isConcreteProjectId(selectedProjectId)) return () => router.push({ pathname: `/workflow/${selectedProjectId}/workbench-premium2/assets/timbre`, query: { characterId: asset.id } })
     return () => setVoiceTarget(asset)
   }
 
@@ -671,8 +676,8 @@ export function FosAssetLibrary() {
               <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm" disabled={showingLoading || deletableAssets.length === 0 || mutationBusy.current} onClick={() => setSelectedAssetKeys(allDeletableSelected ? [] : deletableAssets.map((asset) => asset.key))}>{allDeletableSelected ? '取消全选' : deletableIncludesInherited ? '全选上传与继承资产' : '全选上传资产'}</button>
               <button type="button" className="fos-btn fos-btn-danger fos-btn-sm" disabled={showingLoading || selectedMaterialIds.length === 0 || selectedMaterialIds.length > 200 || mutationBusy.current} title={deletableIncludesInherited ? '仅删除当前目录勾选的上传或继承资产；每批最多 200 个' : '仅删除当前目录勾选的上传资产；每批最多 200 个'} onClick={() => setBatchDeleteTarget(selectedMaterialIds)}><AppIcon name="trash" className="h-3.5 w-3.5" />批量删除{selectedMaterialIds.length > 0 ? ` (${selectedMaterialIds.length})` : ''}</button>
             </> : null}
-            {selectedProjectId ? <Link href={{ pathname: `/workflow/${selectedProjectId}/workbench-premium2/assets/${categoryPath}` }} className="fos-btn fos-btn-ghost fos-btn-sm"><AppIcon name="plus" className="h-3.5 w-3.5" />新增资产</Link> : null}
-            <button type="button" className="fos-btn fos-btn-primary fos-btn-sm" disabled={!canEditAssets} title={canEditAssets ? `批量上传图片到 ${sourceLabel}/${CATEGORY_LABELS[category]}` : '当前角色没有资产编辑权限'} onClick={() => { uploadedCategory.current = null; setUploadOpen(true) }}><AppIcon name="upload" className="h-3.5 w-3.5" />批量上传图片</button>
+            {isConcreteProjectId(selectedProjectId) ? <Link href={{ pathname: `/workflow/${selectedProjectId}/workbench-premium2/assets/${categoryPath}` }} className="fos-btn fos-btn-ghost fos-btn-sm"><AppIcon name="plus" className="h-3.5 w-3.5" />新增资产</Link> : null}
+            <button type="button" className="fos-btn fos-btn-primary fos-btn-sm" disabled={!canEditAssets} title={canEditAssets ? `批量上传图片到 ${sourceLabel}/${CATEGORY_LABELS[category]}` : '当前角色没有资产编辑权限'} onClick={() => { uploadedCategory.current = null; uploadedProjectId.current = null; setUploadOpen(true) }}><AppIcon name="upload" className="h-3.5 w-3.5" />批量上传图片</button>
             <button type="button" onClick={() => void loadAssets()} className="fos-btn fos-btn-ghost fos-btn-sm" disabled={loading}>
               <AppIcon name="refresh" className={`h-3.5 w-3.5${loading ? ' animate-spin' : ''}`} />刷新
             </button>
@@ -789,7 +794,8 @@ export function FosAssetLibrary() {
             uploadedCategory.current = frameosAssetCategoryFromMetadata(material.metadata)
             uploadedProjectId.current = material.projectId
             const asset = mapClassifiedMaterial(material, sourceLabel)
-            if (asset?.category === category && material.projectId === selectedProjectId) {
+            const expectedProjectId = selectedProjectId || 'global'
+            if (asset?.category === category && material.projectId === expectedProjectId) {
               setAssets((current) => [asset, ...current.filter((item) => item.key !== asset.key)])
             }
           }}
@@ -799,7 +805,12 @@ export function FosAssetLibrary() {
             if (next === 'character' || next === 'location' || next === 'prop') {
               setCategory(next === 'character' ? 'characters' : next === 'prop' ? 'items' : 'environments')
             }
-            if (uploadedProjectId.current) setSelectedProjectId(uploadedProjectId.current)
+            if (uploadedProjectId.current) {
+              const nextProjectId = uploadedProjectId.current === 'global' || uploadedProjectId.current === 'global-asset-hub'
+                ? null
+                : uploadedProjectId.current
+              setSelectedProjectId(nextProjectId)
+            }
             void loadAssets()
           }}
         />

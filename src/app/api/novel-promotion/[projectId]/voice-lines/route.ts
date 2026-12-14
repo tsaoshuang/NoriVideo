@@ -4,6 +4,7 @@ import { prisma } from '@/lib/prisma'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { resolveMediaRef, resolveMediaRefFromLegacyValue } from '@/lib/media/service'
+import { assertOwnedMediaValueForWrite } from '@/lib/media/storage-ownership'
 
 async function getNovelPromotionProject(projectId: string) {
   const novelPromotionProject = await prisma.novelPromotionProject.findUnique({
@@ -329,9 +330,24 @@ export const PATCH = apiHandler(async (
       updateData.speaker = speaker.trim()
     }
     if (audioUrl !== undefined) {
-      updateData.audioUrl = audioUrl // 支持清空音频 (传 null)
-      const media = await resolveMediaRefFromLegacyValue(audioUrl)
-      updateData.audioMediaId = media?.id || null
+      if (audioUrl === null || audioUrl === '') {
+        updateData.audioUrl = null
+        updateData.audioMediaId = null
+      } else {
+        if (typeof audioUrl !== 'string') {
+          throw new ApiError('INVALID_PARAMS', { message: 'audioUrl 必须为字符串或 null。' })
+        }
+        await assertOwnedMediaValueForWrite({
+          rawValue: audioUrl,
+          workspaceOwnerId: authResult.session.user.id,
+          projectId,
+          allowExternalHttps: false,
+        })
+        const trimmedAudioUrl = audioUrl.trim()
+        const media = await resolveMediaRefFromLegacyValue(trimmedAudioUrl)
+        updateData.audioUrl = media?.url || trimmedAudioUrl
+        updateData.audioMediaId = media?.id || null
+      }
     }
     if (matchedPanelId !== undefined) {
       const matchedPanelData = await resolveMatchedPanelData(

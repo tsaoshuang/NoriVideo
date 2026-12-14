@@ -35,12 +35,14 @@ import {
   isUsableKuaiziKzep,
 } from './platform-services/config'
 import {
-  isCustomerModelVisibleForViewer,
   isInternalModelViewer,
   resolveBusinessModelRouteForViewer,
   resolveCustomerModelRoutingOverride,
+  resolveEffectiveRoute,
+  resolveModelKeyForViewer,
   type ModelViewerContext,
 } from './platform-services/model-selection'
+import { TEAM_MODEL_PROVIDER_ID } from './platform-services/team-model-mappings-contract'
 import { getAccountActorContext } from './account/request-context'
 import { KUAIZI_SEEDANCE_25_INTL_MODEL_KEY } from './providers/kuaizi/catalog'
 import {
@@ -297,26 +299,36 @@ export async function resolveModelSelection(
   viewer?: ModelViewerContext | null,
 ): Promise<ModelSelection> {
   const requested = assertModelKey(model, `${mediaType} model`)
+  const platformConfig = getPlatformServiceConfigResponse()
+  const effectiveViewer = buildEffectiveViewer(userId, viewer)
+  const internalViewer = isInternalModelViewer(platformConfig, effectiveViewer)
+  const hasV2Routes = Array.isArray(platformConfig.catalogRoutes) && platformConfig.catalogRoutes.length > 0
+  const effectiveRequestedRoute = resolveEffectiveRoute(platformConfig, requested.modelKey, effectiveViewer)
   const businessModel = findNoriBusinessModel(requested.modelKey)
-  if (businessModel ? businessModel.type !== mediaType : !businessModel && requested.provider === 'nori') {
+  const knownNoriRouteType = effectiveRequestedRoute?.type || businessModel?.type || null
+
+  if (knownNoriRouteType ? knownNoriRouteType !== mediaType : requested.provider === 'nori') {
     throw new Error(`MODEL_TYPE_MISMATCH: ${requested.modelKey} is not a ${mediaType} model`)
   }
-  if (!businessModel && requested.provider !== 'nori') {
-    const configured = fixedPlatformModels().find((model) => (
-      model.provider === requested.provider && model.modelId === requested.modelId
+  if (!knownNoriRouteType && requested.provider !== 'nori') {
+    const configured = fixedPlatformModels().find((item) => (
+      item.provider === requested.provider && item.modelId === requested.modelId
     ))
     if (configured && configured.type !== mediaType) {
       throw new Error(`MODEL_TYPE_MISMATCH: ${requested.modelKey} is not a ${mediaType} model`)
     }
   }
-  const platformConfig = getPlatformServiceConfigResponse()
-  const effectiveViewer = buildEffectiveViewer(userId, viewer)
-  const internalViewer = isInternalModelViewer(platformConfig, effectiveViewer)
   let runtimeModelKey: string | null = null
-  if (internalViewer && !businessModel && requested.provider !== 'nori') {
-    // Internal full-view accounts can directly invoke configured platform models
-    // (including models hidden from customers), except video models explicitly
-    // turned OFF via admin modelEnabled.
+  if (requested.provider === TEAM_MODEL_PROVIDER_ID) {
+    const normalizedType = mediaType === 'lipsync' ? 'video' : mediaType
+    const teamAccess = resolveModelKeyForViewer(platformConfig, requested.modelKey, normalizedType, effectiveViewer)
+    if (!teamAccess.allowed) {
+      throw new Error(`MODEL_NOT_ADMIN_ENABLED: ${requested.modelKey}`)
+    }
+    runtimeModelKey = teamAccess.runtimeModelKey
+  } else if (internalViewer && !knownNoriRouteType && requested.provider !== 'nori') {
+    // Internal full-view debug accounts can directly invoke any configured usable
+    // platform provider model so operators can benchmark all upstream channels.
     const directModel = fixedPlatformModels().find((item) => (
       item.provider === requested.provider && item.modelId === requested.modelId && item.type === mediaType
     ))
@@ -324,7 +336,8 @@ export async function resolveModelSelection(
       throw new Error(`MODEL_NOT_FOUND: ${requested.modelKey} is not enabled for ${mediaType}`)
     }
     if (
-      mediaType === 'video'
+      !hasV2Routes
+      && mediaType === 'video'
       && isPlatformVideoModel(requested.modelKey)
       && !isPlatformVideoModelEnabled(requested.modelKey)
     ) {
@@ -333,10 +346,13 @@ export async function resolveModelSelection(
     runtimeModelKey = requested.modelKey
   } else {
     const normalizedType = mediaType === 'lipsync' ? 'video' : mediaType
-    let controlledModelKey = normalizeProjectBusinessModelKey(requested.modelKey, normalizedType)
+    let controlledModelKey = effectiveRequestedRoute
+      ? effectiveRequestedRoute.key
+      : normalizeProjectBusinessModelKey(requested.modelKey, normalizedType)
     let matchedCustomerOverrideBusiness = ''
     if (controlledModelKey === '__unrouted__' || controlledModelKey === '__ambiguous__') {
-      const matched = platformConfig.businessModels.find((candidate) => (
+      const candidates = hasV2Routes ? platformConfig.catalogRoutes : platformConfig.businessModels
+      const matched = candidates.find((candidate) => (
         candidate.type === normalizedType
         && resolveCustomerModelRoutingOverride(platformConfig, candidate.key, effectiveViewer) === requested.modelKey
       ))
@@ -347,33 +363,43 @@ export async function resolveModelSelection(
         throw new Error(`MODEL_NOT_ADMIN_ENABLED: ${requested.modelKey}`)
       }
     }
-    const resolvedBusinessKey = businessModel?.key || matchedCustomerOverrideBusiness || (findNoriBusinessModel(controlledModelKey)?.key || '')
-    const explicitCustomerRoute = resolvedBusinessKey
-      ? resolveCustomerModelRoutingOverride(platformConfig, resolvedBusinessKey, effectiveViewer)
-      : ''
-    runtimeModelKey = resolvedBusinessKey
-      ? (resolveBusinessModelRouteForViewer(platformConfig, resolvedBusinessKey, effectiveViewer) || resolveRuntimeModelKey(resolvedBusinessKey, effectiveViewer))
-      : resolveRuntimeModelKey(controlledModelKey, effectiveViewer)
+    const resolvedRouteKey = effectiveRequestedRoute?.key
+      || businessModel?.key
+      || matchedCustomerOverrideBusiness
+      || (resolveEffectiveRoute(platformConfig, controlledModelKey, effectiveViewer)?.key || '')
+      || (findNoriBusinessModel(controlledModelKey)?.key || '')
+    const resolvedEffective = resolvedRouteKey
+      ? resolveEffectiveRoute(platformConfig, resolvedRouteKey, effectiveViewer)
+      : null
+    if (!internalViewer && resolvedEffective && !resolvedEffective.enabled) {
+      throw new Error(`MODEL_NOT_ADMIN_ENABLED: ${requested.modelKey}`)
+    }
+    runtimeModelKey = resolvedEffective?.targetModelKey
+      || (resolvedRouteKey
+        ? (resolveBusinessModelRouteForViewer(platformConfig, resolvedRouteKey, effectiveViewer) || resolveRuntimeModelKey(resolvedRouteKey, effectiveViewer))
+        : resolveRuntimeModelKey(controlledModelKey, effectiveViewer))
     if (!runtimeModelKey) {
       throw new Error(`MODEL_ROUTE_NOT_CONFIGURED: ${requested.modelKey}`)
     }
-    const customerVisibleBusiness = resolvedBusinessKey
-      ? isCustomerModelVisibleForViewer(platformConfig, resolvedBusinessKey, effectiveViewer)
-        || Object.values(platformConfig.customerModelOverrides || {}).some((overrides) => overrides[resolvedBusinessKey] === true)
-      : false
-    if (
-      mediaType === 'video'
-      && isPlatformVideoModel(runtimeModelKey)
-      && !isPlatformVideoModelEnabled(runtimeModelKey)
-      && (internalViewer || (!customerVisibleBusiness && !explicitCustomerRoute))
-    ) {
-      throw new Error(`MODEL_NOT_ADMIN_ENABLED: ${requested.modelKey}`)
+  }
+  const runtimeParsedForCred = parseModelKeyStrict(runtimeModelKey)
+  if (runtimeParsedForCred) {
+    const targetProvider = platformConfig.providers.find((provider) => provider.id === runtimeParsedForCred.provider)
+    const openLuxGroup = runtimeParsedForCred.provider === 'openlux'
+      ? resolveOpenLuxKeyGroupForModel(runtimeParsedForCred.modelId)
+      : 'default'
+    const providerReady = Boolean(
+      targetProvider?.hasApiKey
+      || (runtimeParsedForCred.provider === 'openlux' && openLuxGroup !== 'default' && targetProvider?.groupApiKeyStatus?.[openLuxGroup]),
+    )
+    if (!providerReady) {
+      throw new Error(`MODEL_PROVIDER_NOT_READY: ${runtimeModelKey}`)
     }
   }
   if (runtimeModelKey === KUAIZI_SEEDANCE_25_INTL_MODEL_KEY) {
     const kuaiziProvider = platformConfig.providers.find((provider) => provider.id === 'kuaizi')
     if (!isUsableKuaiziKzep(kuaiziProvider?.seedance25IntlKzep || environmentKuaiziIntlKzep())) {
-      throw new Error('PROVIDER_API_KEY_MISSING: kuaizi seedance25IntlKzep')
+      throw new Error('MODEL_PROVIDER_NOT_READY: PROVIDER_API_KEY_MISSING: kuaizi seedance25IntlKzep')
     }
   }
   const parsed = assertModelKey(runtimeModelKey, `${mediaType} routed model`)

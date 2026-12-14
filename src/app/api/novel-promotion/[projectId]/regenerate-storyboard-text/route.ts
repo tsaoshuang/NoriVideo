@@ -43,7 +43,6 @@ export const POST = apiHandler(async (
 
   const projectModelConfig = await getProjectModelConfig(projectId, session.user.id)
   const billingPayload = {
-    ...body,
     storyboardId: storyboard.id,
     ...(projectModelConfig.analysisModel ? { analysisModel: projectModelConfig.analysisModel } : {}),
   }

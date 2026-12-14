@@ -9,6 +9,11 @@ import {
   getPlatformServiceUsageOverview,
   savePlatformServiceConfig,
 } from '@/lib/platform-services'
+import { buildRuntimeModelSummariesMap } from '@/lib/platform-services/route-pricing-summary'
+import {
+  ensureOpenLuxPricingFreshInBackground,
+  readOpenLuxPricingSnapshot,
+} from '@/lib/providers/openlux/pricing-sync'
 
 export const runtime = 'nodejs'
 
@@ -24,6 +29,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
   const config = getPlatformServiceConfigResponse()
   const referencedUserIds = Array.from(new Set([
     ...config.internalModelViewUserIds,
+    ...Object.keys(config.customerRouteOverrides),
     ...Object.keys(config.customerModelOverrides),
     ...Object.keys(config.customerModelRoutingOverrides),
   ]))
@@ -68,12 +74,15 @@ export const GET = apiHandler(async (request: NextRequest) => {
       )
       return rank(left) - rank(right)
     })
+  ensureOpenLuxPricingFreshInBackground()
   return NextResponse.json({
     success: true,
     config,
     health,
     usage,
     modelViewUsers,
+    runtimeModelSummaries: buildRuntimeModelSummariesMap(config.models),
+    openluxPricingSnapshot: readOpenLuxPricingSnapshot(),
   })
 })
 
@@ -92,7 +101,12 @@ export const PUT = apiHandler(async (request: NextRequest) => {
       canvasAgentEnabledModelCount: config.canvasAgentModelCatalog.models.filter((model) => model.enabled).length,
       storageType: config.storage.type,
     })
-    return NextResponse.json({ success: true, config })
+    return NextResponse.json({
+      success: true,
+      config,
+      runtimeModelSummaries: buildRuntimeModelSummariesMap(config.models),
+      openluxPricingSnapshot: readOpenLuxPricingSnapshot(),
+    })
   } catch (error) {
     throw new ApiError('INVALID_PARAMS', {
       message: error instanceof Error

@@ -22,10 +22,12 @@ import {
   canvasHistoryHasRestorableValue,
   isCanvasHistoryItemCurrent,
   prependCanvasGenerationHistory,
+  pruneDisconnectedCanvasReferenceSummary,
   removeDisconnectedCanvasReferences,
   resolveCanvasModel3DRegenerationOptions,
   resolveCanvasRegenerationMode,
   type CanvasGenerationHistoryItem,
+  type CanvasGenerationReferenceSummary,
 } from '@/features/canvas/types'
 
 beforeAll(() => vi.stubGlobal('React', React))
@@ -365,6 +367,36 @@ describe('canvas editor interaction contracts', () => {
     expect(generator).toContain('editorActiveIds.has(reference.id) || pausedReferenceIds.includes(reference.id) || wiredReferenceIds.has(reference.id)')
     expect(graph).toContain('if (selectedEdgeIds.length > 0) removeEdgesById(selectedEdgeIds)')
     expect(graph).toContain("if (menu.scope === 'edge' && action === 'delete-edge') { removeEdgesById([menu.edgeId]); return }")
+    expect(graph).toContain('pruneDisconnectedCanvasReferenceSummary(referenceSummary, nextReferenceNodeIds)')
+
+    const summary: CanvasGenerationReferenceSummary[] = [
+      { id: 'source-a', title: '图A', type: 'image', previewUrl: '/a.png', role: 'REF' },
+      { id: 'source-b', title: '图B', type: 'image', previewUrl: '/b.png', role: 'REF' },
+    ]
+    expect(pruneDisconnectedCanvasReferenceSummary(summary, ['source-a'])).toEqual([
+      { id: 'source-a', title: '图A', type: 'image', previewUrl: '/a.png', role: 'REF' },
+    ])
+    expect(pruneDisconnectedCanvasReferenceSummary(summary, [])).toEqual([])
+    expect(pruneDisconnectedCanvasReferenceSummary(summary, ['source-a', 'source-b'])).toBe(summary)
+    expect(pruneDisconnectedCanvasReferenceSummary(undefined, ['source-a'])).toBeUndefined()
+  })
+
+  it('surfaces specific wire rejection feedback, handles paused mention wiring, and unpauses @mentions on submit', () => {
+    const graph = readSource('src/features/canvas/CanvasGraph.tsx')
+    const generator = readSource('src/features/canvas/components/CanvasGenerator.tsx')
+
+    expect(graph).toContain('formatSkippedConnectionToast(result.skippedReasons, targetNode)')
+    expect(graph).toContain('未新增连线：这两个节点已连接')
+    expect(graph).toContain('未新增连线：不能形成循环连线')
+    expect(graph).toContain('引用已达上限（最多 ${detail.max} 个）')
+    expect(graph).toContain('if (result.added === 0 && !alreadyReferenced && !alreadyWired)')
+    expect(graph).toContain('已连接 ${result.added} 个节点${result.skipped ? `；${result.skipped} 个因已连接、不兼容或超出引用上限跳过` : \'\'}')
+
+    expect(generator).toContain('nodeIds: new Set(referenceNodeIds),')
+    expect(generator).toContain('if (pausedReferenceIds.includes(nodeId)) {')
+    expect(generator).toContain('return referenceNodeIds.find(match) ?? pausedReferenceIds.find(match)')
+    expect(generator).toContain('当前处于「已暂停」，请先在「管理引用」暂停其他未用素材或删去多余 @ 引用')
+    expect(generator).toContain('pausedReferenceNodeIds: submitPausedReferenceIds,')
   })
 
   it('previews and restores text history while disabling the current version', () => {
@@ -403,9 +435,10 @@ describe('canvas editor interaction contracts', () => {
       onClose: vi.fn(),
     }))
     expect(markup).toContain('当前文本版本')
-    expect(markup).toContain('上一版文本')
+    expect(buttonContaining(markup, 'V1')).toContain('aria-pressed="false"')
+    expect(buttonContaining(markup, 'V2 · 当前')).toContain('aria-pressed="true"')
     expect(buttonContaining(markup, '当前版本')).toContain('disabled')
-    expect(buttonContaining(markup, '选用此版本')).not.toContain('disabled')
+    expect(canvasHistoryHasRestorableValue(previous, 'text')).toBe(true)
 
     const graph = readSource('src/features/canvas/CanvasGraph.tsx')
     expect(graph).toContain("const text = typeof task.result?.text === 'string' ? task.result.text.trim() : ''")

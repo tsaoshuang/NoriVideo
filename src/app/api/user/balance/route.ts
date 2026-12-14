@@ -5,6 +5,7 @@ import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler } from '@/lib/api-errors'
 import { getDailyUsageSnapshot, serializeDailyUsage } from '@/lib/billing/daily-limit'
 import { resolveBillingPrincipals } from '@/lib/account/billing-identity'
+import { consumeTransactionWhere, resolveRecordScope } from '@/lib/billing/actor-scope'
 import {
     POINTS_PER_CNY,
     GENERATION_CREDIT_FLOOR_CNY,
@@ -24,9 +25,10 @@ export const GET = apiHandler(async () => {
     const { session } = authResult
 
     const { walletUserId, actorUserId } = resolveBillingPrincipals(session.user)
+    const scope = await resolveRecordScope(session.user)
     const [spendable, visibleTotalSpent, dailyUsage] = await Promise.all([
         getSpendableBalance(walletUserId),
-        getVisibleUserTotalSpent(walletUserId),
+        getVisibleUserTotalSpent(walletUserId, consumeTransactionWhere(scope)),
         getDailyUsageSnapshot(actorUserId),
     ])
     const balance = spendable.own
@@ -62,5 +64,6 @@ export const GET = apiHandler(async () => {
         dailyLimitExceeded: dailyUsage.exceeded,
         dailyLimitResetsAt: dailyUsage.windowEnd,
         dailyUsage: serializeDailyUsage(dailyUsage),
+        inviteIssuerEnabled: Boolean(session.user.inviteIssuerEnabled),
     }, { headers: { 'Cache-Control': 'private, no-store, max-age=0', Pragma: 'no-cache' } })
 })

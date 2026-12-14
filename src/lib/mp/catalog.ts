@@ -6,7 +6,7 @@ import { createScopedLogger } from '@/lib/logging/core'
 import { prisma } from '@/lib/prisma'
 import { redis } from '@/lib/redis'
 import { mpMediaUrl, mpUrlExpiresAt } from '@/lib/storage/cdn'
-import { MP_RATING_MIN_COUNT } from './constants'
+import { MP_RATING_MIN_COUNT, MP_TAGS } from './constants'
 import type { Card, ContinueCard, PlayManifest, Slot, TopicCard, WorkDetail } from './dto'
 import { MpApiError } from './errors'
 import type { ReleaseManifest, ReleaseMediaEntry, ReleaseMeta } from './release/types'
@@ -20,7 +20,7 @@ const NEWEST_WINDOW_MS = 30 * 24 * 3600 * 1000
 const VISIBLE_WHERE = { status: { in: ['live', 'scheduled'] }, work: { deletedAt: null } } satisfies Prisma.MpWorkWhereInput
 
 const WORK_SELECT = {
-  id: true, slug: true, status: true, scheduledAt: true, liveReleaseId: true, pendingReleaseId: true,
+  id: true, workId: true, slug: true, status: true, scheduledAt: true, liveReleaseId: true, pendingReleaseId: true,
   firstLiveAt: true, playerCount: true, reserveCount: true, ratingCount: true, ratingScore: true,
 } as const
 
@@ -79,19 +79,91 @@ interface DetailSource {
   achievements: { id: string; name: string; description: string; icon: string | null }[]
 }
 
-async function withCache<T>(key: string, ttlSec: number, loader: () => Promise<T>): Promise<T> {
-  const hit = await redis.get(key).catch(() => null)
-  if (hit) {
-    try { return JSON.parse(hit) as T } catch { /* 坏缓存当作未命中 */ }
+const inflightCacheLoads = new Map<string, Promise<unknown>>()
+const staleCacheValues = new Map<string, unknown>()
+const STALE_CACHE_MAX_ENTRIES = 500
+const CACHE_LOCK_TTL_SECONDS = 5
+const CACHE_LOCK_RETRY_DELAY_MS = 40
+
+function setStaleCache<T>(key: string, value: T) {
+  if (staleCacheValues.size >= STALE_CACHE_MAX_ENTRIES && !staleCacheValues.has(key)) {
+    const oldestKey = staleCacheValues.keys().next().value
+    if (oldestKey !== undefined) staleCacheValues.delete(oldestKey)
   }
-  const value = await loader()
-  await redis.set(key, JSON.stringify(value), 'EX', ttlSec).catch(() => undefined)
-  return value
+  staleCacheValues.set(key, value)
 }
 
-async function cached<T>(suffix: string, ttlSec: number, loader: () => Promise<T>): Promise<T> {
+async function releaseCacheLock(lockKey: string) {
+  const client = redis as unknown as { del?: (key: string) => Promise<unknown> }
+  if (typeof client.del !== 'function') return
+  await client.del(lockKey).catch(() => undefined)
+}
+
+async function tryAcquireCacheLock(lockKey: string): Promise<'acquired' | 'contended' | 'unavailable'> {
+  try {
+    const result = await redis.set(lockKey, '1', 'EX', CACHE_LOCK_TTL_SECONDS, 'NX')
+    return result === 'OK' ? 'acquired' : 'contended'
+  } catch {
+    return 'unavailable'
+  }
+}
+
+async function withCache<T>(key: string, ttlSec: number, loader: () => Promise<T>, fallback?: () => T): Promise<T> {
+  const hit = await redis.get(key).catch(() => null)
+  if (hit) {
+    try {
+      const parsed = JSON.parse(hit) as T
+      setStaleCache(key, parsed)
+      return parsed
+    } catch { /* 坏缓存当作未命中 */ }
+  }
+  const existing = inflightCacheLoads.get(key)
+  if (existing) {
+    return (await existing) as T
+  }
+  const loadPromise = (async () => {
+    const lockKey = `${key}:lock`
+    let lockState: 'acquired' | 'contended' | 'unavailable' = 'unavailable'
+    try {
+      lockState = await tryAcquireCacheLock(lockKey)
+      if (lockState === 'contended') {
+        if (staleCacheValues.has(key)) {
+          return staleCacheValues.get(key) as T
+        }
+        await new Promise((resolve) => setTimeout(resolve, CACHE_LOCK_RETRY_DELAY_MS))
+        const refreshed = await redis.get(key).catch(() => null)
+        if (refreshed) {
+          try {
+            const parsed = JSON.parse(refreshed) as T
+            setStaleCache(key, parsed)
+            return parsed
+          } catch { /* ignore */ }
+        }
+        if (staleCacheValues.has(key)) {
+          return staleCacheValues.get(key) as T
+        }
+        if (fallback) {
+          return fallback()
+        }
+      }
+      const value = await loader()
+      setStaleCache(key, value)
+      await redis.set(key, JSON.stringify(value), 'EX', ttlSec).catch(() => undefined)
+      return value
+    } finally {
+      if (lockState === 'acquired') {
+        await releaseCacheLock(lockKey)
+      }
+      inflightCacheLoads.delete(key)
+    }
+  })()
+  inflightCacheLoads.set(key, loadPromise)
+  return await loadPromise
+}
+
+export async function cached<T>(suffix: string, ttlSec: number, loader: () => Promise<T>, fallback?: () => T): Promise<T> {
   const ver = (await redis.get('mp:cache:ver').catch(() => null)) ?? '0'
-  return withCache(`mp:cache:${ver}:${suffix}`, ttlSec, loader)
+  return withCache(`mp:cache:${ver}:${suffix}`, ttlSec, loader, fallback)
 }
 
 function displayReleaseId(work: WorkRow): string | null {
@@ -176,6 +248,9 @@ function decodeCursor(cursor: string): string {
 export async function listWorks(params: { sort: string | null; tag: string | null; cursor: string | null; limit: string | null }): Promise<{ items: Card[]; nextCursor: string | null }> {
   const sort: WorkSort = params.sort === 'new' || params.sort === 'rating' ? params.sort : 'hot'
   const tag = params.tag?.trim() ?? ''
+  if (tag && !(MP_TAGS as readonly string[]).includes(tag)) {
+    throw new MpApiError('MP_VALIDATION', { message: '标签不存在' })
+  }
   const limit = clampLimit(params.limit)
   const cursorSlug = params.cursor ? decodeCursor(params.cursor) : null
   const sources = await cached(`list:${sort}:${tag}:${cursorSlug ?? ''}:${limit}`, 60, async () => {
@@ -187,7 +262,7 @@ export async function listWorks(params: { sort: string | null; tag: string | nul
       select: WORK_SELECT,
     })
     return cardsFor(works)
-  })
+  }, () => [] as CardSource[])
   const items = await Promise.all(sources.map(toCard))
   const nextCursor = sources.length === limit ? encodeCursor(sources[sources.length - 1].slug) : null
   return { items, nextCursor }
@@ -207,7 +282,7 @@ export async function ranking(kind: string): Promise<{ items: Card[] }> {
       : LIST_ORDERS[kind]
     const works = await prisma.mpWork.findMany({ where, orderBy, take: 50, select: WORK_SELECT })
     return cardsFor(works)
-  })
+  }, () => [] as CardSource[])
   return { items: await Promise.all(sources.map(toCard)) }
 }
 
@@ -436,7 +511,14 @@ export async function home(consumerId: string | null): Promise<{
   upcoming: Card[]
   topics: TopicCard[]
 }> {
-  const source = await cached('home', 60, buildHome)
+  const source = await cached('home', 60, buildHome, () => ({
+    hero: [],
+    picks: [],
+    hot: [],
+    newest: [],
+    upcoming: [],
+    topics: [],
+  }))
   const [hero, picks, hot, newest, upcoming, topics, continueCards] = await Promise.all([
     Promise.all(source.hero.map(toSlot)),
     Promise.all(source.picks.map(toSlot)),
@@ -470,7 +552,10 @@ export async function topicDetail(slug: string): Promise<{
       topic: { slug: topic.slug, title: topic.title, subtitle: topic.subtitle, description: topic.description, coverKey: topic.coverKey ?? '' },
       items: await cardsFor(ordered),
     }
-  })
+  }, () => ({
+    topic: { slug, title: '', subtitle: '', description: '', coverKey: '' },
+    items: [],
+  }))
   return {
     topic: {
       slug: source.topic.slug,
@@ -492,14 +577,15 @@ function iconKey(icon: string | null, manifest: ReleaseManifest | null): string 
 
 async function buildDetail(work: WorkRow): Promise<DetailSource> {
   const releaseId = displayReleaseId(work)
+  const expectedStatus = work.status === 'live' ? 'live' : 'approved'
   const release = releaseId
     ? await prisma.storyRelease.findUnique({
       where: { id: releaseId },
-      select: { id: true, version: true, meta: true, manifest: true, aspectRatio: true, chapterCount: true, totalDurationSec: true },
+      select: { id: true, status: true, version: true, meta: true, manifest: true, aspectRatio: true, chapterCount: true, totalDurationSec: true },
     })
     : null
   const meta = release?.meta as unknown as ReleaseMeta | null | undefined
-  if (!release || !meta) throw new MpApiError('MP_WORK_NOT_FOUND')
+  if (!release || release.status !== expectedStatus || !meta) throw new MpApiError('MP_WORK_NOT_FOUND')
   const manifest = (release.manifest as unknown as ReleaseManifest | null) ?? null
   return {
     card: cardSource(work, meta),
@@ -634,10 +720,10 @@ export async function playManifest(slug: string, consumerId: string): Promise<Pl
   if (work.status !== 'live' || !work.liveReleaseId) throw new MpApiError('MP_NOT_PLAYABLE')
   const release = await prisma.storyRelease.findUnique({
     where: { id: work.liveReleaseId },
-    select: { id: true, version: true, aspectRatio: true, programKey: true, programHash: true, manifest: true },
+    select: { id: true, status: true, version: true, aspectRatio: true, programKey: true, programHash: true, manifest: true },
   })
   const manifest = release?.manifest as unknown as ReleaseManifest | null | undefined
-  if (!release?.programKey || !release.programHash || !manifest) throw new MpApiError('MP_NOT_PLAYABLE')
+  if (!release || release.status !== 'live' || !release.programKey || !release.programHash || !manifest) throw new MpApiError('MP_NOT_PLAYABLE')
   const nowSec = Math.floor(Date.now() / 1000)
   const entries = await Promise.all(Object.entries(manifest.media).map(async ([id, entry]) => [id, await signMediaEntry(entry, nowSec)] as const))
   await ensureSave(consumerId, work.id, release.id)

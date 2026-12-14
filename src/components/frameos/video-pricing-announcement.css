@@ -1,0 +1,500 @@
+/* ============================================================================
+ * Homepage Video Model Pricing Announcement Modal & Header Trigger
+ * Matches the warm obsidian + gold editorial card in Dark mode and switches to
+ * a warm ivory + amber-ink surface in Light/Day mode (`html[data-nori-theme="light"]`).
+ * ============================================================================ */
+
+.vpa-overlay,
+.fos-viewport-theme .vpa-overlay {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.vpa-card {
+  --vpa-bg:
+    radial-gradient(ellipse 58% 92% at 90% 10%, rgba(16, 185, 129, 0.11), transparent 62%),
+    radial-gradient(ellipse 64% 88% at 12% 8%, rgba(234, 179, 8, 0.14), transparent 64%),
+    linear-gradient(135deg, rgba(25, 21, 15, 0.96) 0%, rgba(15, 17, 22, 0.98) 58%, rgba(14, 22, 19, 0.96) 100%);
+  --vpa-border: rgba(234, 179, 8, 0.35);
+  --vpa-shadow: 0 12px 32px -20px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(253, 224, 71, 0.1);
+  --vpa-dialog-shadow: 0 28px 80px -16px rgba(0, 0, 0, 0.86), 0 0 0 1px rgba(234, 179, 8, 0.16), inset 0 1px 0 rgba(253, 224, 71, 0.14);
+  --vpa-title: #facc15;
+  --vpa-title-icon: #fde047;
+  --vpa-subtitle: rgba(236, 232, 220, 0.78);
+  --vpa-close-color: rgba(226, 220, 205, 0.68);
+  --vpa-close-hover-bg: rgba(255, 255, 255, 0.09);
+  --vpa-close-hover-color: #f8fafc;
+  --vpa-pill-new-bg: rgba(16, 185, 129, 0.18);
+  --vpa-pill-new-border: rgba(52, 211, 153, 0.42);
+  --vpa-pill-new-text: #6ee7b7;
+  --vpa-pill-promo-bg: rgba(234, 179, 8, 0.16);
+  --vpa-pill-promo-border: rgba(250, 204, 21, 0.38);
+  --vpa-pill-promo-text: #fde047;
+  --vpa-table-bg: rgba(8, 9, 13, 0.56);
+  --vpa-table-border: rgba(234, 179, 8, 0.18);
+  --vpa-thead-bg: rgba(234, 179, 8, 0.05);
+  --vpa-thead-sticky-bg: #171510;
+  --vpa-thead-text: rgba(226, 220, 205, 0.76);
+  --vpa-row-border: rgba(255, 255, 255, 0.065);
+  --vpa-row-hover: rgba(234, 179, 8, 0.05);
+  --vpa-model-name: #f8fafc;
+  --vpa-model-desc: rgba(212, 212, 216, 0.62);
+  --vpa-badge-bg: rgba(234, 179, 8, 0.14);
+  --vpa-badge-border: rgba(234, 179, 8, 0.34);
+  --vpa-badge-text: #fde68a;
+  --vpa-default-bg: rgba(56, 189, 248, 0.14);
+  --vpa-default-border: rgba(56, 189, 248, 0.32);
+  --vpa-default-text: #bae6fd;
+  --vpa-price: #fbbf24;
+  --vpa-price-empty: rgba(161, 161, 170, 0.46);
+  --vpa-footnote: rgba(212, 212, 216, 0.56);
+  --vpa-cta: #facc15;
+  --vpa-cta-hover: #fef08a;
+  --vpa-cta-bg: #facc15;
+  --vpa-cta-bg-hover: #fde047;
+  --vpa-cta-text: #181307;
+  --vpa-cta-border: rgba(254, 240, 138, 0.65);
+  --vpa-cta-shadow: 0 8px 20px -10px rgba(250, 204, 21, 0.65);
+
+  position: relative;
+  margin-bottom: 20px;
+  padding: 16px 20px;
+  border: 1px solid var(--vpa-border);
+  border-radius: 14px;
+  background: var(--vpa-bg);
+  box-shadow: var(--vpa-shadow);
+}
+
+.vpa-card.vpa-dialog {
+  width: min(740px, calc(100vw - 40px));
+  max-height: min(82vh, 660px);
+  max-height: min(82dvh, 660px);
+  margin-bottom: 0;
+  padding: 20px 24px;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: var(--vpa-dialog-shadow);
+}
+
+.vpa-card.vpa-dialog:focus {
+  outline: none;
+}
+
+html[data-nori-theme="light"] .vpa-card:not(.nori-force-dark) {
+  --vpa-bg:
+    radial-gradient(ellipse 60% 90% at 90% 10%, rgba(16, 185, 129, 0.09), transparent 62%),
+    radial-gradient(ellipse 64% 88% at 12% 8%, rgba(245, 158, 11, 0.14), transparent 64%),
+    linear-gradient(135deg, #fffdf6 0%, #fef8e7 56%, #f6fbf8 100%);
+  --vpa-border: rgba(217, 119, 6, 0.34);
+  --vpa-shadow: 0 2px 6px rgba(120, 53, 15, 0.05), 0 12px 28px -18px rgba(146, 64, 14, 0.18);
+  --vpa-dialog-shadow: 0 24px 64px -16px rgba(120, 53, 15, 0.24), 0 0 0 1px rgba(217, 119, 6, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --vpa-title: #92400e;
+  --vpa-title-icon: #b45309;
+  --vpa-subtitle: #574c3a;
+  --vpa-close-color: #6b5e4c;
+  --vpa-close-hover-bg: rgba(180, 83, 9, 0.1);
+  --vpa-close-hover-color: #18181b;
+  --vpa-pill-new-bg: #e7f6ee;
+  --vpa-pill-new-border: rgba(21, 128, 61, 0.28);
+  --vpa-pill-new-text: #166534;
+  --vpa-pill-promo-bg: #fef3c7;
+  --vpa-pill-promo-border: rgba(180, 83, 9, 0.28);
+  --vpa-pill-promo-text: #92400e;
+  --vpa-table-bg: rgba(255, 255, 255, 0.86);
+  --vpa-table-border: rgba(217, 119, 6, 0.2);
+  --vpa-thead-bg: rgba(254, 243, 199, 0.42);
+  --vpa-thead-sticky-bg: #fef6df;
+  --vpa-thead-text: #6b5e4c;
+  --vpa-row-border: rgba(180, 83, 9, 0.1);
+  --vpa-row-hover: rgba(254, 243, 199, 0.36);
+  --vpa-model-name: #18181b;
+  --vpa-model-desc: #64748b;
+  --vpa-badge-bg: #fef3c7;
+  --vpa-badge-border: rgba(180, 83, 9, 0.26);
+  --vpa-badge-text: #92400e;
+  --vpa-default-bg: #e0f2fe;
+  --vpa-default-border: rgba(3, 105, 161, 0.24);
+  --vpa-default-text: #075985;
+  --vpa-price: #b45309;
+  --vpa-price-empty: #a1a1aa;
+  --vpa-footnote: #78716c;
+  --vpa-cta: #92400e;
+  --vpa-cta-hover: #78350f;
+  --vpa-cta-bg: #b45309;
+  --vpa-cta-bg-hover: #92400e;
+  --vpa-cta-text: #fffdf6;
+  --vpa-cta-border: rgba(146, 64, 14, 0.35);
+  --vpa-cta-shadow: 0 6px 16px -8px rgba(146, 64, 14, 0.42);
+}
+
+.vpa-head-bar {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.vpa-head-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.vpa-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.vpa-title-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--vpa-title-icon);
+}
+
+.vpa-title {
+  margin: 0;
+  color: var(--vpa-title);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 22px;
+  letter-spacing: -0.01em;
+}
+
+.vpa-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vpa-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.03em;
+}
+
+.vpa-pill.is-new {
+  background: var(--vpa-pill-new-bg);
+  border: 1px solid var(--vpa-pill-new-border);
+  color: var(--vpa-pill-new-text);
+}
+
+.vpa-pill.is-promo {
+  background: var(--vpa-pill-promo-bg);
+  border: 1px solid var(--vpa-pill-promo-border);
+  color: var(--vpa-pill-promo-text);
+}
+
+.vpa-close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--vpa-close-color);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.vpa-close svg {
+  width: 16px;
+  height: 16px;
+}
+
+.vpa-close:hover {
+  background: var(--vpa-close-hover-bg);
+  color: var(--vpa-close-hover-color);
+}
+
+.vpa-close:focus-visible {
+  outline: none;
+  box-shadow: var(--fos-focus-ring);
+}
+
+.vpa-subtitle {
+  margin: 6px 0 12px;
+  color: var(--vpa-subtitle);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.vpa-table-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--vpa-table-border);
+  border-radius: 10px;
+  background: var(--vpa-table-bg);
+}
+
+.vpa-table {
+  width: 100%;
+  min-width: 420px;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.vpa-thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 9px 14px;
+  background: var(--vpa-thead-sticky-bg);
+  border-bottom: 1px solid var(--vpa-table-border);
+  color: var(--vpa-thead-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.vpa-th-model {
+  text-align: left;
+}
+
+.vpa-th-price {
+  text-align: right;
+  width: 78px;
+}
+
+.vpa-row {
+  transition: background-color 0.15s ease;
+}
+
+.vpa-row + .vpa-row td {
+  border-top: 1px solid var(--vpa-row-border);
+}
+
+.vpa-row:hover,
+.vpa-row:hover td {
+  background: var(--vpa-row-hover);
+}
+
+.vpa-td-model {
+  padding: 9px 14px;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.vpa-model-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.vpa-model-name {
+  color: var(--vpa-model-name);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.vpa-model-badge,
+.vpa-model-default {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.vpa-model-badge {
+  background: var(--vpa-badge-bg);
+  border: 1px solid var(--vpa-badge-border);
+  color: var(--vpa-badge-text);
+}
+
+.vpa-model-default {
+  background: var(--vpa-default-bg);
+  border: 1px solid var(--vpa-default-border);
+  color: var(--vpa-default-text);
+}
+
+.vpa-model-desc {
+  margin: 2px 0 0;
+  max-width: 380px;
+  overflow: hidden;
+  color: var(--vpa-model-desc);
+  font-size: 11.5px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vpa-td-price {
+  padding: 9px 14px;
+  text-align: right;
+  vertical-align: middle;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.vpa-price {
+  color: var(--vpa-price);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.vpa-price-empty {
+  color: var(--vpa-price-empty);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.vpa-footer {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.vpa-footnote {
+  color: var(--vpa-footnote);
+  font-size: 11.5px;
+  line-height: 16px;
+}
+
+.vpa-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--vpa-cta-border);
+  border-radius: 9999px;
+  background: var(--vpa-cta-bg);
+  color: var(--vpa-cta-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  box-shadow: var(--vpa-cta-shadow);
+  transition: background-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.vpa-cta:hover {
+  background: var(--vpa-cta-bg-hover);
+  transform: translateY(-1px);
+}
+
+.vpa-cta:active {
+  transform: translateY(0);
+}
+
+.vpa-cta:focus-visible {
+  outline: none;
+  box-shadow: var(--fos-focus-ring);
+}
+
+.vpa-trigger-pill {
+  --vpa-trigger-border: var(--fos-border-strong, rgba(255, 255, 255, 0.14));
+  --vpa-trigger-bg: transparent;
+  --vpa-trigger-color: var(--fos-text-2, rgba(226, 228, 240, 0.78));
+  --vpa-trigger-icon: #facc15;
+  --vpa-trigger-hover-bg: rgba(234, 179, 8, 0.1);
+  --vpa-trigger-hover-border: rgba(234, 179, 8, 0.36);
+  --vpa-trigger-hover-color: rgb(var(--nori-text-1, 248 250 252));
+
+  display: inline-flex;
+  flex: none;
+  height: 32px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border: 1px solid var(--vpa-trigger-border);
+  border-radius: 8px;
+  background: var(--vpa-trigger-bg);
+  color: var(--vpa-trigger-color);
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+}
+
+.vpa-trigger-pill svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--vpa-trigger-icon);
+}
+
+.vpa-trigger-pill:hover {
+  background: var(--vpa-trigger-hover-bg);
+  border-color: var(--vpa-trigger-hover-border);
+  color: var(--vpa-trigger-hover-color);
+}
+
+.vpa-trigger-pill:focus-visible {
+  outline: none;
+  box-shadow: var(--fos-focus-ring);
+}
+
+html[data-nori-theme="light"] .vpa-trigger-pill:not(.nori-force-dark) {
+  --vpa-trigger-border: var(--fos-border-strong, rgba(23, 24, 28, 0.14));
+  --vpa-trigger-bg: rgba(255, 255, 255, 0.72);
+  --vpa-trigger-color: var(--fos-text-2, #4b5563);
+  --vpa-trigger-icon: #b45309;
+  --vpa-trigger-hover-bg: #fef3c7;
+  --vpa-trigger-hover-border: rgba(180, 83, 9, 0.34);
+  --vpa-trigger-hover-color: #92400e;
+}
+
+@media (max-width: 640px) {
+  .vpa-overlay,
+  .fos-viewport-theme .vpa-overlay {
+    padding: 12px;
+  }
+
+  .vpa-card {
+    padding: 14px 14px;
+  }
+
+  .vpa-card.vpa-dialog {
+    width: calc(100vw - 24px);
+    max-height: min(88vh, 660px);
+    max-height: min(88dvh, 660px);
+    padding: 16px 14px;
+  }
+
+  .vpa-thead th,
+  .vpa-td-model,
+  .vpa-td-price {
+    padding: 8px 10px;
+  }
+
+  .vpa-th-price {
+    width: 68px;
+  }
+
+  .vpa-model-desc {
+    max-width: 240px;
+  }
+}

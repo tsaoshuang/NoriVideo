@@ -5,6 +5,7 @@ import { AppIcon } from '@/components/ui/icons'
 import { ViewportPopover } from '@/components/ui/viewport-popover'
 import { apiFetch } from '@/lib/api-fetch'
 import { readApiErrorMessage } from '@/lib/api/read-error-message'
+import { CANVAS_VIDEO_DURATION_MAX } from '@/lib/canvas/generator-options'
 import {
   WORKFLOW_STAGE_META,
   type SkillRefineProposal,
@@ -17,6 +18,8 @@ import {
 } from '@/lib/batch-workflow/types'
 import { describeTrialCost, diffModelPreferences, flattenDryRunParams, isSkillSummaryOnly, validateRealTrialRequest } from './stages/_helpers'
 import { buildQcPanelViewModel, hasSkillTrialScopeChanged } from './workflow-client-utils'
+import { PromptDiffViewer } from './skill-studio/PromptDiffViewer'
+import { SkillConfigDiffSummary } from './skill-studio/SkillConfigDiffSummary'
 
 export interface SkillRefinementDockProps {
   open: boolean
@@ -39,7 +42,8 @@ export interface SkillRefinementDockProps {
    * always with both `confirmCost: true` and a non-empty `shotId`. If omitted,
    * the UI shows the entry disabled with an explanation (no real-gen trigger).
    */
-  onRealTrial?: (input: { shotId: string }) => Promise<void> | void
+  onRealTrial?: (input: { shotId: string; skillPatch?: StageSkillDraftPatch | null }) => Promise<void> | void
+  onOpenStudio?: (skillId?: string) => void
   quotedSnippet?: { label: string; text: string } | null
   onClearQuotedSnippet?: () => void
   trialActive: boolean
@@ -294,6 +298,7 @@ export function SkillRefinementDock({
   onLocateQcPath,
   trialShotOptions = [],
   onRealTrial,
+  onOpenStudio,
   quotedSnippet = null,
   onClearQuotedSnippet,
   trialActive,
@@ -513,6 +518,9 @@ export function SkillRefinementDock({
     setActiveDraftPatch(nextPatch)
   }
 
+  const liveScopeRef = useRef({ stage, itemId, skillId: currentSkill?.id || '' })
+  liveScopeRef.current = { stage, itemId, skillId: currentSkill?.id || '' }
+
   const executeTrial = async (
     draftPatch: StageSkillDraftPatch,
     nextProposal: SkillRefineProposal | null,
@@ -522,6 +530,7 @@ export function SkillRefinementDock({
       onNotify('请先在左侧选择一条视频条目再进行锁上游试跑对比。', 'info')
       return
     }
+    const capturedScope = { stage, itemId, skillId: currentSkill.id }
     setTrialRunning(true)
     try {
       const response = await apiFetch(
@@ -544,6 +553,13 @@ export function SkillRefinementDock({
         trial?: { trialOutput?: unknown; durationMs?: number }
         trialOutput?: unknown
       }
+      if (
+        liveScopeRef.current.stage !== capturedScope.stage
+        || liveScopeRef.current.itemId !== capturedScope.itemId
+        || liveScopeRef.current.skillId !== capturedScope.skillId
+      ) {
+        return
+      }
       const trialOutput = payload.trial !== undefined ? payload.trial.trialOutput : payload.trialOutput
       setActiveDraftPatch(draftPatch)
       setLastTrialOutput(trialOutput)
@@ -554,7 +570,12 @@ export function SkillRefinementDock({
         draftPatch,
       })
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '锁上游试跑失败', 'error')
+      if (
+        liveScopeRef.current.stage === capturedScope.stage
+        && liveScopeRef.current.itemId === capturedScope.itemId
+      ) {
+        onNotify(err instanceof Error ? err.message : '锁上游试跑失败', 'error')
+      }
     } finally {
       setTrialRunning(false)
     }
@@ -571,6 +592,7 @@ export function SkillRefinementDock({
       onNotify('请先输入自然语言调优意见，或点选上方快捷反馈标签。', 'info')
       return
     }
+    const capturedScope = { stage, itemId, skillId: currentSkill.id }
     setRefining(true)
     try {
       const sampleOutput = serializeSampleOutput(quotedSnippet, stageOutput)
@@ -589,6 +611,13 @@ export function SkillRefinementDock({
       const payload = await response.json() as { proposal?: SkillRefineProposal }
       if (!payload.proposal) {
         throw new Error('AI 未返回有效的优化方案，请重试。')
+      }
+      if (
+        liveScopeRef.current.stage !== capturedScope.stage
+        || liveScopeRef.current.itemId !== capturedScope.itemId
+        || liveScopeRef.current.skillId !== capturedScope.skillId
+      ) {
+        return
       }
       const nextProposal = payload.proposal
       setProposal(nextProposal)
@@ -614,7 +643,12 @@ export function SkillRefinementDock({
         onNotify('已生成 AI 优化方案，查看变更摘要后可点击「锁上游试跑对比」。', 'success')
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'AI 优化 Skill 失败', 'error')
+      if (
+        liveScopeRef.current.stage === capturedScope.stage
+        && liveScopeRef.current.itemId === capturedScope.itemId
+      ) {
+        onNotify(err instanceof Error ? err.message : 'AI 优化 Skill 失败', 'error')
+      }
     } finally {
       setRefining(false)
     }
@@ -655,6 +689,7 @@ export function SkillRefinementDock({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           saveAsNewVersion: true,
+          ...(proposal?.nextName?.trim() ? { name: proposal.nextName.trim() } : {}),
           changeNote: changeNote.trim()
             || proposal?.changeNote
             || feedback.trim().slice(0, 140)
@@ -807,6 +842,17 @@ export function SkillRefinementDock({
           </div>
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+          {onOpenStudio ? (
+            <button
+              type="button"
+              className="wf-btn wf-btn-xs wf-btn-subtle"
+              onClick={() => onOpenStudio(currentSkill?.id)}
+              title="在完整系统提示词 & Skill 工作室中打开编辑"
+            >
+              <AppIcon name="bookOpen" className="h-3.5 w-3.5" />
+              <span>工作室</span>
+            </button>
+          ) : null}
           {currentSkill ? (
             <button
               ref={historyBtnRef}
@@ -1018,7 +1064,7 @@ export function SkillRefinementDock({
           </div>
           <textarea
             className="wf-textarea"
-            rows={4}
+            rows={3}
             disabled={busy || !currentSkill}
             value={feedback}
             onChange={(event) => setFeedback(event.target.value)}
@@ -1117,17 +1163,26 @@ export function SkillRefinementDock({
               </button>
             </div>
 
-            {diffExpanded ? (
-              <div className="wf-diff-box" aria-label="System Prompt 逐行变更对比">
-                {promptDiffLines.map((line, idx) => (
-                  <div
-                    key={idx}
-                    className={`wf-diff-line${line.kind === 'add' ? ' is-add' : line.kind === 'del' ? ' is-del' : ' is-ctx'}`}
-                  >
-                    {line.kind === 'add' ? '+ ' : line.kind === 'del' ? '- ' : '  '}
-                    {line.text || ' '}
-                  </div>
-                ))}
+            {diffExpanded && currentSkill ? (
+              <div className="wf-studio-diff-wrap">
+                <SkillConfigDiffSummary
+                  before={currentSkill}
+                  after={{
+                    name: proposal.nextName ?? currentSkill.name,
+                    description: proposal.nextDescription ?? currentSkill.description,
+                    fewShotExamples: manualFewShots,
+                    qcRules: buildQcRulesFromFields(qcFields),
+                    modelPreferences: proposal.nextModelPreferences ?? currentSkill.modelPreferences,
+                  }}
+                />
+                <PromptDiffViewer
+                  before={currentSkill.systemPrompt || ''}
+                  after={manualPrompt || proposal.nextSystemPrompt || ''}
+                  beforeLabel={`当前 v${currentSkill.version}`}
+                  afterLabel="调优方案"
+                  maxHeight={260}
+                  compact
+                />
               </div>
             ) : null}
 
@@ -1330,7 +1385,10 @@ export function SkillRefinementDock({
                         setRealTrialError(null)
                         setRealTrialRunning(true)
                         try {
-                          await onRealTrial({ shotId: realTrialShotId.trim() })
+                          await onRealTrial({
+                            shotId: realTrialShotId.trim(),
+                            skillPatch: buildManualDraftPatch(),
+                          })
                           setRealTrialArmed(false)
                           setRealTrialConfirm(false)
                         } catch (err) {
@@ -1449,7 +1507,18 @@ export function SkillRefinementDock({
               type="button"
               className="wf-accordion-trigger"
               aria-expanded={advancedOpen}
-              onClick={() => setAdvancedOpen((prev) => !prev)}
+              onClick={(event) => {
+                const trigger = event.currentTarget
+                setAdvancedOpen((prev) => {
+                  const next = !prev
+                  if (next) {
+                    window.requestAnimationFrame(() => {
+                      trigger.closest('.wf-accordion')?.scrollIntoView({ block: 'nearest' })
+                    })
+                  }
+                  return next
+                })
+              }}
             >
               <span className="inline-flex min-w-0 items-center gap-1.5">
                 <AppIcon name="settingsHex" className="h-3.5 w-3.5 shrink-0" />
@@ -1475,6 +1544,17 @@ export function SkillRefinementDock({
                     onChange={(event) => updateManualProConfig({ prompt: event.target.value })}
                   />
                 </label>
+
+                {hasManualEdits && !proposal ? (
+                  <PromptDiffViewer
+                    before={currentSkill.systemPrompt || ''}
+                    after={manualPrompt}
+                    beforeLabel={`当前 v${currentSkill.version}`}
+                    afterLabel="手改预览"
+                    maxHeight={200}
+                    compact
+                  />
+                ) : null}
 
                 {/* Few-Shot Examples */}
                 <div className="wf-dock-section">
@@ -1611,7 +1691,7 @@ export function SkillRefinementDock({
                         className="wf-input wf-input-sm wf-num"
                         type="number"
                         min={2}
-                        max={30}
+                        max={CANVAS_VIDEO_DURATION_MAX}
                         placeholder="如 8"
                         value={qcFields.maxShotDur}
                         onChange={(event) => updateManualProConfig({ qcPatch: { maxShotDur: event.target.value } })}

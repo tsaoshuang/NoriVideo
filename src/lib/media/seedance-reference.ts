@@ -12,7 +12,7 @@ export function readSeedanceAssetUri(value: string, modelKey: string): string | 
   if (!/^asset:/i.test(uri)) return null
   const parsed = parseModelKeyStrict(resolveRuntimeModelKey(modelKey) || modelKey)
   const provider = parsed?.provider.split(':')[0].toLowerCase()
-  if (!parsed || !['ark', 'kuaizi', 'topenrouter'].includes(provider || '') || !/doubao-seedance/i.test(parsed.modelId)) {
+  if (!parsed || !['ark', 'kuaizi', 'topenrouter', 'bytestream'].includes(provider || '') || !/doubao-seedance/i.test(parsed.modelId)) {
     throw new Error('SEEDANCE_ASSET_PROVIDER_UNSUPPORTED')
   }
   const valid = provider === 'kuaizi' ? /^asset:\/\/\d+$/ : /^asset:\/\/[a-zA-Z0-9_-]+$/

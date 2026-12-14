@@ -1,12 +1,16 @@
 import createMiddleware from 'next-intl/middleware';
 import { NextRequest, NextResponse } from 'next/server';
-import { getToken } from 'next-auth/jwt';
+import { getToken, type JWT } from 'next-auth/jwt';
 import { locales, defaultLocale } from './src/i18n';
 import {
+    DEFAULT_NON_UPLOAD_API_MAX_BODY_BYTES,
+    authCookieNamespace,
+    buildSafePlatformAdminUrl,
+    buildSafeWorkspaceRedirectUrl,
     isAllowedAdminSurfaceApi,
     isApiPath,
+    isLargeUploadApiPath,
     isPlatformAdminPage,
-    authCookieNamespace,
     resolveAppSurface,
     resolveRequestSurface,
     stripSupportedLocale,
@@ -20,45 +24,83 @@ const handleI18nRouting = createMiddleware({
 });
 
 function platformAdminUrl(request: NextRequest, pathname?: string): URL {
-    const { locale } = stripSupportedLocale(request.nextUrl.pathname);
-    const forwardedHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
-    const requestHost = request.headers.get('host')?.trim();
-    const forwardedProtocol = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
-    const protocol = forwardedProtocol === 'https' ? 'https' : 'http';
-    const externalHost = forwardedHost || requestHost || request.nextUrl.host;
-    let target: URL;
+    return buildSafePlatformAdminUrl({
+        requestUrl: request.url,
+        requestPathname: request.nextUrl.pathname,
+        hostHeader: request.headers.get('host'),
+        forwardedHostHeader: request.headers.get('x-forwarded-host'),
+        forwardedProtoHeader: request.headers.get('x-forwarded-proto'),
+        targetPathname: pathname,
+    });
+}
+
+async function safeGetToken(params: {
+    req: NextRequest;
+    cookieName: string;
+    secureCookie: boolean;
+}): Promise<JWT | null> {
     try {
-        target = new URL(`${protocol}://${externalHost}`);
+        return await getToken(params);
     } catch {
-        target = new URL(request.url);
+        return null;
     }
-    target.port = process.env.ADMIN_PUBLIC_PORT || '8080';
-    target.pathname = pathname || `/${locale}/admin/signin`;
-    target.search = '';
-    target.hash = '';
-    return target;
+}
+
+function isOversizedNonUploadApiRequest(request: NextRequest, pathname: string): boolean {
+    if (request.method === 'GET' || request.method === 'HEAD' || request.method === 'OPTIONS') {
+        return false;
+    }
+    if (isLargeUploadApiPath(pathname)) return false;
+    const rawLength = request.headers.get('content-length')?.trim();
+    if (!rawLength || !/^\d+$/.test(rawLength)) return false;
+    const contentLength = Number(rawLength);
+    return Number.isFinite(contentLength) && contentLength > DEFAULT_NON_UPLOAD_API_MAX_BODY_BYTES;
 }
 
 export default async function middleware(request: NextRequest) {
-    const surface = resolveRequestSurface({
-        host: request.headers.get('host'),
-        forwardedHost: request.headers.get('x-forwarded-host'),
-        forwardedPort: request.headers.get('x-forwarded-port'),
-        urlPort: request.nextUrl.port,
-    }, process.env.ADMIN_PUBLIC_PORT || '8080');
+    const configuredSurface = resolveAppSurface();
+    const surface = configuredSurface === 'combined'
+        ? resolveRequestSurface({
+            host: request.headers.get('host'),
+            forwardedHost: request.headers.get('x-forwarded-host'),
+            forwardedPort: request.headers.get('x-forwarded-port'),
+            urlPort: request.nextUrl.port,
+        }, process.env.ADMIN_PUBLIC_PORT || '8080')
+        : configuredSurface;
     const pathname = request.nextUrl.pathname;
+
+    if (isApiPath(pathname)) {
+        if (surface === 'admin' && !isAllowedAdminSurfaceApi(pathname)) {
+            return NextResponse.json({ error: 'Not found on the admin service.' }, { status: 404 });
+        }
+        if (isOversizedNonUploadApiRequest(request, pathname)) {
+            return NextResponse.json({ error: 'Payload too large.' }, { status: 413 });
+        }
+        return NextResponse.next();
+    }
+
     const { locale, pathname: route } = stripSupportedLocale(pathname);
     const secureCookies = (process.env.NEXTAUTH_URL || '').startsWith('https://');
-    const token = await getToken({
+    const cookieSurface = configuredSurface === 'combined' ? surface : configuredSurface;
+    let token = await safeGetToken({
         req: request,
-        cookieName: `${secureCookies ? '__Secure-' : ''}${authCookieNamespace(resolveAppSurface())}.session-token`,
+        cookieName: `${secureCookies ? '__Secure-' : ''}${authCookieNamespace(cookieSurface)}.session-token`,
         secureCookie: secureCookies,
     });
+    if (!token && configuredSurface === 'combined') {
+        token = await safeGetToken({
+            req: request,
+            cookieName: `${secureCookies ? '__Secure-' : ''}${authCookieNamespace('combined')}.session-token`,
+            secureCookie: secureCookies,
+        });
+    }
 
     if (surface === 'admin') {
-        if (isApiPath(pathname)) {
-            if (isAllowedAdminSurfaceApi(pathname)) return NextResponse.next();
-            return NextResponse.json({ error: 'Not found on the admin service.' }, { status: 404 });
+        if (route === '/' || route === '/admin') {
+            return NextResponse.redirect(platformAdminUrl(
+                request,
+                token?.role === 'super_admin' ? `/${locale}/admin/accounts` : `/${locale}/admin/signin`,
+            ));
         }
         if (route === '/auth/change-password' && token?.passwordChangeRequired === true) {
             return handleI18nRouting(request);
@@ -79,14 +121,15 @@ export default async function middleware(request: NextRequest) {
         return NextResponse.redirect(platformAdminUrl(request, targetPath));
     }
 
-    if (isApiPath(pathname)) return NextResponse.next();
-
     if (route === '/auth/change-password' && token?.id && token.passwordChangeRequired !== true) {
         return handleI18nRouting(request);
     }
 
     if (token?.passwordChangeRequired === true && route !== '/auth/change-password') {
-        return NextResponse.redirect(new URL(`/${locale}/auth/change-password`, request.url));
+        return NextResponse.redirect(buildSafeWorkspaceRedirectUrl({
+            requestUrl: request.url,
+            targetPathname: `/${locale}/auth/change-password`,
+        }));
     }
     return handleI18nRouting(request);
 }
@@ -95,6 +138,7 @@ export const config = {
     // API also enters middleware so the dedicated Admin surface cannot call
     // production APIs.
     matcher: [
+        '/api/:path*',
         '/',
         '/(zh|en)/:path*',
         '/((?!m|_next/static|_next/image|favicon.ico|.*\\.png|.*\\.jpg|.*\\.jpeg|.*\\.svg|.*\\.gif|.*\\.ico|.*\\.webp|.*\\.webm|.*\\.mp4|.*\\.mov).*)',

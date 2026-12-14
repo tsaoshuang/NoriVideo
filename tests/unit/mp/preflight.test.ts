@@ -58,6 +58,7 @@ function storyData(): ReleaseStoryData {
     chapters: [{
       projectId: 'p1',
       name: '雨夜',
+      description: null,
       canvasId: 'cv1',
       nodeCount: 3,
       runningCount: 0,

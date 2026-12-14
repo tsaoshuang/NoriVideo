@@ -28,8 +28,8 @@ function readProgress(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0
 }
 
-function readEndingsGot(value: unknown): number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0
+function countEndings(profile: SaveState['profile']): number {
+  return Array.isArray(profile?.endings) ? profile.endings.length : 0
 }
 
 export async function getDySave(user: DyUserRow) {
@@ -47,12 +47,12 @@ export async function putDySave(user: DyUserRow, body: SavePutBody): Promise<Sav
   if (!app.releaseIds.includes(releaseId)) throw new MpApiError('MP_VALIDATION', { message: '版本不在白名单' })
   const client = normalizeSaveState(body)
   const progress = readProgress(body.progress)
-  const endingsGot = readEndingsGot(body.endingsGot)
   const where = { userId: user.id }
 
   const outcome = await withCreateRetry(() => prisma.$transaction(async (tx) => {
     const row = await tx.dySave.findUnique({ where })
     if (!row) {
+      const endingsGot = countEndings(client.profile)
       await tx.dySave.create({
         data: { userId: user.id, appId: user.appId, releaseId, profile: toJson(client.profile), saves: toJson(client.saves), permanent: toJson(client.permanent), rev: 1, progress, endingsGot },
       })
@@ -62,6 +62,7 @@ export async function putDySave(user: DyUserRow, body: SavePutBody): Promise<Sav
     const merged = baseRev !== row.rev
     const state = merged ? mergeSaveState(row, body) : client
     const rev = row.rev + 1
+    const endingsGot = countEndings(state.profile)
     await tx.dySave.update({
       where: { id: row.id },
       data: { releaseId, profile: toJson(state.profile), saves: toJson(state.saves), permanent: toJson(state.permanent), rev, progress, endingsGot, lastPlayedAt: new Date() },

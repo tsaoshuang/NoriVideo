@@ -128,13 +128,38 @@ export async function ensureWorkspaceTeamState(params: {
   name?: string | null
   email?: string | null
 }) {
+  const existingProfile = typeof prisma.workspaceTeamProfile?.findUnique === 'function'
+    ? await prisma.workspaceTeamProfile.findUnique({ where: { userId: params.userId } })
+    : null
+
+  let initialMode: 'personal' | 'team' = 'personal'
+  let initialSeatLimit = 1
+  if (!existingProfile && typeof prisma.user?.findUnique === 'function') {
+    const userMeta = await prisma.user.findUnique({
+      where: { id: params.userId },
+      select: {
+        parentAccountId: true,
+        _count: {
+          select: {
+            childAccounts: true,
+          },
+        },
+      },
+    })
+    const childCount = userMeta?._count?.childAccounts ?? 0
+    if (userMeta && (userMeta.parentAccountId !== null || childCount > 0)) {
+      initialMode = 'team'
+      initialSeatLimit = Math.max(10, childCount + 1)
+    }
+  }
+
   const profile = await prisma.workspaceTeamProfile.upsert({
     where: { userId: params.userId },
     create: {
       userId: params.userId,
-      mode: 'personal',
+      mode: initialMode,
       displayName: params.name || params.email || null,
-      seatLimit: WORKSPACE_TEAM_ROLES.length,
+      seatLimit: initialSeatLimit,
     },
     update: {},
   })

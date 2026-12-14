@@ -1,6 +1,23 @@
 import { createBarePromptNameMatcher, isBarePromptName, findQuotedDialogueRanges, isInsideQuotedDialogue, normalizePromptMentionName, scanPromptMentions, type PromptMentionMatch } from '@/lib/prompt-mentions'
+import { extractVideoModelId } from '@/lib/video/wan-prompt-extend'
 
 export type SeedancePromptAssetKind = 'character' | 'location' | 'prop'
+export type VideoPromptReferenceSyntax = 'seedance' | 'wan'
+
+/**
+ * Resolves the native media-reference prompt syntax for a target video model.
+ * - `wan`: Wan 3.0 models take natural prose + `media[]` inputs without strict `@` bindings or `图N` declarations.
+ * - `seedance`: Seedance / Kling omni-reference models keep `图N（@图片N）` declarations.
+ */
+export function resolveVideoReferenceSyntax(
+  modelKey?: string | null,
+  explicitSyntax?: string | null,
+): VideoPromptReferenceSyntax {
+  if (explicitSyntax === 'wan' || explicitSyntax === 'seedance') return explicitSyntax
+  const modelId = extractVideoModelId(modelKey)
+  if (!modelId) return 'seedance'
+  return /^wan3(?:\.0)?(?:-|$)/i.test(modelId) ? 'wan' : 'seedance'
+}
 
 export interface SeedancePromptAsset {
   kind: SeedancePromptAssetKind
@@ -24,15 +41,43 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function findBoundNameRanges(prompt: string): Array<{ start: number; end: number }> {
-  const ranges: Array<{ start: number; end: number }> = []
-  const pattern = /(?:^|[^\w])(?:图|图片|视频|音频)\d+（([^（）]*)）/gu
+function scanBoundAssetExpressions(prompt: string): Array<{
+  exprStart: number
+  exprEnd: number
+  nameStart: number
+  nameEnd: number
+}> {
+  const results: Array<{ exprStart: number; exprEnd: number; nameStart: number; nameEnd: number }> = []
+  const prefixPattern = /(?<!\w)((?:图|图片|视频|音频)\d+)（/gu
   let match: RegExpExecArray | null
-  while ((match = pattern.exec(prompt)) !== null) {
-    const nameStart = match.index + match[0].length - match[1].length - 1
-    ranges.push({ start: nameStart, end: nameStart + match[1].length })
+  while ((match = prefixPattern.exec(prompt)) !== null) {
+    const openParenIndex = match.index + match[0].length - 1
+    const exprStart = match.index
+    let depth = 1
+    let cursor = openParenIndex + 1
+    while (cursor < prompt.length && depth > 0) {
+      if (prompt[cursor] === '（') depth += 1
+      else if (prompt[cursor] === '）') depth -= 1
+      cursor += 1
+    }
+    if (depth === 0) {
+      results.push({
+        exprStart,
+        exprEnd: cursor,
+        nameStart: openParenIndex + 1,
+        nameEnd: cursor - 1,
+      })
+      prefixPattern.lastIndex = cursor
+    }
   }
-  return ranges
+  return results
+}
+
+function findBoundNameRanges(prompt: string): Array<{ start: number; end: number }> {
+  return scanBoundAssetExpressions(prompt).map(({ nameStart, nameEnd }) => ({
+    start: nameStart,
+    end: nameEnd,
+  }))
 }
 
 function normalizePromptBodyLayout(value: string): string {
@@ -82,14 +127,14 @@ function indexedAssets(assets: SeedancePromptAsset[]): IndexedPromptAsset[] {
   const seenNames = new Set<string>()
   const result: IndexedPromptAsset[] = []
 
-  assets.forEach((asset, index) => {
+  assets.forEach((asset) => {
     const name = compact(asset.name)
     const key = name.toLocaleLowerCase()
     if (!name || seenNames.has(key)) return
     seenNames.add(key)
     result.push({
       asset: { ...asset, name },
-      imageNumber: index + 1,
+      imageNumber: result.length + 1,
     })
   })
 
@@ -192,12 +237,25 @@ export function compileSeedancePromptForSubmission(
   const body = replaceNamedAssets(editorPrompt, entries, ({ asset, imageNumber }) => (
     `图${imageNumber}（${asset.name}）`
   ))
-  const declarations = entries.map(({ asset, imageNumber }) => {
+  const entryByCleanName = new Map<string, IndexedPromptAsset>()
+  const declarations = entries.map((entry) => {
+    const { asset, imageNumber } = entry
+    const displayName = stripMediaTypeSuffix(asset.name)
+    const cleanKey = displayName.toLowerCase()
+    if (cleanKey && !entryByCleanName.has(cleanKey)) {
+      entryByCleanName.set(cleanKey, entry)
+    }
     const kind = asset.kind === 'character' ? '角色' : asset.kind === 'location' ? '场景' : '道具'
-    return `图${imageNumber}（@图片${imageNumber}）是${kind}${asset.name}，后文出现 图${imageNumber}（${asset.name}） 时必须始终指代该资产`
+    return `图${imageNumber}（@图片${imageNumber}）是${kind}${displayName}，后文出现 图${imageNumber}（${displayName}） 时必须始终指代该资产`
   })
   audioNames.map((name) => stripMediaTypeSuffix(compact(name))).filter(Boolean).forEach((name, index) => {
-    declarations.push(`音频${index + 1}是角色${name}的声音`)
+    const matchedEntry = entryByCleanName.get(name.toLowerCase())
+    if (matchedEntry) {
+      const matchedDisplayName = stripMediaTypeSuffix(matchedEntry.asset.name)
+      declarations.push(`音频${index + 1}是角色${name}的声音（对应图${matchedEntry.imageNumber}（${matchedDisplayName}）的音频参考）`)
+    } else {
+      declarations.push(`音频${index + 1}是角色${name}的声音`)
+    }
   })
 
   return declarations.length > 0 ? `${declarations.join('，')}\n${body}` : body
@@ -247,11 +305,108 @@ const MEDIA_TYPE_ORDER: Record<SeedanceMentionMediaType, number> = { image: 0, v
  * Unknown @mentions outside dialogue are reported so callers can refuse to send
  * a prompt that points the model at a reference it was never given.
  */
+const POSITIONAL_IMAGE_MENTION_PATTERN =
+  /([（(]\s*@?(?:Image|图片|图)\s*(\d+)\s*[）)])|((?<![A-Za-z0-9._%+-])@(?:Image|图片|图)\s*(\d+)(?![A-Za-z0-9_]))/giu
+
+function findPrecedingSelfNameSpan(
+  prompt: string,
+  parenStart: number,
+  candidateNames: readonly string[],
+): boolean {
+  const before = prompt.slice(0, parenStart).replace(/\s+$/u, '')
+  if (!before) return false
+  const lowerBefore = before.toLowerCase()
+  for (const rawName of candidateNames) {
+    const clean = stripMediaTypeSuffix(normalizePromptMentionName(rawName))
+    if (!clean) continue
+    const lowerName = clean.toLowerCase()
+    if (lowerBefore.endsWith(`@${lowerName}`) || lowerBefore.endsWith(lowerName)) {
+      return true
+    }
+  }
+  return false
+}
+
+function resolvePositionalImageMentions(
+  prompt: string,
+  references: readonly SeedanceMentionReference[],
+  mode: 'seedance' | 'literal',
+): { prompt: string; boundReferences: SeedanceMentionReference[] } {
+  if (!prompt) return { prompt, boundReferences: [] }
+  const imageByIndex = new Map<number, SeedanceMentionReference>()
+  for (const ref of references) {
+    if (ref.type === 'image' && !imageByIndex.has(ref.index)) {
+      imageByIndex.set(ref.index, ref)
+    }
+  }
+  if (imageByIndex.size === 0) return { prompt, boundReferences: [] }
+
+  const dialogue = findQuotedDialogueRanges(prompt)
+  const boundRanges = scanBoundAssetExpressions(prompt)
+  const boundReferences: SeedanceMentionReference[] = []
+  let result = ''
+  let cursor = 0
+  let match: RegExpExecArray | null
+  POSITIONAL_IMAGE_MENTION_PATTERN.lastIndex = 0
+
+  while ((match = POSITIONAL_IMAGE_MENTION_PATTERN.exec(prompt)) !== null) {
+    const start = match.index
+    const end = start + match[0].length
+    if (isInsideQuotedDialogue(dialogue, start)) continue
+    if (boundRanges.some((range) => start >= range.exprStart && start < range.exprEnd)) continue
+
+    const isParenthesized = Boolean(match[1])
+    const digits = match[2] ?? match[4] ?? ''
+    const index = Number.parseInt(digits, 10)
+    const ref = Number.isInteger(index) && index > 0 ? imageByIndex.get(index) : undefined
+    if (!ref) continue
+
+    const displayName = stripMediaTypeSuffix(ref.names[0] || ref.fallbackNames?.[0] || '')
+    if (!displayName) continue
+
+    result += prompt.slice(cursor, start)
+    if (
+      isParenthesized
+      && findPrecedingSelfNameSpan(prompt, start, [displayName, ...ref.names, ...(ref.fallbackNames || [])])
+    ) {
+      // Collapse redundant "角色(图1)" -> "角色" so pass-2 binds once cleanly.
+      cursor = end
+      continue
+    }
+
+    if (mode === 'seedance') {
+      result += `图${ref.index}（${displayName}）`
+      boundReferences.push(ref)
+    } else {
+      result += displayName
+    }
+    cursor = end
+  }
+
+  if (cursor === 0) return { prompt, boundReferences: [] }
+  return { prompt: result + prompt.slice(cursor), boundReferences }
+}
+
 export function compileSeedanceMentionPrompt(
   prompt: string,
   references: readonly SeedanceMentionReference[],
-  options: { mediaReferences: boolean },
+  options: {
+    mediaReferences: boolean
+    requireMentionedOnly?: boolean
+    referenceSyntax?: VideoPromptReferenceSyntax
+  },
 ): SeedanceMentionCompileResult {
+  const referenceSyntax = options.referenceSyntax ?? 'seedance'
+  if (referenceSyntax === 'wan') {
+    return compileLooseMentionPrompt(prompt, references, false)
+  }
+  const normalizedInput = stripLeadingMediaDeclarations(prompt || '')
+  const positional = resolvePositionalImageMentions(
+    normalizedInput,
+    references,
+    options.mediaReferences ? 'seedance' : 'literal',
+  )
+  const workingPrompt = positional.prompt
   const byName = new Map<string, SeedanceMentionReference>()
   const ordered = [...references].sort((left, right) => (
     MEDIA_TYPE_ORDER[left.type] - MEDIA_TYPE_ORDER[right.type] || left.index - right.index
@@ -270,13 +425,23 @@ export function compileSeedanceMentionPrompt(
   // 沈娇 in body text binds to the character image, never to the voice.
   const byBareName = new Map<string, SeedanceMentionReference>()
   const imageReferences = ordered.filter((reference) => reference.type === 'image')
-  const registerBare = (rawName: string, reference: SeedanceMentionReference) => {
+  const registerBareExact = (rawName: string, reference: SeedanceMentionReference) => {
     const name = normalizePromptMentionName(rawName)
     const key = name.toLowerCase()
     if (isBarePromptName(name) && !byBareName.has(key)) byBareName.set(key, reference)
   }
-  for (const reference of imageReferences) reference.names.forEach((name) => registerBare(name, reference))
-  for (const reference of imageReferences) (reference.fallbackNames || []).forEach((name) => registerBare(name, reference))
+  const registerBareStripped = (rawName: string, reference: SeedanceMentionReference) => {
+    const name = normalizePromptMentionName(rawName)
+    const stripped = stripMediaTypeSuffix(name)
+    const strippedKey = stripped.toLowerCase()
+    if (stripped !== name && isBarePromptName(stripped) && !byBareName.has(strippedKey)) {
+      byBareName.set(strippedKey, reference)
+    }
+  }
+  for (const reference of imageReferences) reference.names.forEach((name) => registerBareExact(name, reference))
+  for (const reference of imageReferences) reference.names.forEach((name) => registerBareStripped(name, reference))
+  for (const reference of imageReferences) (reference.fallbackNames || []).forEach((name) => registerBareExact(name, reference))
+  for (const reference of imageReferences) (reference.fallbackNames || []).forEach((name) => registerBareStripped(name, reference))
   const aliases = new Map<string, SeedanceMentionReference | null>()
   for (const reference of imageReferences) {
     for (const rawName of reference.aliases ?? []) {
@@ -291,12 +456,25 @@ export function compileSeedanceMentionPrompt(
     if (reference) byBareName.set(name, reference)
   }
 
-  const dialogue = findQuotedDialogueRanges(prompt)
+  const dialogue = findQuotedDialogueRanges(workingPrompt)
   const names = ordered.flatMap((reference) => [...reference.names, ...(reference.fallbackNames || [])])
-  const mentions = scanPromptMentions(prompt, names)
+  const mentions = scanPromptMentions(workingPrompt, names)
   const unresolved: PromptMentionMatch[] = []
   const unknownRanges: Array<{ start: number; end: number }> = []
-  const boundReferences = new Set<SeedanceMentionReference>()
+  const boundReferences = new Set<SeedanceMentionReference>(positional.boundReferences)
+  if (options.mediaReferences) {
+    const imageByIndex = new Map<number, SeedanceMentionReference>()
+    for (const ref of ordered) {
+      if (ref.type === 'image' && !imageByIndex.has(ref.index)) imageByIndex.set(ref.index, ref)
+    }
+    for (const expr of scanBoundAssetExpressions(workingPrompt)) {
+      const prefix = workingPrompt.slice(expr.exprStart, expr.nameStart - 1)
+      const numMatch = prefix.match(/^图(?:片)?(\d+)$/u)
+      if (!numMatch) continue
+      const ref = imageByIndex.get(Number.parseInt(numMatch[1], 10))
+      if (ref) boundReferences.add(ref)
+    }
+  }
   const referenceName = (reference: SeedanceMentionReference): string => (
     stripMediaTypeSuffix(reference.names[0] || reference.fallbackNames?.[0] || '')
     || `${reference.type === 'image' ? '图片' : reference.type === 'video' ? '视频' : '音频'}${reference.index}`
@@ -323,13 +501,13 @@ export function compileSeedanceMentionPrompt(
       unknownRanges.push({ start: mention.start + shift, end: mention.end + shift })
       continue
     }
-    compiled += prompt.slice(cursor, mention.start)
+    compiled += workingPrompt.slice(cursor, mention.start)
     // Frame modes never submit videos/audios, so 视频N/音频N would point at nothing.
     compiled += options.mediaReferences ? bindingFor(reference, mention.text) : mention.text
     if (options.mediaReferences) boundReferences.add(reference)
     cursor = mention.end
   }
-  compiled += prompt.slice(cursor)
+  compiled += workingPrompt.slice(cursor)
 
   // Second pass: bare asset names outside dialogue bind to the same 图N（名） form.
   // Only image names participate: voices/motion clips are whole-file references,
@@ -340,12 +518,16 @@ export function compileSeedanceMentionPrompt(
     const bareMatches = [...byBareName].flatMap(([name, reference]) =>
       Array.from(findMatches(name), (span) => ({ ...span, reference })))
       .sort((left, right) => left.start - right.start || right.end - left.end)
-    const boundNameRanges = findBoundNameRanges(compiled)
+    const boundExpressions = scanBoundAssetExpressions(compiled)
+    const boundNameRanges = boundExpressions.map(({ nameStart, nameEnd }) => ({ start: nameStart, end: nameEnd }))
     // Whole bindings written by the mention pass, to spot redundant echoes.
-    const bindingRanges: Array<{ start: number; end: number }> = []
-    const bindingPattern = /(?:图|视频|音频)\d+（[^（）]*）|(?:视频|音频)\d+/gu
+    const bindingRanges: Array<{ start: number; end: number }> = boundExpressions.map(({ exprStart, exprEnd }) => ({
+      start: exprStart,
+      end: exprEnd,
+    }))
+    const bareMediaBindingPattern = /(?:视频|音频)\d+(?!（)/gu
     let bindingMatch: RegExpExecArray | null
-    while ((bindingMatch = bindingPattern.exec(compiled)) !== null) {
+    while ((bindingMatch = bareMediaBindingPattern.exec(compiled)) !== null) {
       bindingRanges.push({ start: bindingMatch.index, end: bindingMatch.index + bindingMatch[0].length })
     }
     let result = ''
@@ -372,23 +554,161 @@ export function compileSeedanceMentionPrompt(
     compiled = result + compiled.slice(position)
   }
 
-  // Audios/videos are attached as whole-file voice/motion references: the model
-  // needs to know whose voice 音频N is even when the body only writes the name
-  // in prose (音频2 米娅声音参考), so every submitted media reference is declared.
-  const declarations = ordered.filter((reference) => (
-    options.mediaReferences && (reference.type !== 'image' || boundReferences.has(reference))
-  )).map((reference) => {
+  // Every submitted media item (images, videos, audios) must stay declared in
+  // exact 1..N array order so chip-attached or item-level reference images never
+  // desynchronize header declarations from the submitted media array indices.
+  const declareAll = options.mediaReferences && options.requireMentionedOnly !== true
+  const declaredReferences: SeedanceMentionReference[] = []
+  const seenDeclaredMedia = new Set<string>()
+  for (const reference of ordered) {
+    if (!options.mediaReferences) continue
+    if (!declareAll && reference.type === 'image' && !boundReferences.has(reference)) continue
+    const mediaKey = `${reference.type}:${reference.index}`
+    if (seenDeclaredMedia.has(mediaKey)) continue
+    seenDeclaredMedia.add(mediaKey)
+    declaredReferences.push(reference)
+  }
+
+  const declaredImageByPrimaryName = new Map<string, { index: number; displayName: string }>()
+  const declaredImageByAltName = new Map<string, { index: number; displayName: string } | null>()
+  for (const reference of declaredReferences) {
+    if (reference.type !== 'image') continue
+    const displayName = referenceName(reference)
+    const primaryKey = normalizePromptMentionName(displayName).toLowerCase()
+    if (primaryKey && !declaredImageByPrimaryName.has(primaryKey)) {
+      declaredImageByPrimaryName.set(primaryKey, { index: reference.index, displayName })
+    }
+    for (const candidate of [...reference.names, ...(reference.fallbackNames || [])]) {
+      const altKey = stripMediaTypeSuffix(normalizePromptMentionName(candidate)).toLowerCase()
+      if (!altKey) continue
+      const prev = declaredImageByAltName.get(altKey)
+      declaredImageByAltName.set(
+        altKey,
+        prev === undefined || prev?.index === reference.index ? { index: reference.index, displayName } : null,
+      )
+    }
+  }
+
+  const declarations = declaredReferences.map((reference) => {
     const name = referenceName(reference)
-    const kind = reference.type === 'audio' ? '音频' : reference.kind === 'location' ? '场景' : reference.kind === 'character' ? '角色' : '资产'
-    return reference.type === 'image'
-      ? `图${reference.index}（@图片${reference.index}）是${kind}${name}，后文出现 图${reference.index}（${name}） 时必须始终指代该资产`
-      : reference.type === 'audio'
-        ? `音频${reference.index}是${name}的声音`
-        : `视频${reference.index}是参考视频${name}`
+    const kind = reference.type === 'audio'
+      ? '音频'
+      : reference.kind === 'location'
+        ? '场景'
+        : reference.kind === 'character'
+          ? '角色'
+          : reference.kind === 'prop'
+            ? '道具'
+            : '资产'
+    if (reference.type === 'image') {
+      return `图${reference.index}（@图片${reference.index}）是${kind}${name}，后文出现 图${reference.index}（${name}） 时必须始终指代该资产`
+    }
+    if (reference.type === 'audio') {
+      const candidateKeys = [name, ...reference.names, ...(reference.fallbackNames || [])]
+        .map((candidate) => stripMediaTypeSuffix(normalizePromptMentionName(candidate)).toLowerCase())
+        .filter(Boolean)
+      let matchedImage: { index: number; displayName: string } | null = null
+      for (const audioKey of candidateKeys) {
+        const hit = declaredImageByPrimaryName.get(audioKey) ?? declaredImageByAltName.get(audioKey) ?? null
+        if (hit) {
+          matchedImage = hit
+          break
+        }
+      }
+      return matchedImage
+        ? `音频${reference.index}是${name}的声音（对应图${matchedImage.index}（${matchedImage.displayName}）的音频参考）`
+        : `音频${reference.index}是${name}的声音`
+    }
+    return `视频${reference.index}是参考视频${name}`
   })
 
   return {
     prompt: declarations.length > 0 ? `${declarations.join('，')}\n${compiled}` : compiled,
     unresolved,
   }
+}
+
+const DECLARATION_CLAUSE_PATTERN =
+  /^(?:图\d+(?:（@图片\d+）)?是[^，\n]+(?:（对应后文 图\d+（(?:[^（）\n]|（[^（）\n]*）)+））|，后文出现 图\d+（(?:[^（）\n]|（[^（）\n]*）)+） 时必须始终指代该资产)?|视频\d+是参考视频[^，\n]*|音频\d+是[^，\n]+的声音(?:（对应图\d+（(?:[^（）\n]|（[^（）\n]*）)+）的音频参考）)?)/u
+
+function stripLeadingMediaDeclarations(prompt: string): string {
+  const newlineIndex = prompt.indexOf('\n')
+  if (newlineIndex < 0) return prompt
+  const firstLine = prompt.slice(0, newlineIndex).trim()
+  if (!firstLine) return prompt
+  let pos = 0
+  let count = 0
+  while (pos < firstLine.length) {
+    const match = DECLARATION_CLAUSE_PATTERN.exec(firstLine.slice(pos))
+    if (!match) return prompt
+    pos += match[0].length
+    count += 1
+    if (pos === firstLine.length) break
+    if (firstLine[pos] !== '，') return prompt
+    pos += 1
+    if (pos === firstLine.length) return prompt
+  }
+  return count > 0 ? prompt.slice(newlineIndex + 1) : prompt
+}
+
+function unwrapBoundImageExpressions(prompt: string): string {
+  const bound = scanBoundAssetExpressions(prompt)
+  if (bound.length === 0) return prompt
+  let result = ''
+  let cursor = 0
+  for (const expr of bound) {
+    if (expr.exprStart < cursor) continue
+    const prefix = prompt.slice(expr.exprStart, expr.nameStart - 1)
+    if (!/^图(?:片)?\d+$/u.test(prefix)) continue
+    result += prompt.slice(cursor, expr.exprStart) + prompt.slice(expr.nameStart, expr.nameEnd)
+    cursor = expr.exprEnd
+  }
+  return result + prompt.slice(cursor)
+}
+
+function stripBareMentionSigils(prompt: string): string {
+  return prompt.replace(/(?<![A-Za-z0-9._%+-])@(?=[\p{L}\p{N}_])/gu, '')
+}
+
+function compileLooseMentionPrompt(
+  prompt: string,
+  references: readonly SeedanceMentionReference[],
+  preserveUnresolved = false,
+): SeedanceMentionCompileResult {
+  const withoutDeclarations = stripLeadingMediaDeclarations(prompt || '')
+  const unwrapped = unwrapBoundImageExpressions(withoutDeclarations)
+  const resolvedPositional = resolvePositionalImageMentions(unwrapped, references, 'literal').prompt
+  const compiled = compileSeedanceMentionPrompt(resolvedPositional, references, {
+    mediaReferences: false,
+    referenceSyntax: 'seedance',
+  })
+  return {
+    prompt: stripBareMentionSigils(compiled.prompt),
+    unresolved: preserveUnresolved ? compiled.unresolved : [],
+  }
+}
+
+/**
+ * Shared compiler for ALL video workflow submissions & previews (Seedance, Wan 3.0, Kling, etc.).
+ * - `referenceSyntax: 'wan'`: skips declaration headers and `图N（...）` rewriting, strips legacy declarations /
+ *   bound `图N（...）` wrappers and bare `@` sigils while preserving natural prose and reporting `unresolved: []`.
+ * - `mediaReferences: true` (Seedance/Kling): emits full `图1（@图片1）...` header & body bindings for every submitted asset.
+ * - `mediaReferences: false`: strips media declarations, bound `图N（...）` wrappers, and dangling `@` tokens
+ *   for single-image (`image`) and first/last-frame (`firstlastframe`) modes.
+ */
+export function compileWorkflowVideoPrompt(
+  prompt: string,
+  references: readonly SeedanceMentionReference[],
+  options: { mediaReferences: boolean; referenceSyntax?: VideoPromptReferenceSyntax },
+): SeedanceMentionCompileResult {
+  if (options.referenceSyntax === 'wan') {
+    return compileLooseMentionPrompt(prompt, references, false)
+  }
+  if (options.mediaReferences) {
+    return compileSeedanceMentionPrompt(prompt, references, {
+      mediaReferences: true,
+      ...(options.referenceSyntax ? { referenceSyntax: options.referenceSyntax } : {}),
+    })
+  }
+  return compileLooseMentionPrompt(prompt, references, true)
 }

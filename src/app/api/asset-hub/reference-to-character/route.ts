@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server'
+import { prisma } from '@/lib/prisma'
 import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { TASK_TYPE } from '@/lib/task/types'
@@ -31,10 +32,32 @@ export const POST = apiHandler(async (request: NextRequest) => {
   body.count = count
 
   const isBackgroundJob = body.isBackgroundJob === true || body.isBackgroundJob === 1 || body.isBackgroundJob === '1'
-  const characterId = typeof body.characterId === 'string' ? body.characterId : ''
-  const appearanceId = typeof body.appearanceId === 'string' ? body.appearanceId : ''
+  const characterId = typeof body.characterId === 'string' ? body.characterId.trim() : ''
+  const appearanceId = typeof body.appearanceId === 'string' ? body.appearanceId.trim() : ''
   if (isBackgroundJob && (!characterId || !appearanceId)) {
     throw new ApiError('INVALID_PARAMS')
+  }
+  if (characterId) {
+    const ownedCharacter = await prisma.globalCharacter.findFirst({
+      where: { id: characterId, userId: session.user.id },
+      select: { id: true },
+    })
+    if (!ownedCharacter) {
+      throw new ApiError('NOT_FOUND', { message: '角色不存在或无权访问。' })
+    }
+  }
+  if (appearanceId) {
+    const ownedAppearance = await prisma.globalCharacterAppearance.findFirst({
+      where: {
+        id: appearanceId,
+        ...(characterId ? { characterId } : {}),
+        character: { userId: session.user.id },
+      },
+      select: { id: true },
+    })
+    if (!ownedAppearance) {
+      throw new ApiError('NOT_FOUND', { message: '角色形象不存在或无权访问。' })
+    }
   }
 
   const asyncTaskResponse = await maybeSubmitLLMTask({

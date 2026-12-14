@@ -1147,8 +1147,13 @@ export async function runStoryToScriptOrchestrator(
     ? mergedCharacterNames.join('、')
     : baseCharactersText
 
-  const locationsLibName = analyzedLocationNames.length > 0
-    ? analyzedLocationNames.join('、')
+  const analyzedLocationNameSet = new Set(analyzedLocationNames)
+  const mergedLocationNames = [
+    ...analyzedLocationNames,
+    ...baseLocations.filter((name) => !analyzedLocationNameSet.has(name)),
+  ]
+  const locationsLibName = mergedLocationNames.length > 0
+    ? mergedLocationNames.join('、')
     : baseLocationsText
   const analyzedPropNameSet = new Set(analyzedPropNames)
   const mergedPropNames = [

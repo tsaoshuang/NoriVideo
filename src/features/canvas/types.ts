@@ -88,6 +88,7 @@ export type CanvasNodeHistoryV1 = {
   kind: 'history-v1'
   detailVersion: string
   items: CanvasHistorySummaryItemV1[]
+  total?: number
   nextCursor: string | null
 }
 
@@ -135,6 +136,7 @@ export type CanvasNodeData = {
   videoPrefixPrompt?: boolean
   /** 角色图片节点：用户选择在画布生成中不携带该角色卡绑定的音色。 */
   voiceDetached?: boolean
+  shotVoices?: import('./shot-voices').ShotVoices
   generation?: CanvasGenerationConfig | null
   generationTask?: CanvasPersistentGenerationTask | null
   history?: CanvasGenerationHistoryItem[]
@@ -433,6 +435,16 @@ export function removeDisconnectedCanvasReferences(
   const stillConnected = new Set(remainingEdges.filter((edge) => edge.target === targetNodeId).map((edge) => edge.source))
   const next = referenceNodeIds.filter((sourceId) => !removedSources.has(sourceId) || stillConnected.has(sourceId))
   return next.length === referenceNodeIds.length ? referenceNodeIds : next
+}
+
+export function pruneDisconnectedCanvasReferenceSummary(
+  referenceSummary: CanvasGenerationReferenceSummary[] | undefined,
+  remainingReferenceNodeIds: readonly string[] | undefined,
+) {
+  if (!referenceSummary?.length || !remainingReferenceNodeIds) return referenceSummary
+  const remaining = new Set(remainingReferenceNodeIds)
+  const next = referenceSummary.filter((item) => remaining.has(item.id))
+  return next.length === referenceSummary.length ? referenceSummary : next
 }
 
 export function canvasHistoryHasRestorableValue(item: CanvasGenerationHistoryItem, mediaType: string) {

@@ -48,13 +48,22 @@ export async function withWorkflowRunLease<T>(params: {
     return { claimed: false, result: null }
   }
 
+  let renewInFlight = false
   const heartbeatTimer = setInterval(() => {
+    if (renewInFlight) return
+    renewInFlight = true
     void renewRunLease({
       runId: params.runId,
       userId: params.userId,
       workerId: params.workerId,
       leaseMs,
     })
+      .catch(() => {
+        // Keep worker alive on transient DB hiccups; next tick will retry lease renewal.
+      })
+      .finally(() => {
+        renewInFlight = false
+      })
   }, Math.max(5_000, Math.floor(leaseMs / 3)))
 
   try {

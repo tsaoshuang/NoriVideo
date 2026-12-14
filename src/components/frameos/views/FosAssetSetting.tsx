@@ -607,10 +607,20 @@ export function FosAssetSetting({ data, tab }: { data: FosProjectData; tab: Excl
     setError(null)
     setNotice(null)
     let submitted = 0
+    let deferredVariantCount = 0
     const failures: string[] = []
+    // Enforce base-before-variant: for characters, only submit primary images and variants whose primary image already exists.
+    const eligibleTargets = tab === 'characters'
+      ? allImageTargets.filter((target) => {
+          const isPrimary = target.appearanceId === target.asset.mainAppearanceId
+          if (isPrimary || Boolean(target.asset.imageUrl)) return true
+          deferredVariantCount += 1
+          return false
+        })
+      : allImageTargets
     try {
-      for (let offset = 0; offset < allImageTargets.length; offset += 3) {
-        const batch = allImageTargets.slice(offset, offset + 3)
+      for (let offset = 0; offset < eligibleTargets.length; offset += 3) {
+        const batch = eligibleTargets.slice(offset, offset + 3)
         await Promise.all(batch.map(async (target) => {
           try {
             await saveImagePrompt(target)
@@ -625,10 +635,12 @@ export function FosAssetSetting({ data, tab }: { data: FosProjectData; tab: Excl
       setHistoryRefreshKey((value) => value + 1)
       scheduleImageRefreshes()
       if (failures.length > 0) {
-        setError(`已提交 ${submitted}/${allImageTargets.length} 张；${failures.slice(0, 3).join('；')}${failures.length > 3 ? `；另有 ${failures.length - 3} 张失败` : ''}`)
+        setError(`已提交 ${submitted}/${eligibleTargets.length} 张；${failures.slice(0, 3).join('；')}${failures.length > 3 ? `；另有 ${failures.length - 3} 张失败` : ''}`)
+      } else if (deferredVariantCount > 0) {
+        setNotice(`已优先提交 ${submitted} 张角色主图（文生图）；另有 ${deferredVariantCount} 张变体图需待对应主图完成后再基于主图图生图生成，以保证人脸一致。`)
       } else {
         const kindLabel = tab === 'characters' ? '角色主图和变体图' : tab === 'items' ? '物品图片' : '环境图片'
-        setNotice(`已提交全部 ${allImageTargets.length} 张${kindLabel}生成任务。`)
+        setNotice(`已提交全部 ${eligibleTargets.length} 张${kindLabel}生成任务。`)
       }
     } finally {
       setGeneratingAll(false)
@@ -971,11 +983,38 @@ export function FosAssetSetting({ data, tab }: { data: FosProjectData; tab: Excl
                   <div className="overflow-hidden rounded-[8px] border border-[var(--fos-border-mid)]">
                     <div className="aspect-[16/9]"><AssetPreview kind={tab} imageUrl={v.imageUrl} alt={`${active?.name ?? ''} ${v.label}`} /></div>
                   </div>
-                  {target ? <div className="mt-3 grid gap-2 sm:grid-cols-3">
-                    <button type="button" className="fos-btn fos-btn-primary fos-btn-sm" disabled={!generationAllowed || !canEdit || generatingAll || generatingKeys.has(target.key)} title={!generationAllowed ? generationDisabledReason || undefined : undefined} onClick={() => void handleGenerateOne(target)}>{!generationAllowed ? generationDisabledLabel : generatingKeys.has(target.key) ? '提交中…' : target.imageUrl ? '重新生成' : '生成图片'}</button>
-                    <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm" disabled={!canEdit || !target.imageUrl || Boolean(modifyingKey)} title={target.imageUrl ? '以当前图片为参考进行图生图修改' : '请先生成或导入一张图片'} onClick={() => setModifyTarget(target)}>AI 修改</button>
-                    <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm" disabled={!canEdit || Boolean(importingKey) || (tab === 'characters' && !target.appearanceId)} title="从素材库选择或本地上传" onClick={() => setImportTarget(target)}>{importingKey === target.key ? '导入中…' : '导入素材'}</button>
-                  </div> : null}
+                  {target ? (() => {
+                    const missingPrimaryForVariant = tab === 'characters' && !active?.imageUrl
+                    return (
+                    <div className="mt-3 grid gap-2 sm:grid-cols-3">
+                      <button
+                        type="button"
+                        className="fos-btn fos-btn-primary fos-btn-sm"
+                        disabled={!generationAllowed || !canEdit || generatingAll || generatingKeys.has(target.key) || missingPrimaryForVariant}
+                        title={!generationAllowed
+                          ? (generationDisabledReason || undefined)
+                          : missingPrimaryForVariant
+                            ? '请先生成或导入角色主图，变体必须基于主图进行图生图以保证人脸一致'
+                            : tab === 'characters'
+                              ? '将以角色主图作为参考图进行图生图，保持人脸一致'
+                              : undefined}
+                        onClick={() => void handleGenerateOne(target)}
+                      >
+                        {!generationAllowed
+                          ? generationDisabledLabel
+                          : missingPrimaryForVariant
+                            ? '请先生成主图'
+                            : generatingKeys.has(target.key)
+                              ? '提交中…'
+                              : target.imageUrl
+                                ? '重新生成'
+                                : '生成图片'}
+                      </button>
+                      <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm" disabled={!canEdit || !target.imageUrl || Boolean(modifyingKey)} title={target.imageUrl ? '以当前图片为参考进行图生图修改' : '请先生成或导入一张图片'} onClick={() => setModifyTarget(target)}>AI 修改</button>
+                      <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm" disabled={!canEdit || Boolean(importingKey) || (tab === 'characters' && !target.appearanceId)} title="从素材库选择或本地上传" onClick={() => setImportTarget(target)}>{importingKey === target.key ? '导入中…' : '导入素材'}</button>
+                    </div>
+                    )
+                  })() : null}
                 </div>
                 )
               })}

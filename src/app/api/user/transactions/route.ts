@@ -2,16 +2,73 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { BILLING_CURRENCY } from '@/lib/billing/currency'
 import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
-import { apiHandler } from '@/lib/api-errors'
+import { apiHandler, ApiError } from '@/lib/api-errors'
 import type { Prisma } from '@prisma/client'
 import { toMoneyNumber } from '@/lib/billing/money'
 import { projectReadScopeWhere } from '@/lib/collaboration/access'
-import { normalizeBillingPagination } from '@/lib/billing/reporting'
-import { isManagerPaid, resolveRecordScope, transactionWhere } from '@/lib/billing/actor-scope'
+import {
+    normalizeBillingPagination,
+    stripInternalBillingMetadata,
+} from '@/lib/billing/reporting'
+import { isInternalBillingViewer } from '@/lib/billing/internal-viewer'
+import {
+    consumeTransactionWhere,
+    isManagerPaid,
+    resolveRecordScope,
+    transactionWhere,
+} from '@/lib/billing/actor-scope'
 import {
     isInternalBalanceTransactionRecord,
     parseJsonRecord,
 } from '@/lib/workspace/internal-record-visibility'
+
+const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
+const MAX_FALLBACK_TRANSACTIONS_TAKE = 2000
+const INTERNAL_TRANSACTION_SQL_TOKENS = [
+    'NORI_AGENT',
+    'super_agent',
+    'super-agent',
+    'super agent',
+    '自动创作模式',
+] as const
+
+function parseCstDateBoundary(raw: string, boundary: 'start' | 'end'): Date {
+    const trimmed = raw.trim()
+    if (DATE_ONLY_PATTERN.test(trimmed)) {
+        const [y, m, d] = trimmed.split('-').map(Number)
+        const check = new Date(Date.UTC(y, m - 1, d))
+        if (
+            check.getUTCFullYear() !== y
+            || check.getUTCMonth() !== m - 1
+            || check.getUTCDate() !== d
+        ) {
+            throw new ApiError('INVALID_PARAMS', {
+                message: boundary === 'start' ? '开始日期筛选参数无效' : '结束日期筛选参数无效',
+            })
+        }
+        const suffix = boundary === 'start' ? 'T00:00:00.000+08:00' : 'T23:59:59.999+08:00'
+        return new Date(`${trimmed}${suffix}`)
+    }
+    const parsed = new Date(trimmed)
+    if (Number.isNaN(parsed.getTime())) {
+        throw new ApiError('INVALID_PARAMS', {
+            message: boundary === 'start' ? '开始日期筛选参数无效' : '结束日期筛选参数无效',
+        })
+    }
+    return parsed
+}
+
+function buildVisibleTransactionWhere(baseWhere: Prisma.BalanceTransactionWhereInput): Prisma.BalanceTransactionWhereInput {
+    const andConditions: Prisma.BalanceTransactionWhereInput[] = [baseWhere]
+    for (const token of INTERNAL_TRANSACTION_SQL_TOKENS) {
+        andConditions.push(
+            { OR: [{ taskType: null }, { taskType: { not: { contains: token } } }] },
+            { OR: [{ description: null }, { description: { not: { contains: token } } }] },
+            { OR: [{ billingMeta: null }, { billingMeta: { not: { contains: token } } }] },
+        )
+    }
+    return { AND: andConditions }
+}
 
 // action key 的特征：小写字母、数字、下划线组成
 const ACTION_KEY_PATTERN = /^[a-z][a-z0-9_]*$/
@@ -56,29 +113,54 @@ export const GET = apiHandler(async (request: NextRequest) => {
         filters.type = type
     }
 
-    // 日期筛选
+    // 日期筛选（纯 YYYY-MM-DD 按 CST +08:00 自然日边界解析）
     if (startDate || endDate) {
         filters.createdAt = {}
         if (startDate) {
-            filters.createdAt.gte = new Date(startDate)
+            filters.createdAt.gte = parseCstDateBoundary(startDate, 'start')
         }
         if (endDate) {
-            // 包含结束日期的整天
-            const endDateTime = new Date(endDate)
-            endDateTime.setHours(23, 59, 59, 999)
-            filters.createdAt.lte = endDateTime
+            filters.createdAt.lte = parseCstDateBoundary(endDate, 'end')
         }
     }
-    const where: Prisma.BalanceTransactionWhereInput = { AND: [transactionWhere(scope), filters] }
+    const baseScopeWhere = type === 'consume'
+        ? consumeTransactionWhere(scope)
+        : transactionWhere(scope)
+    const where: Prisma.BalanceTransactionWhereInput = { AND: [baseScopeWhere, filters] }
 
-    // 获取流水记录；先过滤内部 Agent 记录，再分页，避免第一页被内部流水占满。
-    const transactionsAll = await prisma.balanceTransaction.findMany({
-        where,
-        orderBy: { createdAt: 'desc' },
-    })
-    const visibleTransactions = transactionsAll.filter((item) => !isInternalBalanceTransactionRecord(item))
-    const total = visibleTransactions.length
-    const transactionsRaw = visibleTransactions.slice((page - 1) * pageSize, page * pageSize)
+    const txClient = prisma.balanceTransaction as typeof prisma.balanceTransaction & {
+        count?: (args: { where: Prisma.BalanceTransactionWhereInput }) => Promise<number>
+    }
+    let total = 0
+    let transactionsRaw: Awaited<ReturnType<typeof prisma.balanceTransaction.findMany>> = []
+    if (typeof txClient.count === 'function') {
+        const visibleWhere = buildVisibleTransactionWhere(where)
+        const [visibleCount, pageRows] = await Promise.all([
+            txClient.count({ where: visibleWhere }),
+            prisma.balanceTransaction.findMany({
+                where: visibleWhere,
+                orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                skip: (page - 1) * pageSize,
+                take: pageSize,
+            }),
+        ])
+        total = visibleCount
+        transactionsRaw = pageRows.filter((item) => !isInternalBalanceTransactionRecord(item))
+    } else {
+        // Fallback path for mocked Prisma clients without count(): bounded read before filtering internal rows.
+        const fallbackTake = Math.min(
+            MAX_FALLBACK_TRANSACTIONS_TAKE,
+            Math.max(50, pageSize * (page + 1)),
+        )
+        const transactionsAll = await prisma.balanceTransaction.findMany({
+            where,
+            orderBy: { createdAt: 'desc' },
+            take: fallbackTake,
+        })
+        const visibleTransactions = transactionsAll.filter((item) => !isInternalBalanceTransactionRecord(item))
+        total = visibleTransactions.length
+        transactionsRaw = visibleTransactions.slice((page - 1) * pageSize, page * pageSize)
+    }
 
     // 批量查询涉及的项目名和集数（避免 N+1）
     const projectIds = [...new Set(transactionsRaw.map((t) => t.projectId).filter(Boolean) as string[])]
@@ -110,15 +192,18 @@ export const GET = apiHandler(async (request: NextRequest) => {
     const projectMap = new Map(projects.map((p) => [p.id, p.name]))
     const episodeMap = new Map(episodes.map((e) => [e.id, { episodeNumber: e.episodeNumber, name: e.name }]))
 
+    const isInternalViewer = isInternalBillingViewer(session)
     const transactions = transactionsRaw.map((item) => {
-        // 解析 billingMeta JSON
-        const billingMeta = parseJsonRecord(item.billingMeta)
+        // 解析 billingMeta JSON 并对非内部账号剥离内部上游成本字段
+        const billingMeta = stripInternalBillingMetadata(parseJsonRecord(item.billingMeta), isInternalViewer)
+        const maskSubaccountBalance = scope.kind === 'team' && item.userId !== scope.ownerId
+        const managerPaid = isManagerPaid(item, scope)
 
         return {
             ...item,
             amount: toMoneyNumber(item.amount),
-            balanceAfter: isManagerPaid(item, scope) ? null : toMoneyNumber(item.balanceAfter),
-            paidBy: isManagerPaid(item, scope) ? 'manager' as const : undefined,
+            balanceAfter: managerPaid || maskSubaccountBalance ? null : toMoneyNumber(item.balanceAfter),
+            paidBy: managerPaid ? 'manager' as const : undefined,
             // 优先用新字段 taskType，其次从 description 解析，供前端做 i18n 翻译
             action: item.taskType ?? extractActionFromDescription(item.description),
             // 项目名（新记录有 projectId 时有值，老记录为 null）

@@ -4,6 +4,7 @@ import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
 import { ApiError, apiHandler } from '@/lib/api-errors'
 import { attachMediaFieldsToGlobalLocation } from '@/lib/media/attach'
 import { resolveMediaRefFromLegacyValue } from '@/lib/media/service'
+import { assertOwnedMediaValueForWrite } from '@/lib/media/storage-ownership'
 import { isArtStyleValue, isCustomArtStyleValue } from '@/lib/constants'
 import { normalizeImageGenerationCount } from '@/lib/image-generation/count'
 import {
@@ -80,6 +81,17 @@ export const POST = apiHandler(async (request: NextRequest) => {
         }
     }
 
+    const directUploadImageUrls = uploadDirect && Array.isArray(uploadImageUrls)
+        ? (uploadImageUrls as string[]).filter((item) => typeof item === 'string' && item.trim().length > 0).slice(0, 5)
+        : []
+    for (const imgUrl of directUploadImageUrls) {
+        await assertOwnedMediaValueForWrite({
+            rawValue: imgUrl,
+            workspaceOwnerId: session.user.id,
+            allowExternalHttps: false,
+        })
+    }
+
     const location = await prisma.globalLocation.create({
         data: {
             userId: session.user.id,
@@ -90,8 +102,10 @@ export const POST = apiHandler(async (request: NextRequest) => {
         }
     })
 
+    const initialSlotCount = Math.max(count, directUploadImageUrls.length)
+
     await prisma.globalLocationImage.createMany({
-        data: Array.from({ length: count }, (_value, imageIndex) => ({
+        data: Array.from({ length: initialSlotCount }, (_value, imageIndex) => ({
             locationId: location.id,
             imageIndex,
             description: summary || name,
@@ -99,11 +113,10 @@ export const POST = apiHandler(async (request: NextRequest) => {
         }))
     })
 
-    if (uploadDirect && Array.isArray(uploadImageUrls) && uploadImageUrls.length > 0) {
+    if (directUploadImageUrls.length > 0) {
         // Direct upload: resolve to MediaObject, store media URLs
-        const imageUrls = (uploadImageUrls as string[]).slice(0, 5)
-        for (let i = 0; i < imageUrls.length; i++) {
-            const imgUrl = imageUrls[i]
+        for (let i = 0; i < directUploadImageUrls.length; i++) {
+            const imgUrl = directUploadImageUrls[i]
             const media = await resolveMediaRefFromLegacyValue(imgUrl)
             await prisma.globalLocationImage.updateMany({
                 where: { locationId: location.id, imageIndex: i },

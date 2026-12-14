@@ -31,14 +31,19 @@ export const GET = apiHandler(async (request: NextRequest) => {
 
   // 提供所有可编辑的 prompt 的元数据
   const promptId = request.nextUrl.searchParams.get('promptId')
-  const locale = (request.nextUrl.searchParams.get('locale') || 'zh') as 'zh' | 'en'
+  const rawLocale = request.nextUrl.searchParams.get('locale')
+  const locale = rawLocale === null || rawLocale === '' ? 'zh' : rawLocale
+  // ADM-042: Strictly validate locale enum to prevent path traversal on GET /api/prompt-templates
+  if (locale !== 'zh' && locale !== 'en') {
+    throw new ApiError('INVALID_PARAMS', { message: 'Unsupported locale' })
+  }
 
   if (promptId) {
     // 返回单个 prompt 的默认模板和用户覆盖
-    const entry = PROMPT_CATALOG[promptId as PromptId]
-    if (!entry) {
+    if (!Object.hasOwn(PROMPT_CATALOG, promptId)) {
       throw new ApiError('NOT_FOUND')
     }
+    const entry = PROMPT_CATALOG[promptId as PromptId]
     const defaultTemplate = getPromptTemplate(promptId as PromptId, locale)
     const userTemplate = overrides[promptId]?.[locale] || null
 
@@ -81,7 +86,7 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
     throw new ApiError('INVALID_PARAMS')
   }
 
-  if (!(promptId in PROMPT_CATALOG)) {
+  if (!Object.hasOwn(PROMPT_CATALOG, promptId)) {
     throw new ApiError('INVALID_PARAMS', { message: 'Unknown promptId' })
   }
 

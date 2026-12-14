@@ -1,13 +1,25 @@
 import { ApiError } from '@/lib/api-errors'
 import { prisma } from '@/lib/prisma'
-import { deleteObject } from '@/lib/storage'
 import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
+import { safeDeleteStorageObjectIfUnreferenced } from '@/lib/media/storage-ownership'
 
-export async function confirmProjectLocationBackedSelection(assetId: string): Promise<{ success: true }> {
-  const location = await prisma.novelPromotionLocation.findUnique({
-    where: { id: assetId },
-    include: { images: { orderBy: { imageIndex: 'asc' } } },
-  })
+export async function confirmProjectLocationBackedSelection(
+  assetId: string,
+  projectId?: string,
+  workspaceOwnerId?: string,
+): Promise<{ success: true }> {
+  const location = projectId
+    ? await prisma.novelPromotionLocation.findFirst({
+      where: {
+        id: assetId,
+        novelPromotionProject: { projectId },
+      },
+      include: { images: { orderBy: { imageIndex: 'asc' } } },
+    })
+    : await prisma.novelPromotionLocation.findUnique({
+      where: { id: assetId },
+      include: { images: { orderBy: { imageIndex: 'asc' } } },
+    })
   if (!location) {
     throw new ApiError('NOT_FOUND')
   }
@@ -41,14 +53,11 @@ export async function confirmProjectLocationBackedSelection(assetId: string): Pr
   }
 
   const imagesToDelete = location.images.filter((image) => image.id !== selectedImage.id)
+  const keysToDelete: string[] = []
   for (const image of imagesToDelete) {
     if (!image.imageUrl) continue
     const storageKey = await resolveStorageKeyFromMediaValue(image.imageUrl)
-    if (!storageKey) continue
-    try {
-      await deleteObject(storageKey)
-    } catch {
-    }
+    if (storageKey) keysToDelete.push(storageKey)
   }
 
   await prisma.$transaction(async (tx) => {
@@ -70,6 +79,14 @@ export async function confirmProjectLocationBackedSelection(assetId: string): Pr
       data: { selectedImageId: selectedImage.id },
     })
   })
+
+  // ADM-038: Only delete unselected storage objects AFTER DB commit and only if globally unreferenced
+  for (const storageKey of keysToDelete) {
+    try {
+      await safeDeleteStorageObjectIfUnreferenced({ storageKey, workspaceOwnerId })
+    } catch {
+    }
+  }
 
   return { success: true }
 }

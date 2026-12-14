@@ -5,6 +5,10 @@ import { buildInheritSourceOptions } from '../../src/components/frameos/works/in
 import type { WorkSummary } from '../../src/components/frameos/works/types'
 import '../../src/styles/frameos-replica.css'
 
+const theme = new URLSearchParams(window.location.search).get('theme') === 'dark' ? 'dark' : 'light'
+document.documentElement.dataset.noriThemePref = theme
+document.documentElement.dataset.noriTheme = theme
+
 interface FixtureConfig {
   currentWorkId?: string
   works?: WorkSummary[]
@@ -18,7 +22,7 @@ function Fixture() {
   const [created, setCreated] = useState('')
   const [calls, setCalls] = useState(0)
   return (
-    <>
+    <div className="fos-app">
       <output aria-label="创建结果" data-calls={calls}>{created}</output>
       <CreateProjectDialog
         workName="界面验证项目"
@@ -27,7 +31,7 @@ function Fixture() {
         onClose={() => undefined}
         onCreate={(draft) => { setCreated(JSON.stringify(draft)); setCalls((value) => value + 1); return true }}
       />
-    </>
+    </div>
   )
 }
 

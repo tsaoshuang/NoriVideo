@@ -9,6 +9,7 @@ import { getHuimengiModelDefinition } from './catalog'
 import { asRecord, readFiniteNumber, readString, requestHuimengi } from './client'
 import { formatHuimengiExternalId } from './external-id'
 import type { HuimengiGenerateRequestOptions } from './types'
+import { resolveWanPromptExtend } from '@/lib/video/wan-prompt-extend'
 
 export interface HuimengiVideoGenerateParams {
   userId: string
@@ -228,6 +229,12 @@ export async function generateHuimengiVideo(params: HuimengiVideoGenerateParams)
       : normalizeDuration(rawDuration, constraints.duration)
   }
 
+  const promptExtend = resolveWanPromptExtend({
+    modelKey: model.modelId,
+    sources: [params.options],
+    supported: model.supportsPromptExtend === true,
+  })
+
   const requestParams: Record<string, unknown> = {
     ...(prompt ? { prompt } : {}),
     ...(resolvedLastFrame
@@ -245,8 +252,8 @@ export async function generateHuimengiVideo(params: HuimengiVideoGenerateParams)
     ...(model.supportsWatermark && typeof params.options.watermark === 'boolean'
       ? { watermark: params.options.watermark }
       : {}),
-    ...(model.supportsPromptExtend && typeof params.options.promptExtend === 'boolean'
-      ? { prompt_extend: params.options.promptExtend }
+    ...(typeof promptExtend === 'boolean'
+      ? { prompt_extend: promptExtend }
       : {}),
     ...(model.supportsCameraFixed && typeof params.options.cameraFixed === 'boolean'
       ? { camera_fixed: params.options.cameraFixed }

@@ -65,11 +65,10 @@ export const POST = apiHandler(async (request: NextRequest) => {
 
   const buffer = Buffer.from(await file.arrayBuffer())
   const detectedMime = detectImageMimeFromMagic(buffer)
-  const declaredMime = (file.type || '').trim().toLowerCase()
-  const mimeType = detectedMime || (MIME_TO_EXT[declaredMime] ? declaredMime : null)
-  if (!mimeType || !MIME_TO_EXT[mimeType]) {
+  if (!detectedMime || !MIME_TO_EXT[detectedMime]) {
     throw new ApiError('INVALID_PARAMS', { message: '仅支持 PNG、JPEG、WebP 或 GIF 截图' })
   }
+  const mimeType = detectedMime
 
   const ext = MIME_TO_EXT[mimeType]
   const userSeg = safeFeedbackUserSegment(authResult.session.user.id)

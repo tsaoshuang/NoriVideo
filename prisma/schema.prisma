@@ -446,6 +446,21 @@ model Work {
   @@map("works")
 }
 
+// No foreign keys or cascading actions on business records.
+model CoverSnapshot {
+  id               String   @id @default(uuid())
+  workspaceOwnerId String
+  workId           String?  @unique
+  projectId        String?  @unique
+  version          String   @default(uuid())
+  storageKey       String?  @db.VarChar(512)
+  materialId       String?
+  kind             String   @db.VarChar(16)
+  updatedAt        DateTime @updatedAt
+  @@index([workspaceOwnerId, updatedAt])
+  @@map("cover_snapshots")
+}
+
 // 影游项目：存在即表示该项目为互动影游，章节为其下属作品
 model InteractiveStory {
   id          String   @id @default(uuid())
@@ -646,6 +661,7 @@ model CanvasNode {
   studioDocument CanvasStudio3DDocument?
 
   @@index([canvasId])
+  @@index([canvasId, createdAt])
   @@index([parentNodeId])
   @@index([taskId])
   @@map("canvas_nodes")
@@ -686,6 +702,7 @@ model CanvasEdge {
   // 受 MySQL 索引长度（3072B）限制，不把 handle 纳入唯一约束；应用层在创建前 findFirst 做去重。
   @@index([canvasId, sourceNodeId, targetNodeId])
   @@index([canvasId])
+  @@index([canvasId, createdAt])
   @@index([sourceNodeId])
   @@index([targetNodeId])
   @@map("canvas_edges")
@@ -841,6 +858,9 @@ model User {
   password                      String?
   role                          String                    @default("writer") @db.VarChar(32)
   roleLabel                     String?                   @db.VarChar(64)
+  accountLayer                  String                    @default("team_member") @db.VarChar(32)
+  billingOrigin                 String                    @default("b2b_managed") @db.VarChar(32)
+  opsScopes                     Json?
   status                        String                    @default("active") @db.VarChar(32)
   permissions                   Json?
   projectLeader                 Boolean                   @default(false)
@@ -856,6 +876,21 @@ model User {
   dailyPointLimit               Int?
   /// 子账号积分方式：unlimited 不足时自动从管理账号补足；allocated 只用分配的积分。
   pointMode                     String                    @default("unlimited") @db.VarChar(16)
+  phoneHash                     String?                   @unique @db.VarChar(64)
+  phoneMasked                   String?                   @db.VarChar(32)
+  phoneEncrypted                String?                   @db.Text
+  inviteCode                    String?                   @unique @db.VarChar(16)
+  membershipTier                String                    @default("free") @db.VarChar(32)
+  ahaOfferExpiresAt             DateTime?
+  ahaOfferUsedAt                DateTime?
+  accessUnlockedAt              DateTime?
+  accessExpiresAt               DateTime?
+  accessInviteCode              String?                   @db.VarChar(32)
+  inviteIssuerEnabled           Boolean                   @default(false)
+  inviteIssuerQuota             Int?
+  inviteIssuerBonusPoints       Int                       @default(0)
+  inviteIssuerGrantedAt         DateTime?
+  inviteIssuerGrantedBy         String?                   @db.VarChar(191)
   createdAt                     DateTime                  @default(now())
   updatedAt                     DateTime                  @default(now()) @updatedAt
   accounts                      Account[]
@@ -894,22 +929,28 @@ model User {
   systemUpdateCheckRecords SystemUpdateCheckRecord[]
   workspaceTeamProfile     WorkspaceTeamProfile?
   workspaceTeamSeats       WorkspaceTeamSeat[]       @relation("WorkspaceTeamSeatMember")
+  membershipSubscription   MembershipSubscription?
+  creditGrantBuckets       CreditGrantBucket[]
+  paymentOrders            PaymentOrder[]
 
   @@index([role, status])
   @@index([workspaceOwnerId, status])
   @@index([parentAccountId, role, status])
+  @@index([membershipTier, status])
   @@map("user")
 }
 
 model WorkspaceTeamProfile {
-  id          String   @id @default(uuid())
-  userId      String   @unique
-  mode        String   @default("personal") @db.VarChar(32)
-  displayName String?  @db.VarChar(191)
-  seatLimit   Int      @default(1)
-  settings    Json?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @default(now()) @updatedAt
+  id               String    @id @default(uuid())
+  userId           String    @unique
+  mode             String    @default("personal") @db.VarChar(32)
+  displayName      String?   @db.VarChar(191)
+  seatLimit        Int       @default(1)
+  upgradedToTeamAt DateTime?
+  teamSeatsFrozen  Boolean   @default(false)
+  settings         Json?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @default(now()) @updatedAt
 
   user  User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   seats WorkspaceTeamSeat[]
@@ -1120,6 +1161,8 @@ model UserPreference {
   analysisConcurrency   Int? // 分析流程并发上限
   imageConcurrency      Int? // 图像流程并发上限
   videoConcurrency      Int? // 视频流程并发上限
+  voiceConcurrency      Int? // 语音/配音流程并发上限
+  concurrencyCap        Int? // 管理员为该独立用户设定的并发可调上限（1–10，NULL 默认 10）
   videoRatio            String   @default("9:16")
   videoResolution       String   @default("720p")
   artStyle              String   @default("american-comic")
@@ -1226,18 +1269,19 @@ model UserBalance {
 }
 
 model BalanceFreeze {
-  id             String    @id @default(uuid())
-  userId         String
-  amount         Decimal   @db.Decimal(18, 6)
-  status         String    @default("pending")
-  source         String?   @db.VarChar(64)
-  taskId         String?
-  requestId      String?
-  idempotencyKey String?   @unique
-  metadata       String?   @db.Text
-  expiresAt      DateTime?
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @default(now()) @updatedAt
+  id                String    @id @default(uuid())
+  userId            String
+  amount            Decimal   @db.Decimal(18, 6)
+  status            String    @default("pending")
+  source            String?   @db.VarChar(64)
+  taskId            String?
+  requestId         String?
+  idempotencyKey    String?   @unique
+  metadata          String?   @db.Text
+  bucketAllocations Json?
+  expiresAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @default(now()) @updatedAt
 
   @@index([userId])
   @@index([status])
@@ -2547,4 +2591,670 @@ model BatchItem {
   @@index([batchRunId, index])
   @@index([batchRunId, status])
   @@map("batch_items")
+}
+
+// ============================================================
+// Phase 1 Commercialization: Payments, Plans, Memberships & Buckets
+// ============================================================
+
+model PaymentGatewayConfig {
+  id               String    @id @default(uuid())
+  provider         String    @unique @db.VarChar(32)
+  enabled          Boolean   @default(false)
+  credentialsEnc   String    @db.Text
+  publicConfigJson Json?
+  lastProbeStatus  String?   @db.VarChar(32)
+  lastProbeAt      DateTime?
+  lastProbeError   String?   @db.Text
+  updatedById      String?   @db.VarChar(191)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @default(now()) @updatedAt
+
+  @@map("payment_gateway_configs")
+}
+
+model ProductPlan {
+  id                 String   @id @default(uuid())
+  code               String   @unique @db.VarChar(64)
+  kind               String   @db.VarChar(32)
+  tier               String   @db.VarChar(32)
+  billingCycle       String?  @db.VarChar(16)
+  name               String   @db.VarChar(128)
+  description        String?  @db.Text
+  priceFen           Int
+  listPriceFen       Int?
+  monthlyPoints      Int      @default(0)
+  bonusPoints        Int      @default(0)
+  discountRate       Decimal  @default(1) @db.Decimal(5, 4)
+  seatLimit          Int?
+  rolloverMultiplier Decimal  @default(1) @db.Decimal(4, 2)
+  packBonusRate      Decimal  @default(0) @db.Decimal(5, 4)
+  isAhaOffer         Boolean  @default(false)
+  active             Boolean  @default(true)
+  sortOrder          Int      @default(0)
+  metadata           Json?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @default(now()) @updatedAt
+
+  @@index([kind, active, sortOrder])
+  @@map("product_plans")
+}
+
+model PaymentOrder {
+  id                   String          @id @default(uuid())
+  orderNo              String          @unique @db.VarChar(64)
+  workspaceOwnerId     String          @db.VarChar(191)
+  actorId              String          @db.VarChar(191)
+  planCode             String          @db.VarChar(64)
+  orderKind            String          @db.VarChar(32)
+  provider             String          @db.VarChar(32)
+  status               String          @default("pending") @db.VarChar(32)
+  grossFen             Int
+  discountFen          Int             @default(0)
+  prorationCreditFen   Int             @default(0)
+  payableFen           Int
+  currency             String          @default("CNY") @db.VarChar(8)
+  providerTradeNo      String?         @db.VarChar(128)
+  payerChannelHash     String?         @db.VarChar(64)
+  referralCodeSnapshot String?         @db.VarChar(32)
+  clientIp             String?         @db.VarChar(64)
+  deviceFingerprint    String?         @db.VarChar(128)
+  checkoutUrl          String?         @db.Text
+  qrCodeUrl            String?         @db.Text
+  expiresAt            DateTime
+  paidAt               DateTime?
+  settledAt            DateTime?
+  closedAt             DateTime?
+  metadata             Json?
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @default(now()) @updatedAt
+  user                 User            @relation(fields: [workspaceOwnerId], references: [id], onDelete: Restrict)
+  refunds              PaymentRefund[]
+
+  @@index([workspaceOwnerId, status, createdAt])
+  @@index([status, expiresAt])
+  @@index([provider, providerTradeNo])
+  @@index([payerChannelHash])
+  @@map("payment_orders")
+}
+
+model PaymentWebhookEvent {
+  id                String    @id @default(uuid())
+  provider          String    @db.VarChar(32)
+  eventId           String    @db.VarChar(128)
+  orderNo           String?   @db.VarChar(64)
+  eventType         String    @db.VarChar(64)
+  signatureVerified Boolean   @default(false)
+  rawBody           String    @db.LongText
+  processedAt       DateTime?
+  errorMessage      String?   @db.Text
+  createdAt         DateTime  @default(now())
+
+  @@unique([provider, eventId])
+  @@index([orderNo])
+  @@map("payment_webhook_events")
+}
+
+model PaymentRefund {
+  id               String       @id @default(uuid())
+  refundNo         String       @unique @db.VarChar(64)
+  orderId          String       @db.VarChar(191)
+  providerRefundNo String?      @db.VarChar(128)
+  amountFen        Int
+  reason           String?      @db.Text
+  status           String       @default("pending") @db.VarChar(32)
+  requestedById    String?      @db.VarChar(191)
+  completedAt      DateTime?
+  metadata         Json?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @default(now()) @updatedAt
+  order            PaymentOrder @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+  @@index([orderId, status])
+  @@map("payment_refunds")
+}
+
+model MembershipSubscription {
+  id                 String    @id @default(uuid())
+  workspaceOwnerId   String    @unique @db.VarChar(191)
+  tier               String    @db.VarChar(32)
+  status             String    @default("active") @db.VarChar(32)
+  billingCycle       String    @db.VarChar(16)
+  planCode           String    @db.VarChar(64)
+  discountRate       Decimal   @default(1) @db.Decimal(5, 4)
+  billingAnchorDay   Int
+  cycleIndex         Int       @default(1)
+  totalCycles        Int       @default(1)
+  paidFen            Int       @default(0)
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime
+  nextGrantAt        DateTime?
+  autoRenew          Boolean   @default(false)
+  lastOrderId        String?   @db.VarChar(191)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @default(now()) @updatedAt
+  user               User      @relation(fields: [workspaceOwnerId], references: [id], onDelete: Cascade)
+
+  @@index([status, currentPeriodEnd])
+  @@index([status, nextGrantAt])
+  @@map("membership_subscriptions")
+}
+
+model CreditGrantBucket {
+  id              String    @id @default(uuid())
+  userId          String    @db.VarChar(191)
+  sourceType      String    @db.VarChar(32)
+  sourceId        String?   @db.VarChar(191)
+  initialPoints   Decimal   @db.Decimal(18, 4)
+  remainingPoints Decimal   @db.Decimal(18, 4)
+  frozenPoints    Decimal   @default(0) @db.Decimal(18, 4)
+  refundable      Boolean   @default(false)
+  reclaimable     Boolean   @default(false)
+  expiresAt       DateTime?
+  status          String    @default("active") @db.VarChar(32)
+  priorityOrder   Int       @default(100)
+  metadata        Json?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @default(now()) @updatedAt
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status, expiresAt])
+  @@index([status, expiresAt])
+  @@map("credit_grant_buckets")
+}
+
+model PhoneEligibilityLedger {
+  phoneHash            String    @id @db.VarChar(64)
+  firstUserId          String    @db.VarChar(191)
+  signupTrialGrantedAt DateTime?
+  firstPaidOrderId     String?   @db.VarChar(191)
+  firstPaidAt          DateTime?
+  ahaOfferClaimedAt    DateTime?
+  lastUnboundAt        DateTime?
+  cooldownUntil        DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @default(now()) @updatedAt
+
+  @@map("phone_eligibility_ledgers")
+}
+
+// ============================================================
+// Phase 2 Commercialization: Compliant 2-Tier Distribution,
+// Self-Service Codes, Multi-Touch Attribution & Audit Ledgers
+// ============================================================
+
+model DealerProfile {
+  id                 String    @id @default(uuid())
+  userId             String    @unique @db.VarChar(191)
+  level              String    @default("L1") @db.VarChar(16)
+  status             String    @default("active") @db.VarChar(24)
+  entityType         String    @default("individual") @db.VarChar(24)
+  parentDealerUserId String?   @db.VarChar(191)
+  contractSignedAt   DateTime?
+  contractNo         String?   @db.VarChar(64)
+  companyName        String?   @db.VarChar(191)
+  realNameStatus     String    @default("unverified") @db.VarChar(24)
+  realNameMasked     String?   @db.VarChar(64)
+  idNumberHash       String?   @db.VarChar(64)
+  freezeReason       String?   @db.Text
+  payoutAccountEnc   String?   @db.Text
+  customerSalt       String    @db.VarChar(64)
+  lastEvaluatedAt    DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @default(now()) @updatedAt
+
+  @@index([parentDealerUserId])
+  @@index([status, level])
+  @@index([idNumberHash])
+  @@map("dealer_profiles")
+}
+
+model ReferralCode {
+  id              String    @id @default(uuid())
+  code            String    @db.VarChar(24)
+  reservedCode    String?   @unique @db.VarChar(24)
+  primaryLockKey  String?   @unique @db.VarChar(191)
+  dealerUserId    String    @db.VarChar(191)
+  purpose         String    @default("CUSTOMER_REF") @db.VarChar(32)
+  isPrimary       Boolean   @default(false)
+  isVanity        Boolean   @default(false)
+  label           String?   @db.VarChar(64)
+  utmSource       String?   @db.VarChar(64)
+  utmCampaign     String?   @db.VarChar(64)
+  discountBps     Int       @default(500)
+  startsAt        DateTime?
+  expiresAt       DateTime?
+  maxRedemptions  Int?
+  usedRedemptions Int       @default(0)
+  status          String    @default("active") @db.VarChar(24)
+  disabledAt      DateTime?
+  cooldownUntil   DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @default(now()) @updatedAt
+
+  @@index([dealerUserId, status, purpose])
+  @@index([code, status])
+  @@index([status, cooldownUntil])
+  @@map("referral_codes")
+}
+
+model ReferralCodeDailyStat {
+  id             String   @id @default(uuid())
+  referralCodeId String   @db.VarChar(191)
+  dealerUserId   String   @db.VarChar(191)
+  statDate       String   @db.VarChar(10)
+  clicks         Int      @default(0)
+  uniqueVisitors Int      @default(0)
+  signups        Int      @default(0)
+  firstPaidUsers Int      @default(0)
+  paidOrders     Int      @default(0)
+  gmvFen         Int      @default(0)
+  commissionCny  Decimal  @default(0) @db.Decimal(18, 4)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @default(now()) @updatedAt
+
+  @@unique([referralCodeId, statDate])
+  @@index([dealerUserId, statDate])
+  @@map("referral_code_daily_stats")
+}
+
+model ReferralClickEvent {
+  id             String   @id @default(uuid())
+  referralCodeId String?  @db.VarChar(191)
+  dealerUserId   String?  @db.VarChar(191)
+  codeUsed       String   @db.VarChar(24)
+  visitorHash    String   @db.VarChar(64)
+  ipHash         String?  @db.VarChar(64)
+  utmSource      String?  @db.VarChar(64)
+  utmCampaign    String?  @db.VarChar(64)
+  landingPath    String?  @db.VarChar(255)
+  createdAt      DateTime @default(now())
+
+  @@index([referralCodeId, createdAt])
+  @@index([dealerUserId, createdAt])
+  @@map("referral_click_events")
+}
+
+model ReferralAttribution {
+  id                     String    @id @default(uuid())
+  referredUserId         String    @unique @db.VarChar(191)
+  track                  String    @db.VarChar(24)
+  referrerUserId         String    @db.VarChar(191)
+  dealerUserId           String?   @db.VarChar(191)
+  referralCodeId         String?   @db.VarChar(191)
+  codeUsedSnapshot       String    @db.VarChar(24)
+  sourceKind             String    @db.VarChar(24)
+  status                 String    @default("SOFT_BOUND") @db.VarChar(24)
+  overrideCount          Int       @default(0)
+  boundAt                DateTime  @default(now())
+  lockedAt               DateTime?
+  lockExpiresAt          DateTime?
+  studioUpgradeBoostUsed Boolean   @default(false)
+  paidOrderCount         Int       @default(0)
+  totalPaidFen           Int       @default(0)
+  totalCommissionCny     Decimal   @default(0) @db.Decimal(18, 4)
+  lastPaidAt             DateTime?
+  potentialStudio        Boolean   @default(false)
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @default(now()) @updatedAt
+
+  @@index([dealerUserId, status, boundAt, id])
+  @@index([dealerUserId, lockExpiresAt])
+  @@index([dealerUserId, totalCommissionCny, id])
+  @@index([referrerUserId, createdAt])
+  @@map("referral_attributions")
+}
+
+model ReferralAttributionAudit {
+  id                 String   @id @default(uuid())
+  attributionId      String?  @db.VarChar(191)
+  referredUserId     String   @db.VarChar(191)
+  action             String   @db.VarChar(32)
+  fromReferrerUserId String?  @db.VarChar(191)
+  toReferrerUserId   String?  @db.VarChar(191)
+  fromCode           String?  @db.VarChar(24)
+  toCode             String?  @db.VarChar(24)
+  reason             String?  @db.VarChar(255)
+  metadata           Json?
+  createdAt          DateTime @default(now())
+
+  @@index([referredUserId, createdAt])
+  @@index([attributionId, createdAt])
+  @@map("referral_attribution_audits")
+}
+
+model AccountIdentityLink {
+  id             String   @id @default(uuid())
+  userIdA        String   @db.VarChar(191)
+  userIdB        String   @db.VarChar(191)
+  linkType       String   @db.VarChar(32)
+  sourceMetadata Json?
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+
+  @@unique([userIdA, userIdB])
+  @@index([userIdA, expiresAt])
+  @@index([userIdB, expiresAt])
+  @@map("account_identity_links")
+}
+
+model InviteRewardGrant {
+  id             String   @id @default(uuid())
+  inviterUserId  String   @db.VarChar(191)
+  inviteeUserId  String   @db.VarChar(191)
+  orderId        String?  @db.VarChar(191)
+  milestone      String   @db.VarChar(24)
+  inviterPoints  Int      @default(0)
+  inviteePoints  Int      @default(0)
+  idempotencyKey String   @unique @db.VarChar(191)
+  createdAt      DateTime @default(now())
+
+  @@index([inviterUserId, createdAt])
+  @@index([inviteeUserId])
+  @@map("invite_reward_grants")
+}
+
+model CommissionLedger {
+  id                String    @id @default(uuid())
+  dealerUserId      String    @db.VarChar(191)
+  orderId           String    @db.VarChar(191)
+  sourceLedgerId    String?   @db.VarChar(191)
+  tier              Int
+  entryKind         String    @db.VarChar(32)
+  orderKind         String    @db.VarChar(32)
+  referralCodeId    String?   @db.VarChar(191)
+  codeUsedSnapshot  String?   @db.VarChar(24)
+  orderNoMasked     String    @db.VarChar(48)
+  customerCode      String    @db.VarChar(24)
+  displayReasonCode String    @db.VarChar(64)
+  basisFen          Int
+  rateBps           Int
+  amountCny         Decimal   @db.Decimal(18, 4)
+  status            String    @db.VarChar(24)
+  unlockAt          DateTime?
+  unlockedAt        DateTime?
+  riskReason        String?   @db.VarChar(255)
+  idempotencyKey    String    @unique @db.VarChar(191)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @default(now()) @updatedAt
+
+  @@index([dealerUserId, createdAt, id])
+  @@index([dealerUserId, status, unlockAt])
+  @@index([orderId, tier])
+  @@index([status, unlockAt])
+  @@index([referralCodeId, createdAt])
+  @@map("commission_ledgers")
+}
+
+model DealerWallet {
+  id                         String   @id @default(uuid())
+  dealerUserId               String   @unique @db.VarChar(191)
+  frozenCny                  Decimal  @default(0) @db.Decimal(18, 4)
+  availableCny               Decimal  @default(0) @db.Decimal(18, 4)
+  withdrawingCny             Decimal  @default(0) @db.Decimal(18, 4)
+  totalEarnedCny             Decimal  @default(0) @db.Decimal(18, 4)
+  totalWithdrawnCny          Decimal  @default(0) @db.Decimal(18, 4)
+  totalConvertedToCreditsCny Decimal  @default(0) @db.Decimal(18, 4)
+  totalClawbackCny           Decimal  @default(0) @db.Decimal(18, 4)
+  invoiceHoldCny             Decimal  @default(0) @db.Decimal(18, 4)
+  createdAt                  DateTime @default(now())
+  updatedAt                  DateTime @default(now()) @updatedAt
+
+  @@map("dealer_wallets")
+}
+
+model DistributionRiskEvent {
+  id             String    @id @default(uuid())
+  dealerUserId   String?   @db.VarChar(191)
+  referredUserId String?   @db.VarChar(191)
+  orderId        String?   @db.VarChar(191)
+  ledgerId       String?   @db.VarChar(191)
+  severity       String    @db.VarChar(8)
+  ruleCode       String    @db.VarChar(64)
+  status         String    @default("open") @db.VarChar(24)
+  summary        String    @db.VarChar(255)
+  evidenceJson   Json?
+  reviewedById   String?   @db.VarChar(191)
+  reviewedAt     DateTime?
+  reviewNote     String?   @db.Text
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @default(now()) @updatedAt
+
+  @@index([status, severity, createdAt])
+  @@index([dealerUserId, createdAt])
+  @@map("distribution_risk_events")
+}
+
+// ============================================================
+// Phase 3 Commercialization: Consolidated Tax Payouts,
+// 1.10x Credit Conversion, Async CSV Export & T+1 Reconciliation
+// ============================================================
+
+model PayoutRequest {
+  id                String    @id @default(uuid())
+  payoutNo          String    @unique @db.VarChar(48)
+  dealerUserId      String    @db.VarChar(191)
+  entityType        String    @db.VarChar(24)
+  idNumberHash      String?   @db.VarChar(64)
+  shanghaiTaxMonth  String    @db.VarChar(7)
+  grossCny          Decimal   @db.Decimal(18, 4)
+  taxCny            Decimal   @db.Decimal(18, 4)
+  netCny            Decimal   @db.Decimal(18, 4)
+  taxBreakdownJson  Json
+  status            String    @default("pending") @db.VarChar(24)
+  invoiceStatus     String    @default("none") @db.VarChar(24)
+  invoiceNo         String?   @db.VarChar(64)
+  redLetterNoticeNo String?   @db.VarChar(64)
+  receiptStorageKey String?   @db.VarChar(255)
+  bankSnapshotEnc   String?   @db.Text
+  reviewedById      String?   @db.VarChar(191)
+  reviewedAt        DateTime?
+  paidAt            DateTime?
+  rejectReason      String?   @db.Text
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @default(now()) @updatedAt
+
+  @@index([dealerUserId, createdAt])
+  @@index([idNumberHash, shanghaiTaxMonth, status])
+  @@index([status, createdAt])
+  @@map("payout_requests")
+}
+
+model CommissionCreditConversion {
+  id             String   @id @default(uuid())
+  conversionNo   String   @unique @db.VarChar(48)
+  dealerUserId   String   @db.VarChar(191)
+  cashCny        Decimal  @db.Decimal(18, 4)
+  multiplier     Decimal  @default(1.10) @db.Decimal(4, 2)
+  pointsGranted  Int
+  bucketId       String?  @db.VarChar(191)
+  idempotencyKey String   @unique @db.VarChar(191)
+  createdAt      DateTime @default(now())
+
+  @@index([dealerUserId, createdAt])
+  @@map("commission_credit_conversions")
+}
+
+model PaymentReconciliationReport {
+  id               String   @id @default(uuid())
+  reportDate       String   @db.VarChar(10)
+  provider         String   @db.VarChar(32)
+  platformOrders   Int      @default(0)
+  platformFen      Int      @default(0)
+  providerOrders   Int      @default(0)
+  providerFen      Int      @default(0)
+  discrepancyCount Int      @default(0)
+  discrepancyJson  Json?
+  status           String   @db.VarChar(24)
+  notes            String?  @db.Text
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @default(now()) @updatedAt
+
+  @@unique([reportDate, provider])
+  @@index([reportDate, status])
+  @@map("payment_reconciliation_reports")
+}
+
+model PartnerExportJob {
+  id            String    @id @default(uuid())
+  jobNo         String    @unique @db.VarChar(48)
+  dealerUserId  String    @db.VarChar(191)
+  exportType    String    @db.VarChar(24)
+  dateRangeJson Json
+  status        String    @default("queued") @db.VarChar(24)
+  rowCount      Int       @default(0)
+  storageKey    String?   @db.VarChar(255)
+  expiresAt     DateTime?
+  errorMessage  String?   @db.Text
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @default(now()) @updatedAt
+
+  @@index([dealerUserId, status, createdAt])
+  @@index([status, expiresAt])
+  @@map("partner_export_jobs")
+}
+
+model TeamInviteCode {
+  id               String    @id @default(uuid())
+  workspaceOwnerId String    @db.VarChar(191)
+  createdByUserId  String    @db.VarChar(191)
+  code             String    @unique @db.VarChar(32)
+  role             String    @default("writer") @db.VarChar(32)
+  roleLabel        String?   @db.VarChar(64)
+  permissions      Json?
+  pointMode        String    @default("unlimited") @db.VarChar(16)
+  dailyPointLimit  Int?
+  maxUses          Int       @default(5)
+  usedCount        Int       @default(0)
+  status           String    @default("active") @db.VarChar(24)
+  expiresAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @default(now()) @updatedAt
+
+  @@index([workspaceOwnerId, status, createdAt])
+  @@map("team_invite_codes")
+}
+
+model PartnerApplication {
+  id             String    @id @default(uuid())
+  userId         String    @db.VarChar(191)
+  contactWechat  String    @db.VarChar(128)
+  channelSummary String    @db.Text
+  status         String    @default("pending") @db.VarChar(24)
+  reviewedById   String?   @db.VarChar(191)
+  reviewedAt     DateTime?
+  reviewNote     String?   @db.Text
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @default(now()) @updatedAt
+
+  @@index([userId, status, createdAt])
+  @@index([status, createdAt])
+  @@map("partner_applications")
+}
+
+model OpsAuditLog {
+  id             String   @id @default(uuid())
+  operatorUserId String   @db.VarChar(191)
+  scope          String   @db.VarChar(48)
+  action         String   @db.VarChar(64)
+  targetType     String   @db.VarChar(48)
+  targetId       String   @db.VarChar(191)
+  beforeJson     Json?
+  afterJson      Json?
+  reason         String?  @db.Text
+  createdAt      DateTime @default(now())
+
+  @@index([operatorUserId, createdAt])
+  @@index([scope, action, createdAt])
+  @@index([targetType, targetId, createdAt])
+  @@map("ops_audit_logs")
+}
+
+model SmsGatewayConfig {
+  id               String    @id @default(uuid())
+  provider         String    @unique @db.VarChar(32)
+  enabled          Boolean   @default(false)
+  credentialsEnc   String    @db.Text
+  publicConfigJson Json?
+  lastProbeStatus  String?   @db.VarChar(32)
+  lastProbeAt      DateTime?
+  lastProbeError   String?   @db.Text
+  updatedById      String?   @db.VarChar(191)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @default(now()) @updatedAt
+
+  @@map("sms_gateway_configs")
+}
+
+model PlatformAccessInviteCode {
+  id               String    @id @default(uuid())
+  code             String    @unique @db.VarChar(32)
+  issuerType       String    @default("platform") @db.VarChar(24)
+  issuerUserId     String?   @db.VarChar(191)
+  fixedOwnerUserId String?   @unique @db.VarChar(191)
+  label            String?   @db.VarChar(120)
+  maxUses          Int       @default(1)
+  usedCount        Int       @default(0)
+  bonusPoints      Int       @default(0)
+  status           String    @default("active") @db.VarChar(24)
+  redeemedByUserId String?   @unique @db.VarChar(191)
+  redeemedAt       DateTime?
+  expiresAt        DateTime?
+  trialDurationHours Int?
+  createdByUserId  String    @db.VarChar(191)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @default(now()) @updatedAt
+
+  @@index([issuerUserId, status, createdAt])
+  @@index([status, createdAt])
+  @@map("platform_access_invite_codes")
+}
+
+model PlatformAccessInviteRedemption {
+  id                 String   @id @default(uuid())
+  codeId             String   @db.VarChar(191)
+  code               String   @db.VarChar(32)
+  issuerType         String   @default("platform") @db.VarChar(24)
+  issuerUserId       String?  @db.VarChar(191)
+  redeemedByUserId   String   @unique @db.VarChar(191)
+  bonusPoints        Int      @default(0)
+  expiresAt          DateTime?
+  redeemedAt         DateTime @default(now())
+
+  @@index([codeId, redeemedAt])
+  @@index([issuerUserId, redeemedAt])
+  @@map("platform_access_invite_redemptions")
+}
+
+model CreditRedemptionCode {
+  id              String    @id @default(uuid())
+  code            String    @unique @db.VarChar(32)
+  label           String?   @db.VarChar(120)
+  points          Int
+  maxUses         Int       @default(1)
+  usedCount       Int       @default(0)
+  maxUsesPerUser  Int       @default(1)
+  status          String    @default("active") @db.VarChar(24)
+  expiresAt       DateTime?
+  createdByUserId String    @db.VarChar(191)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @default(now()) @updatedAt
+
+  @@index([status, createdAt])
+  @@map("credit_redemption_codes")
+}
+
+model CreditRedemptionRecord {
+  id            String   @id @default(uuid())
+  codeId        String   @db.VarChar(191)
+  code          String   @db.VarChar(32)
+  userId        String   @db.VarChar(191)
+  pointsGranted Int
+  bucketId      String?  @db.VarChar(191)
+  redeemedAt    DateTime @default(now())
+
+  @@index([codeId, redeemedAt])
+  @@index([userId, redeemedAt])
+  @@index([codeId, userId])
+  @@map("credit_redemption_records")
 }

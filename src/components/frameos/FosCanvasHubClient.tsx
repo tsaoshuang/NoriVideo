@@ -170,7 +170,7 @@ function CanvasProjectChooser({
         {!loading && !error && selectedWork && directProjects.length === 0 ? (
           <section className="nori-canvas-hub-no-projects">
             <AppIcon name="folderOpen" />
-            <span><strong>这个项目还没有作品</strong><small>创建作品后即可使用无限画布。</small></span>
+            <span><strong className="fos-display">这个项目还没有作品</strong><small>创建作品后即可使用无限画布。</small></span>
             {canCreateProjects && selectedWork.id !== UNASSIGNED_WORK_ID ? <Link href={createProjectHref(selectedWork.id)}><AppIcon name="plus" />新建作品</Link> : null}
           </section>
         ) : null}

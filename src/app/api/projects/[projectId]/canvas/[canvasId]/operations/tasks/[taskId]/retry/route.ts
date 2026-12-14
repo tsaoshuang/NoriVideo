@@ -11,6 +11,8 @@ import {
   taskTypeForCanvasOperation,
 } from '@/lib/canvas/operation-task'
 import { resolveRequiredTaskLocale, resolveTaskLocaleFromBody } from '@/lib/task/resolve-locale'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveModelKeyForViewer, viewerContextFromSession } from '@/lib/platform-services/model-selection'
 import { submitTask } from '@/lib/task/submitter'
 import { TASK_STATUS } from '@/lib/task/types'
 
@@ -37,8 +39,28 @@ export const POST = apiHandler(async (
   if (!originalPayload) throw new ApiError('INVALID_PARAMS', { message: '原画布处理任务参数已损坏，无法重试。' })
 
   const requestBody = await request.json().catch(() => null)
+  let resolvedModelKey = originalPayload.modelKey
+  if (
+    originalPayload.operation === 'video_edit'
+    || (resolvedModelKey && !resolvedModelKey.startsWith('local-') && !resolvedModelKey.startsWith('local::'))
+  ) {
+    const modelCheck = resolveModelKeyForViewer(
+      getPlatformServiceConfigResponse(),
+      resolvedModelKey,
+      'video',
+      viewerContextFromSession(authResult.session),
+    )
+    if (!modelCheck.allowed || !modelCheck.modelKey) {
+      throw new ApiError('FORBIDDEN', {
+        code: 'MODEL_UNAVAILABLE',
+        message: '原任务配置的视频编辑模型已下线或当前账号无权使用，无法重试。',
+      })
+    }
+    resolvedModelKey = modelCheck.modelKey
+  }
   const payload = {
     ...originalPayload,
+    modelKey: resolvedModelKey,
     retryOf: original.id,
   }
   const submitResult = await submitTask({

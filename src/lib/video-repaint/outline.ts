@@ -1,7 +1,6 @@
 import { getCompletionContent } from '@/lib/llm-client'
 import { runModelGatewayTextCompletion } from '@/lib/model-gateway/llm'
 import { getPromptTemplate, PROMPT_IDS } from '@/lib/prompt-i18n'
-import { recordTextUsage } from '@/lib/billing/runtime-usage'
 import { withTextBilling } from '@/lib/billing'
 import {
   REPAINT_OUTLINE_SECTION_TITLES,
@@ -246,7 +245,8 @@ export async function generateTargetOutline(options: GenerateTargetOutlineOption
       },
     },
     async () => {
-      const generated = await runModelGatewayTextCompletion({
+      // BILL-001: runModelGatewayTextCompletion -> llm runtime already records text usage
+      return await runModelGatewayTextCompletion({
         userId,
         model: VIDEO_REPAINT_OUTLINE_MODEL,
         messages: [
@@ -261,12 +261,6 @@ export async function generateTargetOutline(options: GenerateTargetOutlineOption
           action: 'video_repaint_target_outline',
         },
       })
-      recordTextUsage({
-        model: VIDEO_REPAINT_OUTLINE_MODEL,
-        inputTokens: toInt(generated.usage?.prompt_tokens),
-        outputTokens: toInt(generated.usage?.completion_tokens),
-      })
-      return generated
     },
   )
 

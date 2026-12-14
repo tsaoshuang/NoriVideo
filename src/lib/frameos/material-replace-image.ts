@@ -135,7 +135,7 @@ export async function replaceFrameosMaterialImage(
         },
       })
 
-      const references = await findCanvasMaterialReferences(tx, actor.workspaceOwnerId, previous)
+      const references = await findCanvasMaterialReferences(tx, actor.workspaceOwnerId, previous, { includeHistory: false })
       const retired = references.referenced ? 'superseded' as const : 'trashed' as const
       const retire = await tx.frameosMaterial.updateMany({
         where: {

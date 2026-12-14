@@ -292,6 +292,45 @@ describe('kuaizi media providers', () => {
     })
   })
 
+  it('defaults generate_audio=true for Kling and Seedance when generateAudio is omitted, while keeping explicit false and omitting it on HappyHorse', async () => {
+    const fetchMock = vi.fn(async (url: string) => (
+      url.includes('/kling/') || url.includes('/happyhorse/')
+        ? jsonResponse({ code: 0, data: { task_id: 'kuaizi-task' } })
+        : jsonResponse({ id: 'seedance-task' })
+    ))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await generateKuaiziVideo({
+      userId: 'user-1',
+      imageUrl: 'https://example.com/first.png',
+      prompt: 'kling default audio',
+      options: { provider: 'kuaizi', modelId: 'kling-v3-omni', modelKey: 'kuaizi::kling-v3-omni', duration: 5 },
+    })
+    await generateKuaiziVideo({
+      userId: 'user-1',
+      imageUrl: '',
+      prompt: 'seedance default audio',
+      options: { provider: 'kuaizi', modelId: 'doubao-seedance-2-5-260628', modelKey: 'kuaizi::doubao-seedance-2-5-260628', resolution: '720p', duration: 5 },
+    })
+    await generateKuaiziVideo({
+      userId: 'user-1',
+      imageUrl: '',
+      prompt: 'seedance explicit mute',
+      options: { provider: 'kuaizi', modelId: 'doubao-seedance-2-0-260128', modelKey: 'kuaizi::doubao-seedance-2-0-260128', resolution: '720p', duration: 5, generateAudio: false },
+    })
+    await generateKuaiziVideo({
+      userId: 'user-1',
+      imageUrl: '',
+      prompt: 'happyhorse silent',
+      options: { provider: 'kuaizi', modelId: 'happyhorse-1.0-t2v', modelKey: 'kuaizi::happyhorse-1.0-t2v', resolution: '720p' },
+    })
+
+    expect(JSON.parse(String(requestAt(fetchMock, 0)[1].body))).toMatchObject({ generate_audio: true })
+    expect(JSON.parse(String(requestAt(fetchMock, 1)[1].body))).toMatchObject({ generate_audio: true })
+    expect(JSON.parse(String(requestAt(fetchMock, 2)[1].body))).toMatchObject({ generate_audio: false })
+    expect(JSON.parse(String(requestAt(fetchMock, 3)[1].body))).not.toHaveProperty('generate_audio')
+  })
+
   it('submits MiniMax TTS with the documented request shape', async () => {
     const fetchMock = vi.fn(async () => jsonResponse({ code: 0, data: { task_id: 'audio-task-1' } }))
     vi.stubGlobal('fetch', fetchMock)

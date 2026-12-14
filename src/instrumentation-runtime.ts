@@ -1,7 +1,32 @@
 // Next.js Instrumentation - 在应用启动时执行
 // https://nextjs.org/docs/app/building-your-application/optimizing/instrumentation
 
+export function assertProductionNextAuthHttps() {
+  // Never fail static `next build` where NEXTAUTH_URL is injected at runtime via compose/.env.
+  if (
+    process.env.NODE_ENV !== 'production'
+    || process.env.NEXT_RUNTIME !== 'nodejs'
+    || process.env.NEXT_PHASE === 'phase-production-build'
+  ) {
+    return
+  }
+  const nextAuthUrl = (process.env.NEXTAUTH_URL || '').trim()
+  if (!nextAuthUrl.startsWith('https://')) {
+    const message = 'Production startup aborted: NEXTAUTH_URL must start with https://'
+    process.stderr.write(`[Auth] ${message}\n`)
+    void import('@/lib/logging/core')
+      .then(({ logError }) => {
+        logError('[Auth] ' + message, {
+          hasNextAuthUrl: Boolean(nextAuthUrl),
+        })
+      })
+      .catch(() => undefined)
+    throw new Error(message)
+  }
+}
+
 export async function registerProductionInstrumentation() {
+  assertProductionNextAuthHttps()
   // The admin/Web-only process shares the live database but does not own the
   // workers. Restarting it must never reset another process's running tasks.
   if (process.env.NORI_APP_SURFACE === 'admin' || process.env.SERVICE_MODE === 'web') return
@@ -13,13 +38,42 @@ export async function registerProductionInstrumentation() {
   // 只在 Node.js 服务端运行
   if (process.env.NEXT_RUNTIME === 'nodejs') {
     const { prisma } = await import('@/lib/prisma')
-    const { logInfo: _ulogInfo, logError: _ulogError } = await import('@/lib/logging/core')
+    const { redis } = await import('@/lib/redis')
+    const { logInfo: _ulogInfo, logWarn: _ulogWarn, logError: _ulogError } = await import('@/lib/logging/core')
 
-    // Phase 1: 将 processing 任务打回 queued
+    const STARTUP_LOCK_KEY = 'nori:instrumentation:startup-recovery:lock'
+    const STARTUP_LOCK_TTL_SECONDS = 45
+    const configuredGraceMs = Number.parseInt(process.env.TASK_STARTUP_RECOVERY_GRACE_MS || '', 10)
+    const heartbeatGraceMs = Number.isFinite(configuredGraceMs) && configuredGraceMs >= 0
+      ? configuredGraceMs
+      : 15_000
+
+    let shouldRunStartupRecovery = true
     try {
+      const lockOwner = `${process.pid}:${Date.now()}`
+      const acquired = await redis.set(STARTUP_LOCK_KEY, lockOwner, 'EX', STARTUP_LOCK_TTL_SECONDS, 'NX')
+      if (acquired !== 'OK') {
+        shouldRunStartupRecovery = false
+        _ulogInfo('[Instrumentation] Skipping startup task replay; another instance recently acquired the recovery lock')
+      }
+    } catch (error) {
+      _ulogWarn(
+        '[Instrumentation] Redis unavailable for startup recovery lock; continuing single-instance recovery:',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+
+    if (shouldRunStartupRecovery) {
+    // Phase 1: 将心跳已超期或无心跳的 processing 任务打回 queued（保留滚动重启期间活跃实例的在跑任务）
+    try {
+      const staleBefore = new Date(Date.now() - heartbeatGraceMs)
       const resetResult = await prisma.task.updateMany({
         where: {
           status: 'processing',
+          OR: [
+            { heartbeatAt: null },
+            { heartbeatAt: { lt: staleBefore } },
+          ],
         },
         data: {
           status: 'queued',
@@ -31,7 +85,7 @@ export async function registerProductionInstrumentation() {
       })
 
       if (resetResult.count > 0) {
-        _ulogInfo(`[Instrumentation] Reset ${resetResult.count} processing tasks to queued`)
+        _ulogInfo(`[Instrumentation] Reset ${resetResult.count} stale processing tasks to queued`)
       }
     } catch (error) {
       _ulogError('[Instrumentation] Failed to reset processing tasks:', error)
@@ -202,6 +256,7 @@ export async function registerProductionInstrumentation() {
       }
     } catch (error) {
       _ulogError('[Instrumentation] Failed to re-enqueue orphaned tasks:', error)
+    }
     }
 
     // ─── Phase 3: 启动 Task Watchdog（DB ↔ BullMQ 持续对账）───

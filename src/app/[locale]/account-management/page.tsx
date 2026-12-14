@@ -2,6 +2,7 @@ import type { Session } from 'next-auth'
 import { getServerSession } from 'next-auth/next'
 import { redirect } from 'next/navigation'
 import { FosAccountManagementClient } from '@/components/frameos/FosAccountManagementClient'
+import { canAccessTeamWorkspaceManagement } from '@/lib/account/hierarchy'
 import { authOptions } from '@/lib/auth'
 
 export default async function AccountManagementPage({
@@ -14,7 +15,7 @@ export default async function AccountManagementPage({
 
   if (!session?.user) redirect(`/${locale}/auth/signin`)
   if (session.user.role === 'super_admin') redirect(`/${locale}/admin/accounts`)
-  if (session.user.role !== 'admin') redirect(`/${locale}/projects`)
+  if (!canAccessTeamWorkspaceManagement(session.user)) redirect(`/${locale}/works`)
 
   return <FosAccountManagementClient />
 }

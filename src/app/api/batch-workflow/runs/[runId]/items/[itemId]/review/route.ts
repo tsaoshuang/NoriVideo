@@ -47,8 +47,16 @@ export const POST = apiHandler(async (
       message: '请指定有效的审核阶段（stage：script_analysis / script_rewrite / asset_extraction / storyboard / video_gen）。',
     })
   }
-  if (body.action !== 'approve' && body.action !== 'reject' && body.action !== 'save_draft') {
-    throw new ApiError('INVALID_PARAMS', { message: '审核操作 action 必须为 approve、reject 或 save_draft。' })
+  if (
+    body.action !== 'approve'
+    && body.action !== 'reject'
+    && body.action !== 'save_draft'
+    && body.action !== 'skip'
+  ) {
+    throw new ApiError('INVALID_PARAMS', { message: '审核操作 action 必须为 approve、reject、save_draft 或 skip。' })
+  }
+  if (body.skipScriptRewrite !== undefined && typeof body.skipScriptRewrite !== 'boolean') {
+    throw new ApiError('INVALID_PARAMS', { message: 'skipScriptRewrite 必须为布尔值。' })
   }
   if (body.editedOutput !== undefined && body.editedOutput !== null && !isPlainObject(body.editedOutput)) {
     throw new ApiError('INVALID_PARAMS', { message: 'editedOutput 必须为 JSON 对象或 null。' })
@@ -58,6 +66,9 @@ export const POST = apiHandler(async (
   }
   if (body.clearStale !== undefined && typeof body.clearStale !== 'boolean') {
     throw new ApiError('INVALID_PARAMS', { message: 'clearStale 必须为布尔值。' })
+  }
+  if (body.syncFromStoryboard !== undefined && typeof body.syncFromStoryboard !== 'boolean') {
+    throw new ApiError('INVALID_PARAMS', { message: 'syncFromStoryboard 必须为布尔值。' })
   }
   if (
     body.expectedRevision !== undefined
@@ -70,6 +81,7 @@ export const POST = apiHandler(async (
 
   const result = await reviewBatchItemStage({
     workspaceOwnerId: actor.workspaceOwnerId,
+    actorId: actor.actorId,
     batchRunId: trimmedRunId,
     itemId: trimmedItemId,
     stage: body.stage,
@@ -77,6 +89,8 @@ export const POST = apiHandler(async (
     editedOutput: (body.editedOutput as Record<string, unknown> | null | undefined) ?? null,
     reviewNote: typeof body.reviewNote === 'string' ? body.reviewNote.trim() : null,
     ...(typeof body.clearStale === 'boolean' ? { clearStale: body.clearStale } : {}),
+    ...(typeof body.syncFromStoryboard === 'boolean' ? { syncFromStoryboard: body.syncFromStoryboard } : {}),
+    ...(typeof body.skipScriptRewrite === 'boolean' ? { skipScriptRewrite: body.skipScriptRewrite } : {}),
     ...(typeof body.expectedRevision === 'number' ? { expectedRevision: body.expectedRevision } : {}),
   })
 

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSession } from 'next-auth/react'
+import { canAccessTeamWorkspaceManagement } from '@/lib/account/hierarchy'
 import { AppIcon } from '@/components/ui/icons'
 import { statTileStyle } from '@/components/workspace/stat-tile-hue'
 import { apiFetch } from '@/lib/api-fetch'
@@ -22,8 +23,11 @@ import {
 } from '@/lib/account/activity-stats-shared'
 import { FosShell } from './FosShell'
 import { TeamManagementTabs } from './TeamManagementTabs'
+import { SubaccountSearchInput } from './SubaccountSearchInput'
 import { ViewportDialogLayer } from './ViewportDialogLayer'
 import { useDialogDismiss } from './use-dialog-dismiss'
+import { filterSubaccountsByQuery } from '@/lib/account/subaccount-search'
+import './team-accounts.css'
 
 type SortKey = 'name' | 'generated' | 'uploaded' | 'points' | 'failed' | 'retried' | 'keep' | 'lastOutput'
 type SortDir = 'asc' | 'desc'
@@ -80,8 +84,8 @@ function sortRows(rows: ActivityRow[], key: SortKey, dir: SortDir) {
 function MediaBreakdown({ counts }: { counts: MediaCounts }) {
   return (
     <span className="block min-w-0">
-      <strong className="text-[14px] text-white">{counts.total}</strong>
-      <span className="ml-2 text-[11px] text-white/45">
+      <strong className="text-[14px] text-[var(--fos-text-1)]">{counts.total}</strong>
+      <span className="ml-2 text-[11px] text-[var(--fos-text-3)]">
         {counts.image} / {counts.video} / {counts.audio}
       </span>
     </span>
@@ -90,7 +94,7 @@ function MediaBreakdown({ counts }: { counts: MediaCounts }) {
 
 function AccountStatus({ status }: { status: ActivityRow['status'] }) {
   return status === 'disabled'
-    ? <span className="rounded-full border border-white/15 px-1.5 py-px text-[10px] text-white/50">停用</span>
+    ? <span className="rounded-full border border-[var(--fos-border-strong)] bg-[var(--fos-fill-soft)] px-1.5 py-px text-[10px] text-[var(--fos-text-3)]">停用</span>
     : null
 }
 
@@ -104,11 +108,15 @@ export function FosStaffActivityClient() {
   const [sortDir, setSortDir] = useState<SortDir>('asc')
   const [selectedId, setSelectedId] = useState('')
   const [exporting, setExporting] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
   const requests = useRef(createLatestRequestTracker())
-  const isAdmin = session?.user?.role === 'admin'
+  const isAdmin = canAccessTeamWorkspaceManagement(session?.user)
 
   const load = useCallback(async (nextRange: ActivityRange, silent = false) => {
-    if (!isAdmin) return
+    if (!isAdmin) {
+      setLoading(false)
+      return
+    }
     const request = requests.current.begin()
     if (!silent) setLoading(true)
     setError('')
@@ -135,6 +143,11 @@ export function FosStaffActivityClient() {
   }, [load, range])
 
   const rows = useMemo(() => sortRows(overview?.rows ?? [], sortKey, sortDir), [overview, sortKey, sortDir])
+  const normalizedSearchQuery = searchQuery.trim()
+  const filteredRows = useMemo(
+    () => filterSubaccountsByQuery(rows, normalizedSearchQuery),
+    [rows, normalizedSearchQuery],
+  )
   const selectedRow = useMemo(
     () => overview?.rows.find((row) => row.userId === selectedId) ?? null,
     [overview, selectedId],
@@ -187,8 +200,8 @@ export function FosStaffActivityClient() {
         <section className="mx-auto w-full max-w-[1180px] px-8 py-7" data-testid="staff-activity">
           <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h1 className="text-[24px] font-bold text-white">团队管理</h1>
-              <p className="mt-1 text-[12px] text-white/40">
+              <h1 className="text-[24px] font-bold text-[var(--fos-text-1)]">团队管理</h1>
+              <p className="mt-1 text-[12px] text-[var(--fos-text-3)]">
                 只读统计子账号的生成、上传与消耗，仅管理员可见；按上海时间自然日计算。
               </p>
             </div>
@@ -217,24 +230,39 @@ export function FosStaffActivityClient() {
           <div className="mb-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
             {tiles.map(([key, label, value, hint]) => (
               <div key={label} style={statTileStyle(key)} className="fos-stat-tile px-4 py-3.5">
-                <span className="text-[12px] text-white/50">{label}</span>
+                <span className="text-[12px] text-[var(--fos-text-3)]">{label}</span>
                 <strong className="mt-1.5 block text-[22px] text-[var(--hue)]">{value}</strong>
-                <span className="mt-0.5 block h-4 text-[11px] text-white/40">{hint ? `图 / 视 / 音  ${hint}` : ''}</span>
+                <span className="mt-0.5 block h-4 text-[11px] text-[var(--fos-text-4)]">{hint ? `图 / 视 / 音  ${hint}` : ''}</span>
               </div>
             ))}
           </div>
 
           {error ? (
-            <div role="alert" className="mb-4 flex items-center justify-between rounded-[9px] border border-white/15 bg-white/[.05] px-4 py-3 text-[12px] text-white/80">
+            <div role="alert" className="mb-4 flex items-center justify-between rounded-[9px] border border-[var(--fos-danger)]/25 bg-[var(--fos-danger-soft)] px-4 py-3 text-[12px] text-[var(--fos-danger-text)]">
               <span>{error}</span>
               <button type="button" className="underline" onClick={() => void load(range)}>重试</button>
             </div>
           ) : null}
 
-          <section className="overflow-hidden rounded-[12px] border border-white/[.07] bg-[rgb(var(--nori-bg-2))]">
+          <section className="fos-accounts-card overflow-hidden rounded-[12px] border border-[var(--fos-border-mid)] bg-[rgb(var(--nori-bg-2))]">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--fos-border-soft)] px-5 py-3">
+              <span className="text-[12px] font-semibold text-[var(--fos-text-2)]">子账号工作统计</span>
+              <div className="fos-accounts-toolbar flex flex-wrap items-center gap-2.5">
+                <SubaccountSearchInput
+                  value={searchQuery}
+                  onChange={setSearchQuery}
+                  totalCount={rows.length}
+                  filteredCount={filteredRows.length}
+                  placeholder="搜索子账号、状态…"
+                  testId="activity-search-input"
+                  clearTestId="activity-search-clear"
+                  countTestId="activity-search-count"
+                />
+              </div>
+            </div>
             <div className="overflow-x-auto">
               <div className="min-w-[1020px] w-full" role="table" aria-label="子账号工作统计">
-                <div role="row" className={`grid ${GRID} gap-3 border-b border-white/[.055] px-5 py-2 text-[11px] font-semibold text-white/40 [&>*]:min-w-0`}>
+                <div role="row" className={`fos-accounts-head grid ${GRID} gap-3 border-b border-[var(--fos-border-mid)] px-5 py-2.5 text-[11px] font-semibold text-[var(--fos-text-3)] [&>*]:min-w-0`}>
                   {COLUMNS.map((column) => (
                     <button
                       key={column.key}
@@ -250,10 +278,17 @@ export function FosStaffActivityClient() {
                   ))}
                 </div>
                 {loading && !overview ? (
-                  <div className="px-5 py-12 text-center text-[11px] text-white/30">正在加载统计…</div>
+                  <div className="px-5 py-12 text-center text-[11px] text-[var(--fos-text-4)]">正在加载统计…</div>
                 ) : rows.length === 0 ? (
-                  <div className="px-5 py-12 text-center text-[11px] text-white/25">当前工作区还没有子账号</div>
-                ) : rows.map((row) => (
+                  <div className="px-5 py-12 text-center text-[11px] text-[var(--fos-text-4)]">当前工作区还没有子账号</div>
+                ) : filteredRows.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center gap-2.5 px-5 py-12 text-center text-[12px] text-[var(--fos-text-3)]" data-testid="activity-search-empty">
+                    <span>没有匹配「{normalizedSearchQuery}」的子账号</span>
+                    <button type="button" className="fos-btn fos-btn-ghost fos-btn-sm" onClick={() => setSearchQuery('')}>
+                      清空搜索
+                    </button>
+                  </div>
+                ) : filteredRows.map((row) => (
                   <button
                     key={row.userId}
                     type="button"
@@ -264,25 +299,25 @@ export function FosStaffActivityClient() {
                   >
                     <span role="cell" className="block min-w-0">
                       <span className="flex min-w-0 items-center gap-2">
-                        <span className="truncate text-[13px] font-semibold text-white">{row.name}</span>
+                        <span className="truncate text-[13px] font-semibold text-[var(--fos-text-1)]">{row.name}</span>
                         <AccountStatus status={row.status} />
                       </span>
-                      <span className="mt-0.5 block truncate text-[11px] text-white/38">最近登录 {formatTime(row.lastLoginAt)}</span>
+                      <span className="mt-0.5 block truncate text-[11px] text-[var(--fos-text-4)]">最近登录 {formatTime(row.lastLoginAt)}</span>
                     </span>
                     <span role="cell"><MediaBreakdown counts={row.generated} /></span>
                     <span role="cell"><MediaBreakdown counts={row.uploaded} /></span>
-                    <span role="cell" className="text-right text-[13px] text-white">{formatNumber(row.points)}</span>
-                    <span role="cell" className="text-right text-[13px] text-white">{row.failed}</span>
-                    <span role="cell" className="text-right text-[13px] text-white">{row.retried}</span>
-                    <span role="cell" className="text-right text-[13px] text-white">{formatKeepRate(keepRate(row))}</span>
-                    <span role="cell" className="text-right text-[12px] text-white/70">{formatTime(row.lastOutputAt)}</span>
+                    <span role="cell" className="text-right text-[13px] text-[var(--fos-text-1)]">{formatNumber(row.points)}</span>
+                    <span role="cell" className="text-right text-[13px] text-[var(--fos-text-1)]">{row.failed}</span>
+                    <span role="cell" className="text-right text-[13px] text-[var(--fos-text-1)]">{row.retried}</span>
+                    <span role="cell" className="text-right text-[13px] text-[var(--fos-text-1)]">{formatKeepRate(keepRate(row))}</span>
+                    <span role="cell" className="text-right text-[12px] text-[var(--fos-text-2)]">{formatTime(row.lastOutputAt)}</span>
                   </button>
                 ))}
               </div>
             </div>
           </section>
 
-          <ul className="mt-4 space-y-1 text-[11px] leading-5 text-white/38">
+          <ul className="mt-4 space-y-1 text-[11px] leading-5 text-[var(--fos-text-4)]">
             <li>生成 = 统计范围内成功完成的图片 / 视频 / 音频生成任务数；上传 = 上传到素材库的文件数，两者分开统计、不合并。</li>
             <li>上传按上传人用户名归属：部分上传入口暂未记录上传人，改名前的上传也无法归属，这部分不在统计内。</li>
             <li>积分消耗取自实际扣费流水；失败、重试按生成任务统计；未删除占比 = 统计范围内产出的素材里当前未被删除的比例。</li>
@@ -337,8 +372,8 @@ function ActivityDrawer({ row, range, onClose }: { row: ActivityRow; range: Acti
         <aside role="dialog" aria-modal="true" aria-label={`${row.name} 的工作明细`} className="fos-activity-drawer" data-testid="staff-activity-drawer">
           <header className="fos-activity-drawer-head">
             <div className="min-w-0">
-              <h2 className="truncate text-[16px] font-bold text-white">{row.name}</h2>
-              <p className="mt-0.5 text-[11px] text-white/40">
+              <h2 className="truncate text-[16px] font-bold text-[var(--fos-text-1)]">{row.name}</h2>
+              <p className="mt-0.5 text-[11px] text-[var(--fos-text-3)]">
                 {ACTIVITY_RANGE_LABELS[range]} · 最近登录 {formatTime(row.lastLoginAt)}{row.status === 'disabled' ? ' · 已停用' : ''}
               </p>
             </div>
@@ -357,23 +392,23 @@ function ActivityDrawer({ row, range, onClose }: { row: ActivityRow; range: Acti
                 ['重试', `${current.retried}`, ''],
                 ['未删除占比', formatKeepRate(keepRate(current)), ''],
               ] as const).map(([label, value, hint]) => (
-                <div key={label} className="rounded-[9px] border border-white/[.07] bg-white/[.03] px-3 py-2.5">
-                  <span className="block text-[11px] text-white/45">{label}</span>
-                  <strong className="mt-0.5 block text-[17px] text-white">{value}</strong>
-                  <span className="block h-4 text-[10px] text-white/35">{hint}</span>
+                <div key={label} className="rounded-[9px] border border-[var(--fos-border-mid)] bg-[var(--fos-fill-soft)] px-3 py-2.5">
+                  <span className="block text-[11px] text-[var(--fos-text-3)]">{label}</span>
+                  <strong className="mt-0.5 block text-[17px] text-[var(--fos-text-1)]">{value}</strong>
+                  <span className="block h-4 text-[10px] text-[var(--fos-text-4)]">{hint}</span>
                 </div>
               ))}
             </div>
 
             {error ? (
-              <div role="alert" className="flex items-center justify-between rounded-[9px] border border-white/15 bg-white/[.05] px-3 py-2.5 text-[12px] text-white/80">
+              <div role="alert" className="flex items-center justify-between rounded-[9px] border border-[var(--fos-danger)]/25 bg-[var(--fos-danger-soft)] px-3 py-2.5 text-[12px] text-[var(--fos-danger-text)]">
                 <span>{error}</span>
                 <button type="button" className="underline" onClick={() => void load()}>重试</button>
               </div>
             ) : null}
 
             {loading && !detail ? (
-              <div className="py-10 text-center text-[11px] text-white/30">正在加载明细…</div>
+              <div className="py-10 text-center text-[11px] text-[var(--fos-text-4)]">正在加载明细…</div>
             ) : detail ? (
               <>
                 <section>
@@ -389,7 +424,7 @@ function ActivityDrawer({ row, range, onClose }: { row: ActivityRow; range: Acti
                       </div>
                     ))}
                   </div>
-                  <div className="mt-2 flex items-center gap-4 text-[11px] text-white/45">
+                  <div className="mt-2 flex items-center gap-4 text-[11px] text-[var(--fos-text-3)]">
                     <span className="flex items-center gap-1.5"><i className="fos-activity-dot is-generated" />生成</span>
                     <span className="flex items-center gap-1.5"><i className="fos-activity-dot is-uploaded" />上传</span>
                   </div>
@@ -412,14 +447,14 @@ function ActivityDrawer({ row, range, onClose }: { row: ActivityRow; range: Acti
                 <section>
                   <h3 className="fos-activity-section">今日时间线</h3>
                   {detail.timeline.length === 0 ? (
-                    <p className="py-3 text-[12px] text-white/30">今天还没有生成或上传记录</p>
+                    <p className="py-3 text-[12px] text-[var(--fos-text-4)]">今天还没有生成或上传记录</p>
                   ) : (
                     <ul className="fos-activity-list">
                       {detail.timeline.map((event, index) => (
                         <li key={`${event.at}-${index}`}>
-                          <span className="fos-num w-[46px] shrink-0 text-white/45">{formatShanghaiDateTime(event.at).slice(11)}</span>
-                          <span className="shrink-0 text-white/60">{event.kind === 'upload' ? '上传' : '生成'}{event.media ? ` · ${MEDIA_KIND_LABELS[event.media]}` : ''}</span>
-                          <span className="min-w-0 flex-1 truncate text-white/85">{event.kind === 'upload' ? event.title : event.status === 'failed' ? '失败' : '完成'}</span>
+                          <span className="fos-num w-[46px] shrink-0 text-[var(--fos-text-3)]">{formatShanghaiDateTime(event.at).slice(11)}</span>
+                          <span className="shrink-0 text-[var(--fos-text-2)]">{event.kind === 'upload' ? '上传' : '生成'}{event.media ? ` · ${MEDIA_KIND_LABELS[event.media]}` : ''}</span>
+                          <span className="min-w-0 flex-1 truncate text-[var(--fos-text-1)]">{event.kind === 'upload' ? event.title : event.status === 'failed' ? '失败' : '完成'}</span>
                         </li>
                       ))}
                     </ul>
@@ -429,14 +464,14 @@ function ActivityDrawer({ row, range, onClose }: { row: ActivityRow; range: Acti
                 <section>
                   <h3 className="fos-activity-section">最近生成（{ACTIVITY_RANGE_LABELS[range]}，最多 20 条）</h3>
                   {detail.recent.length === 0 ? (
-                    <p className="py-3 text-[12px] text-white/30">所选范围内没有生成记录</p>
+                    <p className="py-3 text-[12px] text-[var(--fos-text-4)]">所选范围内没有生成记录</p>
                   ) : (
                     <ul className="fos-activity-list">
                       {detail.recent.map((task) => (
                         <li key={task.id}>
-                          <span className="fos-num w-[88px] shrink-0 text-white/45">{formatTime(task.at)}</span>
-                          <span className="shrink-0 text-white/60">{task.media ? MEDIA_KIND_LABELS[task.media] : '其他'}</span>
-                          <span className="min-w-0 flex-1 truncate text-white/85">
+                          <span className="fos-num w-[88px] shrink-0 text-[var(--fos-text-3)]">{formatTime(task.at)}</span>
+                          <span className="shrink-0 text-[var(--fos-text-2)]">{task.media ? MEDIA_KIND_LABELS[task.media] : '其他'}</span>
+                          <span className="min-w-0 flex-1 truncate text-[var(--fos-text-1)]">
                             {task.status === 'failed' ? `失败${task.errorCode ? `（${task.errorCode}）` : ''}` : '完成'}
                             {task.attempt > 1 ? ` · 第 ${task.attempt} 次执行` : ''}
                           </span>

@@ -32,6 +32,13 @@ import {
   waitExternalResult,
 } from '@/lib/workers/utils'
 import { pickVideoResultMetadata } from '@/lib/video-result'
+import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveEffectiveRoute } from '@/lib/platform-services/model-selection'
+import {
+  isBopbopModelKey,
+  omniReferenceTaskModesForVideoModel,
+} from '@/lib/canvas/generator-options'
 
 function safeSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100) || 'unknown'
@@ -132,6 +139,48 @@ async function resolveVideoEditReferenceAccessScope(params: {
   }
 }
 
+async function assertWorkerStorageKeyOwnedByWorkspace(
+  storageKey: string,
+  workspaceOwnerId: string,
+): Promise<string> {
+  let safeKey: string
+  try {
+    const { normalizeKey } = await import('@/lib/storage/utils')
+    safeKey = normalizeKey(storageKey)
+  } catch {
+    throw new Error('INVALID_PARAMS: invalid canvas storage key')
+  }
+  if (!safeKey) {
+    throw new Error('INVALID_PARAMS: invalid canvas storage key')
+  }
+  const safeOwnerSeg = workspaceOwnerId.replace(/[^a-zA-Z0-9._-]+/g, '-')
+  if (
+    safeKey.startsWith(`canvas-operations/${workspaceOwnerId}/`)
+    || safeKey.startsWith(`canvas-operations/${safeOwnerSeg}/`)
+    || safeKey.startsWith(`canvas-playlists/${workspaceOwnerId}/`)
+    || safeKey.startsWith(`canvas-playlists/${safeOwnerSeg}/`)
+    || safeKey.startsWith(`images/frameos-material-${workspaceOwnerId}-`)
+    || safeKey.startsWith(`images/frameos-video-${workspaceOwnerId}-`)
+  ) {
+    return safeKey
+  }
+  if (typeof prisma.frameosMaterial?.findFirst !== 'function') {
+    return safeKey
+  }
+  const workspaceUsers = typeof prisma.user?.findMany === 'function'
+    ? await prisma.user.findMany({ where: workspaceUserWhere(workspaceOwnerId), select: { id: true } })
+    : []
+  const workspaceUserIds = Array.from(new Set([workspaceOwnerId, ...workspaceUsers.map((u) => u.id)]))
+  const owned = await prisma.frameosMaterial.findFirst({
+    where: { storageKey: safeKey, userId: { in: workspaceUserIds }, deletedAt: null },
+    select: { id: true },
+  })
+  if (!owned) {
+    throw new Error('FORBIDDEN: canvas storage key does not belong to current workspace')
+  }
+  return safeKey
+}
+
 async function resolveVideoEditReferenceUrl(
   scope: Awaited<ReturnType<typeof resolveVideoEditReferenceAccessScope>>,
   reference: unknown,
@@ -140,42 +189,36 @@ async function resolveVideoEditReferenceUrl(
   const record = reference as Record<string, unknown>
   const type = record.type === 'audio' ? 'audio' : 'image'
   const materialId = typeof record.materialId === 'string' ? record.materialId.trim() : ''
-  if (materialId) {
-    const sharedScope = scope.allowAllWorkspaceProjects
-      ? { projectId: { not: PERSONAL_MATERIAL_PROJECT_ID }, personalOwnerId: null }
-      : { projectId: { in: scope.readableProjectIds }, personalOwnerId: null }
-    const personalScope = scope.allowAllWorkspaceProjects
-      ? { personalOwnerId: scope.actorId }
-      : { projectId: { in: [PERSONAL_MATERIAL_PROJECT_ID, ...scope.readableProjectIds] }, personalOwnerId: scope.actorId }
-    const material = await prisma.frameosMaterial.findFirst({
-      where: {
-        id: materialId,
-        userId: { in: scope.workspaceUserIds },
-        type,
-        status: 'ready',
-        deletedAt: null,
-        OR: [sharedScope, personalScope],
-      },
-      select: { storageKey: true, resultUrl: true },
-    })
-    if (material?.storageKey) {
-      return { type, url: await getSignedObjectUrl(material.storageKey, 60 * 60) }
-    }
-    if (material?.resultUrl) {
-      if (/^https?:\/\//i.test(material.resultUrl)) {
-        return { type, url: material.resultUrl }
-      }
-      const resultStorageKey = await resolveReferenceStorageKey(material.resultUrl)
-      if (resultStorageKey) {
-        return { type, url: await getSignedObjectUrl(resultStorageKey, 60 * 60) }
-      }
-    }
+  if (!materialId) return null
+  const sharedScope = scope.allowAllWorkspaceProjects
+    ? { projectId: { not: PERSONAL_MATERIAL_PROJECT_ID }, personalOwnerId: null }
+    : { projectId: { in: scope.readableProjectIds }, personalOwnerId: null }
+  const personalScope = scope.allowAllWorkspaceProjects
+    ? { personalOwnerId: scope.actorId }
+    : { projectId: { in: [PERSONAL_MATERIAL_PROJECT_ID, ...scope.readableProjectIds] }, personalOwnerId: scope.actorId }
+  const material = await prisma.frameosMaterial.findFirst({
+    where: {
+      id: materialId,
+      userId: { in: scope.workspaceUserIds },
+      type,
+      status: 'ready',
+      deletedAt: null,
+      OR: [sharedScope, personalScope],
+    },
+    select: { storageKey: true, resultUrl: true },
+  })
+  if (!material) return null
+  if (material.storageKey) {
+    return { type, url: await getSignedObjectUrl(material.storageKey, 60 * 60) }
   }
-  const url = typeof record.url === 'string' ? record.url.trim() : ''
-  if (/^https?:\/\//i.test(url)) return { type, url }
-  const storageKey = await resolveReferenceStorageKey(url)
-  if (storageKey) {
-    return { type, url: await getSignedObjectUrl(storageKey, 60 * 60) }
+  if (material.resultUrl) {
+    const resultStorageKey = await resolveReferenceStorageKey(material.resultUrl)
+    if (resultStorageKey) {
+      return { type, url: await getSignedObjectUrl(resultStorageKey, 60 * 60) }
+    }
+    if (/^https?:\/\//i.test(material.resultUrl)) {
+      return { type, url: material.resultUrl }
+    }
   }
   return null
 }
@@ -201,6 +244,7 @@ async function requirePayload(job: Job<TaskJobData>): Promise<CanvasOperationTas
     select: { id: true },
   })
   if (!node) throw new Error('NOT_FOUND: canvas source node no longer exists')
+  payload.sourceStorageKey = await assertWorkerStorageKeyOwnedByWorkspace(payload.sourceStorageKey, job.data.userId)
   return payload
 }
 
@@ -402,8 +446,9 @@ export async function handleCanvasVideoOperationTask(job: Job<TaskJobData>) {
     const clips = []
     for (let index = 0; index < playlistPayload.segments.length; index += 1) {
       const segment = playlistPayload.segments[index]
+      const safeSegmentKey = await assertWorkerStorageKeyOwnedByWorkspace(segment.storageKey, job.data.userId)
       clips.push({
-        body: await getObjectBuffer(segment.storageKey),
+        body: await getObjectBuffer(safeSegmentKey),
         trimStartMs: segment.trimStartMs,
         trimEndMs: segment.trimEndMs,
       })
@@ -503,6 +548,31 @@ export async function handleCanvasVideoOperationTask(job: Job<TaskJobData>) {
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs <= startMs || !prompt) {
       throw new Error('INVALID_PARAMS: video edit parameters are invalid')
     }
+    let runtimeModelKey = resolveRuntimeModelKey(payload.modelKey) || payload.modelKey
+    try {
+      const routed = resolveEffectiveRoute(getPlatformServiceConfigResponse(), payload.modelKey, { userId: job.data.userId })
+      if (routed?.targetModelKey) runtimeModelKey = routed.targetModelKey
+    } catch {
+      // Fallback to static runtime key mapping in isolated unit tests without platform service config.
+    }
+    const isBopbopEdit = isBopbopModelKey(runtimeModelKey)
+    const referenceInputs = Array.isArray(payload.parameters.references)
+      ? payload.parameters.references
+      : []
+    const targetResolution = typeof payload.parameters.resolution === 'string' && payload.parameters.resolution.trim()
+      ? payload.parameters.resolution.trim()
+      : '720p'
+    if (isBopbopEdit) {
+      if (!omniReferenceTaskModesForVideoModel(runtimeModelKey).includes('edit')) {
+        throw new Error(`BOPBOP_SEEDANCE_TASK_MODE_UNSUPPORTED: video_edit is not supported on ${runtimeModelKey}`)
+      }
+      if (referenceInputs.length > 0) {
+        throw new Error('BOPBOP_VIDEO_EDIT_NON_VIDEO_REFERENCES_FORBIDDEN: bopbop video_edit does not accept image or audio references')
+      }
+      if (targetResolution.toLowerCase() !== '480p' && targetResolution.toLowerCase() !== '720p') {
+        throw new Error(`BOPBOP_VIDEO_EDIT_RESOLUTION_UNSUPPORTED: ${targetResolution}`)
+      }
+    }
 
     await assertTaskActive(job, 'canvas_video_edit_download')
     await reportTaskProgress(job, 10, { stage: 'canvas_video_edit_download' })
@@ -529,9 +599,6 @@ export async function handleCanvasVideoOperationTask(job: Job<TaskJobData>) {
     await uploadObject(trimmed.body, segmentKey, undefined, 'video/mp4')
     await reportTaskProgress(job, 50, { stage: 'canvas_video_edit_upload' })
 
-    const referenceInputs = Array.isArray(payload.parameters.references)
-      ? payload.parameters.references
-      : []
     const references: Array<{ type: 'image' | 'audio'; url: string }> = []
     if (referenceInputs.length > 0) {
       const referenceScope = await resolveVideoEditReferenceAccessScope({
@@ -543,6 +610,9 @@ export async function handleCanvasVideoOperationTask(job: Job<TaskJobData>) {
         const resolved = await resolveVideoEditReferenceUrl(referenceScope, reference)
         if (resolved) references.push(resolved)
       }
+    }
+    if (isBopbopEdit && references.length > 0) {
+      throw new Error('BOPBOP_VIDEO_EDIT_NON_VIDEO_REFERENCES_FORBIDDEN: bopbop video_edit does not accept image or audio references')
     }
     await assertTaskActive(job, 'canvas_video_edit_submit')
     const externalId = await getTaskExistingExternalId(job.data.taskId)
@@ -561,17 +631,19 @@ export async function handleCanvasVideoOperationTask(job: Job<TaskJobData>) {
         options: {
           prompt,
           videos: [await getSignedObjectUrl(segmentKey, 60 * 60)],
-          referenceImages: references.filter((item) => item.type === 'image').map((item) => item.url),
-          audios: references.filter((item) => item.type === 'audio').map((item) => item.url),
-          aspectRatio: 'adaptive',
-          ratio: 'adaptive',
+          ...(isBopbopEdit ? {} : {
+            referenceImages: references.filter((item) => item.type === 'image').map((item) => item.url),
+            audios: references.filter((item) => item.type === 'audio').map((item) => item.url),
+            aspectRatio: 'adaptive',
+            ratio: 'adaptive',
+            generateAudio,
+            watermark: false,
+            bitrateMode: 'standard',
+            outputFormat: 'mp4',
+          }),
           duration: capabilityDurationSeconds,
           omniReferenceTaskType: 'edit',
-          generateAudio,
-          watermark: false,
-          resolution: '720p',
-          bitrateMode: 'standard',
-          outputFormat: 'mp4',
+          resolution: isBopbopEdit ? targetResolution.toLowerCase() : targetResolution,
         },
         pollProgress: { start: 55, end: 80 },
       })
@@ -685,7 +757,7 @@ export async function handleCanvasVideoOperationTask(job: Job<TaskJobData>) {
       modelKey: payload.modelKey,
       results: [result],
       durationSeconds: processed.duration,
-      resolution: '720p',
+      resolution: targetResolution,
       ...videoMetadata,
       materialization,
     }

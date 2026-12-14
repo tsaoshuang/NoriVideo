@@ -35,7 +35,7 @@ import {
 } from '@/lib/collaboration/video-review'
 import { buildStoryboardReviewSubmissionSnapshot } from '@/lib/collaboration/storyboard-review'
 import { CANVAS_PLAYLIST_SCOPE_PREFIX } from '@/lib/canvas/playlist'
-import { canAccessProject } from '@/lib/permissions/resolve'
+import { canAccessProject, canAccessWork } from '@/lib/permissions/resolve'
 
 const assignmentInclude = {
   project: {
@@ -342,7 +342,8 @@ export async function syncProjectAssignmentsForProject(input: {
               novelText: true,
               clips: { select: { id: true }, take: 1 },
               storyboards: {
-                select: { panels: { select: { id: true }, take: 1 } },
+                where: { panels: { some: {} } },
+                select: { id: true },
                 take: 1,
               },
             },
@@ -391,7 +392,7 @@ export async function syncProjectAssignmentsForProject(input: {
   ]
   for (const episode of project.novelPromotionData?.episodes || []) {
     const hasScript = Boolean(episode.novelText?.trim() || episode.clips.length)
-    const hasStoryboard = episode.storyboards.some((storyboard) => storyboard.panels.length > 0)
+    const hasStoryboard = episode.storyboards.length > 0
     records.push(
       {
         scopeId: episode.id,
@@ -542,13 +543,14 @@ export async function listPendingReviewAssignments(session: AuthSession, input: 
   const reviewableProjectIds = Array.from(capabilities.entries())
     .filter(([, capability]) => capability.canReview)
     .map(([projectId]) => projectId)
+  const skipPendingReview = input.filters.stage === 'storyboard'
   const where: Prisma.WorkflowAssignmentWhereInput = {
     ...assignmentWhere(session, input.filters),
     projectId: { in: reviewableProjectIds },
     status: 'pending_review',
-    stage: { not: 'storyboard' },
+    stage: input.filters.stage ?? { not: 'storyboard' },
   }
-  const [total, rows] = reviewableProjectIds.length ? await Promise.all([
+  const [total, rows] = !skipPendingReview && reviewableProjectIds.length ? await Promise.all([
     prisma.workflowAssignment.count({ where }),
     prisma.workflowAssignment.findMany({
       where,
@@ -590,12 +592,12 @@ export async function getAssignmentCounts(session: AuthSession, filters: Assignm
       assigneeUserId: actor.actorId,
       status: { in: statusesForAssignmentTab('done') },
     } }),
-    reviewableProjectIds.length
+    reviewableProjectIds.length && filters.stage !== 'storyboard'
       ? prisma.workflowAssignment.count({ where: {
         ...baseWhere,
         projectId: { in: reviewableProjectIds },
         status: 'pending_review',
-        stage: { not: 'storyboard' },
+        stage: filters.stage ?? { not: 'storyboard' },
       } })
       : Promise.resolve(0),
   ])
@@ -837,6 +839,51 @@ export async function mutateAssignment(
       data.completedAt = null
       data.lastReviewNote = null
       if (assigneeUserId !== actor.workspaceOwnerId) {
+        const workId = (assignment.project as { workId?: string | null } | undefined)?.workId
+          || (typeof tx.project?.findUnique === 'function'
+            ? (await tx.project.findUnique({ where: { id: current.projectId }, select: { workId: true } }))?.workId
+            : null)
+        if (workId) {
+          // ADM-031: Do not silently add non-members to the parent Work unless caller has workMemberManage.
+          let callerCanManageWorkMembers = actor.isManagement
+          let assigneeAlreadyInWork = false
+          if (typeof tx.work?.findUnique === 'function') {
+            const workRow = await tx.work.findUnique({
+              where: { id: workId },
+              select: {
+                createdById: true,
+                members: {
+                  where: { userId: { in: [actor.actorId, assigneeUserId!] } },
+                  select: { userId: true, role: true, canManage: true, permissions: true },
+                },
+              },
+            })
+            if (workRow) {
+              const actorWorkMembership = workRow.members.find((m) => m.userId === actor.actorId)
+              callerCanManageWorkMembers = canAccessWork(actor, 'workMemberManage', workRow, actorWorkMembership)
+              assigneeAlreadyInWork =
+                workRow.createdById === assigneeUserId
+                || workRow.members.some((m) => m.userId === assigneeUserId)
+            }
+          }
+          if (!callerCanManageWorkMembers && !assigneeAlreadyInWork) {
+            throw new ApiError('FORBIDDEN', {
+              message: '所选账号尚未加入所属项目，当前账号无权自动将其加入项目成员列表。',
+            })
+          }
+          if (callerCanManageWorkMembers && !assigneeAlreadyInWork && typeof tx.workMember?.upsert === 'function') {
+            await tx.workMember.upsert({
+              where: { workId_userId: { workId, userId: assigneeUserId! } },
+              update: {},
+              create: {
+                workId,
+                userId: assigneeUserId!,
+                role: 'member',
+                canManage: false,
+              },
+            })
+          }
+        }
         await tx.projectMember.upsert({
           where: { projectId_userId: { projectId: current.projectId, userId: assigneeUserId! } },
           update: {},

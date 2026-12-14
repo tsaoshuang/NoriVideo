@@ -1,4 +1,5 @@
 import sharp from 'sharp'
+import { withTextBilling } from '@/lib/billing'
 import { callVisionModel } from '@/lib/model-api'
 import { getCompletionContent } from '@/lib/llm/completion-parts'
 import type { PreparedStyleReference } from './style-reference-upload'
@@ -47,18 +48,32 @@ export async function analyzeProjectStyleReferenceImages(input: {
   const images = input.references.filter((reference) => reference.kind === 'image')
   if (images.length === 0) throw new Error('STYLE_REFERENCE_IMAGE_REQUIRED')
   const imageUrls = await Promise.all(images.map(toVisionDataUrl))
-  const completion = await callVisionModel({
-    userId: input.userId,
-    modelKey: input.modelKey,
-    prompt: PROJECT_STYLE_ANALYSIS_PROMPT,
-    imageUrls,
-    options: {
-      temperature: 0.2,
-      reasoning: false,
-      maxRetries: 1,
+  // BILL-011: Enforce text/vision billing for style reference analysis
+  const completion = await withTextBilling(
+    input.userId,
+    input.modelKey,
+    Math.max(4000, imageUrls.length * 1600),
+    1200,
+    {
+      projectId: 'style-reference-analysis',
       action: 'project-style-reference-analysis',
+      metadata: {
+        imageCount: imageUrls.length,
+      },
     },
-  })
+    async () => await callVisionModel({
+      userId: input.userId,
+      modelKey: input.modelKey,
+      prompt: PROJECT_STYLE_ANALYSIS_PROMPT,
+      imageUrls,
+      options: {
+        temperature: 0.2,
+        reasoning: false,
+        maxRetries: 1,
+        action: 'project-style-reference-analysis',
+      },
+    }),
+  )
   const prompt = normalizeProjectStyleAnalysisText(getCompletionContent(completion))
   if (prompt.length < 20) throw new Error('STYLE_REFERENCE_ANALYSIS_EMPTY')
   return prompt

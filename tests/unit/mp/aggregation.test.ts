@@ -25,15 +25,15 @@ import { releaseStats } from '@/lib/mp/stats'
 // (w1,n1,a)=2、(w1,n1,b)=1、(w1,e1,'')=1（flag=false 的 ending_reached 不计）、
 // share abcd1234AB opens+2、水位推进到 9；play_start 与缺 mpWorkId 的 choice_made 不参与聚合。
 const SAMPLE = [
-  { id: BigInt(1), name: 'choice_made', mpWorkId: 'w1', nodeId: 'n1', optionId: 'a', flag: null, shareId: null },
-  { id: BigInt(2), name: 'choice_made', mpWorkId: 'w1', nodeId: 'n1', optionId: 'a', flag: null, shareId: null },
-  { id: BigInt(3), name: 'choice_made', mpWorkId: 'w1', nodeId: 'n1', optionId: 'b', flag: null, shareId: null },
-  { id: BigInt(4), name: 'ending_reached', mpWorkId: 'w1', nodeId: 'e1', optionId: null, flag: true, shareId: null },
-  { id: BigInt(5), name: 'ending_reached', mpWorkId: 'w1', nodeId: 'e1', optionId: null, flag: false, shareId: null },
-  { id: BigInt(6), name: 'app_launch', mpWorkId: null, nodeId: null, optionId: null, flag: null, shareId: 'abcd1234AB' },
-  { id: BigInt(7), name: 'app_launch', mpWorkId: null, nodeId: null, optionId: null, flag: null, shareId: 'abcd1234AB' },
-  { id: BigInt(8), name: 'play_start', mpWorkId: 'w1', nodeId: null, optionId: null, flag: false, shareId: null },
-  { id: BigInt(9), name: 'choice_made', mpWorkId: null, nodeId: 'n1', optionId: 'a', flag: null, shareId: null },
+  { id: BigInt(1), consumerId: 'c1', name: 'choice_made', mpWorkId: 'w1', nodeId: 'n1', optionId: 'a', flag: null, shareId: null },
+  { id: BigInt(2), consumerId: 'c2', name: 'choice_made', mpWorkId: 'w1', nodeId: 'n1', optionId: 'a', flag: null, shareId: null },
+  { id: BigInt(3), consumerId: 'c1', name: 'choice_made', mpWorkId: 'w1', nodeId: 'n1', optionId: 'b', flag: null, shareId: null },
+  { id: BigInt(4), consumerId: 'c1', name: 'ending_reached', mpWorkId: 'w1', nodeId: 'e1', optionId: null, flag: true, shareId: null },
+  { id: BigInt(5), consumerId: 'c1', name: 'ending_reached', mpWorkId: 'w1', nodeId: 'e1', optionId: null, flag: false, shareId: null },
+  { id: BigInt(6), consumerId: null, name: 'app_launch', mpWorkId: null, nodeId: null, optionId: null, flag: null, shareId: 'abcd1234AB' },
+  { id: BigInt(7), consumerId: null, name: 'app_launch', mpWorkId: null, nodeId: null, optionId: null, flag: null, shareId: 'abcd1234AB' },
+  { id: BigInt(8), consumerId: 'c1', name: 'play_start', mpWorkId: 'w1', nodeId: null, optionId: null, flag: false, shareId: null },
+  { id: BigInt(9), consumerId: 'c1', name: 'choice_made', mpWorkId: null, nodeId: 'n1', optionId: 'a', flag: null, shareId: null },
 ]
 
 beforeEach(() => {
@@ -60,24 +60,18 @@ describe('aggregateEvents 手算对照', () => {
       take: 50000,
     }))
     expect(prismaMock.$transaction).toHaveBeenCalledTimes(1)
-    expect(txMock.$executeRaw).toHaveBeenCalledTimes(4)
+    expect(txMock.$executeRaw).toHaveBeenCalledTimes(2)
 
-    const inserts = txMock.$executeRaw.mock.calls.filter((call) => String(call[0][0]).includes('INSERT INTO mp_branch_stats'))
-    expect(inserts).toHaveLength(3)
-    const valuesOf = (nodeId: string, optionId: string) => {
-      const call = inserts.find((item) => item[2] === nodeId && item[3] === optionId)
-      expect(call).toBeDefined()
-      return call as unknown[]
-    }
-    expect(valuesOf('n1', 'a')[4]).toBe(2)
-    expect(valuesOf('n1', 'b')[4]).toBe(1)
-    expect(valuesOf('e1', '')[4]).toBe(1)
-    for (const call of inserts) {
-      expect(call[1]).toBe('w1')
-      expect(String(call[0].join('?'))).toContain('ON DUPLICATE KEY UPDATE count = count + VALUES(count)')
-    }
+    const batchInsert = txMock.$executeRaw.mock.calls.find((call) => {
+      const arg = call[0] as { strings?: string[]; values?: unknown[] }
+      return Array.isArray(arg?.strings) && arg.strings.join('').includes('INSERT INTO mp_branch_stats')
+    })
+    expect(batchInsert).toBeDefined()
+    const sqlObj = batchInsert![0] as { strings: string[]; values: unknown[] }
+    expect(sqlObj.strings.join('?')).toContain('ON DUPLICATE KEY UPDATE count = count + VALUES(count)')
+    expect(sqlObj.values).toEqual(['w1', 'n1', 'a', 2, 'w1', 'n1', 'b', 1, 'w1', 'e1', '', 1])
 
-    const shareCall = txMock.$executeRaw.mock.calls.find((call) => String(call[0][0]).includes('UPDATE mp_shares'))
+    const shareCall = txMock.$executeRaw.mock.calls.find((call) => Array.isArray(call[0]) && String(call[0][0]).includes('UPDATE mp_shares'))
     expect(shareCall?.[1]).toBe(2)
     expect(shareCall?.[2]).toBe('abcd1234AB')
     expect(txMock.mpJobState.upsert).toHaveBeenCalledWith({

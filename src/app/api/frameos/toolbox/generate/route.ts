@@ -24,8 +24,13 @@ import { normalizeCanvasGenerationMaterialReferences } from '@/lib/canvas/genera
 import {
   CANVAS_VIDEO_OMNI_REFERENCE_TASK_TYPES,
   CANVAS_VIDEO_SUPERRESOLVE_TARGETS,
-  isSeedance25VideoModelKey,
+  canvasImageAspectRatioOptions,
+  isBopbopGptImageModelKey,
+  isBopbopModelKey,
+  isBopbopSeedanceVideoModelKey,
+  videoSoundPolicy,
   resolveCanvasSuperresolveGenerationResolution,
+  resolveVideoModelSurfaceFlags,
   type CanvasVideoOmniReferenceTaskType,
   type CanvasVideoSuperresolveTarget,
 } from '@/lib/canvas/generator-options'
@@ -55,6 +60,8 @@ import {
 } from '@/lib/canvas/panorama-contract'
 import { prepareCanvasToolboxImageOutputs } from '@/lib/canvas/toolbox-output-nodes'
 import { frameosAssetAliasesFromMetadata, isFrameosAssetCategory, normalizeFrameosAssetCategory } from '@/lib/frameos/material-category'
+import { canvasMaterialWhere } from '@/lib/frameos/canvas-material-scope'
+import { requireCanvasInProject } from '@/lib/canvas/access'
 import { characterVoiceMaterialId } from '@/lib/frameos/character-voice-reference'
 import { materializeStructuredCharacterVoices } from '@/lib/frameos/structured-character-voices'
 import { ensureFrameosReferenceMediaDurations } from '@/lib/frameos/reference-media-duration'
@@ -67,6 +74,7 @@ import {
   scanPromptMentions,
   unknownPromptMentionMessage,
 } from '@/lib/prompt-mentions'
+import { resolveVideoReferenceSyntax } from '@/lib/novel-promotion/seedance-prompt-assets'
 
 type GenerateType = 'image' | 'video' | 'audio' | 'model3d'
 
@@ -464,18 +472,57 @@ async function executeToolboxGeneration(
   ]))
   const canvasId = cleanText(routeParams?.canvasId) || cleanText(body.canvasId)
   const nodeId = cleanText(body.nodeId)
+  if (canvasId) await requireCanvasInProject(canvasId,projectId)
   if (canvasId && !nodeId) throw new ApiError('INVALID_PARAMS', { message: '画布生成缺少目标节点。' })
-  // Existing shared canvas references remain readable by collaborators. The
-  // standalone toolbox is scoped to the same materials as its picker.
-  const materialAccessWhere = {
-    userId: { in: workspaceUserIds },
-    ...(!canvasId ? {
-      OR: [
-        { projectId: { in: readableProjectIds.filter((id) => id !== PERSONAL_MATERIAL_PROJECT_ID) }, personalOwnerId: null },
-        { projectId: PERSONAL_MATERIAL_PROJECT_ID, personalOwnerId: workspaceActor.actorId },
-      ],
-    } : {}),
+  // ADM-030: Never drop projectId/personalOwnerId material ACLs just because canvasId is passed.
+  // Collaborators on a shared canvas may only access materials from readable projects, their own
+  // personal library, or materials already mounted on nodes of this authorized canvas.
+  const canvasMountedMaterialIds: string[] = []
+  if (canvasId && typeof prisma.canvasNode?.findMany === 'function') {
+    const canvasNodes = await prisma.canvasNode.findMany({
+      where: { canvasId, canvas: { projectId } },
+      select: { data: true },
+    })
+    const seenCanvasMaterialIds = new Set<string>()
+    for (const canvasNode of canvasNodes) {
+      const nodeData = canvasNode.data && typeof canvasNode.data === 'object'
+        ? canvasNode.data as Record<string, unknown>
+        : null
+      if (!nodeData) continue
+      const directMaterialId = cleanText(nodeData.materialId)
+      if (directMaterialId) seenCanvasMaterialIds.add(directMaterialId)
+      const generation = nodeData.generation && typeof nodeData.generation === 'object'
+        ? nodeData.generation as Record<string, unknown>
+        : null
+      if (generation) {
+        const genMaskId = cleanText(generation.maskMaterialId)
+        if (genMaskId) seenCanvasMaterialIds.add(genMaskId)
+        if (Array.isArray(generation.referenceMaterialIds)) {
+          for (const refId of generation.referenceMaterialIds) {
+            const cleanedRefId = cleanText(refId)
+            if (cleanedRefId) seenCanvasMaterialIds.add(cleanedRefId)
+          }
+        }
+        if (Array.isArray(generation.references)) {
+          for (const ref of generation.references) {
+            if (ref && typeof ref === 'object') {
+              const refMaterialId = cleanText((ref as Record<string, unknown>).materialId)
+              if (refMaterialId) seenCanvasMaterialIds.add(refMaterialId)
+            }
+          }
+        }
+      }
+    }
+    canvasMountedMaterialIds.push(...seenCanvasMaterialIds)
   }
+  const baseMaterialScopeClauses = [
+    { projectId: { in: readableProjectIds.filter((id) => id !== PERSONAL_MATERIAL_PROJECT_ID) }, personalOwnerId: null },
+    { projectId: PERSONAL_MATERIAL_PROJECT_ID, personalOwnerId: workspaceActor.actorId },
+  ]
+  // A node never grants access to another employee's private library or an unrelated project.
+  const materialAccessWhere = canvasId
+    ? canvasMaterialWhere(workspaceUserIds,workspaceActor.actorId,assetProjectIds,canvasId,'all',canvasMountedMaterialIds)
+    : { userId: { in: workspaceUserIds }, OR: baseMaterialScopeClauses }
 
   if (type === 'model3d') {
     if (modelKey !== FRAMEOS_3D_MODEL_KEY) {
@@ -641,8 +688,14 @@ async function executeToolboxGeneration(
   const selection = await resolveModelSelection(session.user.id, modelKey, type, viewer)
   const actualModelKey = selection.modelKey
   const capabilities = resolveBuiltinCapabilitiesByModelKey(type, actualModelKey)
+  const videoSurfaceFlags = type === 'video' ? resolveVideoModelSurfaceFlags(actualModelKey) : null
+  const videoReferenceSyntax = type === 'video' ? resolveVideoReferenceSyntax(actualModelKey) : null
+  const isBopbopTarget = isBopbopModelKey(actualModelKey)
   const imageEdit = type === 'image' && isCanvasImageEditProcessType(processType)
   const panorama = type === 'image' && isCanvasPanoramaProcessType(processType)
+  if (panorama && isBopbopGptImageModelKey(actualModelKey)) {
+    throw new ApiError('INVALID_PARAMS', { message: '当前图片模型不支持 720° 全景（21:9）。' })
+  }
   const canvasProcessType = imageEdit
     ? CANVAS_IMAGE_EDIT_PROCESS_TYPE
     : panorama
@@ -719,7 +772,7 @@ async function executeToolboxGeneration(
   const byId = new Map(materials.map((material) => [material.id, material]))
   const orderedMaterials = materialIds.map((id) => byId.get(id)).filter((item): item is NonNullable<typeof item> => Boolean(item))
   if (orderedMaterials.length !== materialIds.length) {
-    throw new ApiError('INVALID_PARAMS', { message: '部分参考素材不存在或当前账号无权使用。' })
+    throw new ApiError('INVALID_PARAMS', { message: '画布引用包含不可用素材，请检查是否属于本人个人库或当前项目，必要时请原作者共享后重新引用。' })
   }
 
   const maskMaterial = imageEdit
@@ -772,6 +825,28 @@ async function executeToolboxGeneration(
     rawOptions.omniReferenceTaskType = omniReferenceTaskType
   }
   const options = cleanOptions(type, rawOptions, capabilityFields)
+  // Remove unsupported output switches before resolving bound voices. Explicit
+  // per-shot exclusions still apply through voiceDetachedMaterialIds below.
+  if (canvasId && type === 'video' && videoSoundPolicy(actualModelKey) === 'default-on') delete options.generateAudio
+  if (type === 'image' && isBopbopGptImageModelKey(actualModelKey) && typeof options.aspectRatio === 'string') {
+    const allowedImageRatios = canvasImageAspectRatioOptions(actualModelKey)
+    if (!allowedImageRatios.includes(options.aspectRatio as (typeof allowedImageRatios)[number])) {
+      throw new ApiError('INVALID_PARAMS', {
+        message: `当前图片模型不支持比例 ${options.aspectRatio}，仅支持：${allowedImageRatios.join('、')}。`,
+      })
+    }
+  }
+  if (type === 'video' && isBopbopTarget) {
+    const supportsEditMode = videoSurfaceFlags?.omniReferenceTaskModes.includes('edit') === true
+    if (
+      typeof options.aspectRatio === 'string'
+      && options.aspectRatio === 'adaptive'
+      && !videoSurfaceFlags?.supportsAdaptiveAspectRatio
+      && !(omniReferenceTaskType === 'edit' && supportsEditMode)
+    ) {
+      throw new ApiError('INVALID_PARAMS', { message: '当前视频模型不支持自适应（adaptive）比例。' })
+    }
+  }
   // Resolve saved character-card voices on the server, not from browser URLs.
   // Pure text, first/last frames, still images and explicitly silent videos
   // must never receive hidden audio inputs.
@@ -781,7 +856,7 @@ async function executeToolboxGeneration(
     const voiceDetachedIds = new Set(cleanMaterialIds(body.voiceDetachedMaterialIds, 200))
     const voiceCarryingImages = orderedMaterials.filter((material) => material.type === 'image' && !voiceDetachedIds.has(material.id))
     const structuredVoices = await materializeStructuredCharacterVoices({
-      userId: session.user.id, projectId, projectIds: readableProjectIds, workspaceUserIds,
+      userId: session.user.id, projectId, projectIds: canvasId ? assetProjectIds : readableProjectIds, workspaceUserIds,
       images: voiceCarryingImages,
     })
     for (const voice of structuredVoices) {
@@ -821,6 +896,7 @@ async function executeToolboxGeneration(
       title: material.title?.trim() || '未命名素材',
       type: material.type,
       role: referenceRoleByMaterialId.get(material.id) || 'REF',
+      ...(type === 'video' ? { url: material.storageKey || material.resultUrl || null } : {}),
       ...(material.type === 'video' || material.type === 'audio'
         ? { durationSeconds: readMediaDurationSeconds(material.metadata) }
         : {}),
@@ -833,6 +909,9 @@ async function executeToolboxGeneration(
   const idempotencyKey = resolveIdempotencyKey(body.idempotencyKey)
   if (type === 'video' && inputMode !== 'text' && inputMode !== 'image' && inputMode !== 'firstlastframe') {
     throw new ApiError('INVALID_PARAMS', { message: '视频模式仅支持全能参考或首尾帧。' })
+  }
+  if (type === 'video' && isBopbopTarget && inputMode === 'firstlastframe') {
+    throw new ApiError('INVALID_PARAMS', { message: '当前视频模型不支持首尾帧模式。' })
   }
   if (type === 'video' && inputMode === 'firstlastframe' && referenceImages.length !== 2) {
     throw new ApiError('INVALID_PARAMS', { message: '首尾帧模式需要按顺序选择 2 张图片。' })
@@ -852,14 +931,14 @@ async function executeToolboxGeneration(
       requireKnownAudioDuration: true,
     }),
     ...(type === 'video' ? validateVideoReferenceMediaCombination(referenceSummary, {
-      allowAudioOnly: isSeedance25VideoModelKey(modelKey),
+      allowAudioOnly: videoSurfaceFlags?.supportsAudioOnlyReference === true,
     }) : []),
   ]
   if (inputErrors.length > 0) throw new ApiError('INVALID_PARAMS', { message: inputErrors[0] })
 
   const mentionNamesByMaterialId = cleanReferenceMentionNames(body.referenceMentionNames, materialIds)
   const mentionNamesFor = (material: typeof orderedMaterials[number]) => mentionNamesByMaterialId.get(material.id) || []
-  if (type === 'video') {
+  if (type === 'video' && videoReferenceSyntax !== 'wan') {
     // A dangling @ makes Seedance invent the person instead of using the reference image.
     const knownMentionNames = orderedMaterials.flatMap((material) => [...mentionNamesFor(material), material.title?.trim() || ''])
     const unknownMentions = scanPromptMentions(prompt, knownMentionNames).filter((mention) => mention.name === null)
@@ -1001,6 +1080,10 @@ async function executeToolboxGeneration(
           mode: audioRequest.mode,
           voice: audioRequest.voice,
           duration: audioRequest.durationSeconds,
+          // BILL-050: Estimate conservative maxSeconds for variable-length TTS so long scripts cannot freeze only 5s
+          ...(audioRequest.durationSeconds === null
+            ? { maxSeconds: Math.max(5, Math.ceil(audioRequest.prompt.length / 3)) }
+            : {}),
           genre: audioRequest.genre,
           sfxKind: audioRequest.sfxKind,
           referenceMaterialIds: materialIds,
@@ -1054,14 +1137,30 @@ async function executeToolboxGeneration(
     throw new ApiError('INVALID_PARAMS', { message: '图生视频至少需要 1 张参考图片。' })
   }
   if (type === 'video' && omniReferenceTaskType && omniReferenceTaskType !== 'auto') {
-    if (!isSeedance25VideoModelKey(modelKey) && !isSeedance25VideoModelKey(actualModelKey)) {
-      throw new ApiError('INVALID_PARAMS', { message: '当前视频模型不支持手动指定参考视频任务模式，请切换到 LanMiaoTV 2.5。' })
+    const supportsMode = omniReferenceTaskType === 'reference'
+      ? (videoSurfaceFlags?.supportsOmniReferenceTaskMode === true || isBopbopSeedanceVideoModelKey(actualModelKey))
+      : (videoSurfaceFlags?.supportsOmniReferenceTaskMode === true && videoSurfaceFlags.omniReferenceTaskModes.includes(omniReferenceTaskType))
+    if (!supportsMode) {
+      throw new ApiError('INVALID_PARAMS', { message: '当前视频模型不支持所选参考视频任务模式。' })
     }
     if (inputMode !== 'text') {
       throw new ApiError('INVALID_PARAMS', { message: '编辑或延长参考视频仅支持全能参考模式。' })
     }
     if ((omniReferenceTaskType === 'edit' || omniReferenceTaskType === 'extend') && referenceVideos.length === 0) {
       throw new ApiError('INVALID_PARAMS', { message: '编辑或延长参考视频模式需要至少选择 1 个参考视频。' })
+    }
+  }
+  if (type === 'video' && isBopbopSeedanceVideoModelKey(actualModelKey)) {
+    const normalizedRes = typeof options.resolution === 'string' ? options.resolution.trim().toLowerCase() : ''
+    if (omniReferenceTaskType === 'edit') {
+      if (referenceVideos.length !== 1 || referenceImages.length > 0 || referenceAudios.length > 0) {
+        throw new ApiError('INVALID_PARAMS', { message: '编辑参考视频模式仅支持 1 个参考视频，不支持图片或音频参考。' })
+      }
+      if (normalizedRes && normalizedRes !== '480p' && normalizedRes !== '720p') {
+        throw new ApiError('INVALID_PARAMS', { message: '编辑参考视频模式仅支持 480p 或 720p 分辨率。' })
+      }
+    } else if (referenceVideos.length > 0 && (normalizedRes === '1080p' || normalizedRes === '4k')) {
+      throw new ApiError('INVALID_PARAMS', { message: `当前模型在 ${options.resolution} 分辨率下不支持参考视频，请切换为 480p 或 720p。` })
     }
   }
   const runtimeSelections: Record<string, string | number | boolean> = {}
@@ -1072,20 +1171,29 @@ async function executeToolboxGeneration(
     if (typeof options.resolution === 'string') runtimeSelections.resolution = options.resolution
     if (typeof options.duration === 'number') runtimeSelections.duration = options.duration
     if (typeof options.fps === 'number') runtimeSelections.fps = options.fps
-    if (typeof options.generateAudio === 'boolean' && (options.generateAudio || declaresCapabilityField('generateAudio'))) {
-      runtimeSelections.generateAudio = options.generateAudio
+    // The canvas normalizer defaults omitted generateAudio to true. BopBop accepts
+    // reference audio above, but exposes no output-audio selection to validate.
+    if (canvasId && isBopbopTarget && !declaresCapabilityField('generateAudio')) delete options.generateAudio
+    const supportsVideoGenerateAudio = !isBopbopTarget && capabilities?.video?.supportGenerateAudio === true
+    if (typeof options.generateAudio === 'boolean') {
+      if (options.generateAudio || declaresCapabilityField('generateAudio')) {
+        runtimeSelections.generateAudio = options.generateAudio
+      }
+    } else if (supportsVideoGenerateAudio && declaresCapabilityField('generateAudio')) {
+      runtimeSelections.generateAudio = true
     }
     const generationMode = inputMode === 'firstlastframe' ? 'firstlastframe' : 'normal'
     if (generationMode === 'firstlastframe' || declaresCapabilityField('generationMode')) {
       runtimeSelections.generationMode = generationMode
     }
   }
+  let resolvedCapabilityOptions: Record<string, string | number | boolean> = {}
   try {
-    await resolveProjectModelCapabilityGenerationOptions({
+    resolvedCapabilityOptions = await resolveProjectModelCapabilityGenerationOptions({
       projectId,
       userId: session.user.id,
       modelType: type,
-      modelKey,
+      modelKey: actualModelKey,
       runtimeSelections,
     })
   } catch (error) {
@@ -1271,18 +1379,57 @@ async function executeToolboxGeneration(
         continue
       }
       await reviveFailedToolboxAsset(asset, actualModelKey)
-      const generationOptions = {
+      // BILL-046: Merge resolved capability overrides (e.g. 4K resolution, video duration/audio)
+      // into generationOptions and top-level payload so billing freeze matches worker execution.
+      const isOmniVideoTransform = type === 'video'
+        && referenceVideos.length > 0
+        && (options.omniReferenceTaskType === 'edit' || options.omniReferenceTaskType === 'extend')
+      const shouldForceAdaptiveRatio = isOmniVideoTransform && !isBopbopTarget
+      const rawOmniDuration = options.omniReferenceTaskType === 'edit' && inputVideoSeconds > 0
+        ? Math.max(Number(resolvedCapabilityOptions.duration ?? options.duration ?? 0), Math.ceil(inputVideoSeconds))
+        : undefined
+      const capabilityDurationMax = Array.isArray(capabilityFields.duration)
+        ? Math.max(4, ...capabilityFields.duration.map(Number).filter((value) => Number.isFinite(value) && value > 0))
+        : 30
+      const effectiveOmniDuration = rawOmniDuration && isBopbopTarget
+        ? Math.min(capabilityDurationMax, Math.max(4, rawOmniDuration))
+        : rawOmniDuration
+      const sanitizedOptions: Record<string, GenerationOptionValue> = {
         ...options,
-        ...(type === 'video' ? { generationMode: inputMode === 'firstlastframe' ? 'firstlastframe' : 'normal' } : {}),
+        ...resolvedCapabilityOptions,
+      }
+      if (isBopbopTarget) {
+        if (capabilities?.video?.supportGenerateAudio !== true) {
+          delete sanitizedOptions.generateAudio
+        }
+        if (
+          sanitizedOptions.omniReferenceTaskType === 'edit'
+          || (sanitizedOptions.aspectRatio === 'adaptive' && !videoSurfaceFlags?.supportsAdaptiveAspectRatio)
+        ) {
+          delete sanitizedOptions.aspectRatio
+        }
+      } else if (type === 'video' && capabilities?.video?.supportGenerateAudio === true && options.generateAudio === undefined) {
+        sanitizedOptions.generateAudio = true
+      }
+      const effectiveVideoInputMode = type === 'video' && isBopbopTarget && inputMode === 'image'
+        ? 'text'
+        : inputMode
+      const generationOptions = {
+        ...sanitizedOptions,
+        ...(type === 'video' ? { generationMode: effectiveVideoInputMode === 'firstlastframe' ? 'firstlastframe' : 'normal' } : {}),
+        ...(shouldForceAdaptiveRatio ? { aspectRatio: 'adaptive' } : {}),
+        ...(effectiveOmniDuration && effectiveOmniDuration > 0 ? { duration: effectiveOmniDuration } : {}),
       }
       const payload = {
-        ...options,
+        ...sanitizedOptions,
+        ...(shouldForceAdaptiveRatio ? { aspectRatio: 'adaptive' } : {}),
+        ...(effectiveOmniDuration && effectiveOmniDuration > 0 ? { duration: effectiveOmniDuration } : {}),
         generationOptions,
         title: assetTitle,
         ownerName: session.user.name || null,
         personalOwnerId: workspaceActor.actorId,
         prompt,
-        inputMode,
+        inputMode: effectiveVideoInputMode,
         ...(canvasProcessType ? { processType: canvasProcessType } : {}),
         ...(imageEdit ? {
           editMode: CANVAS_IMAGE_EDIT_MODE,
@@ -1291,7 +1438,7 @@ async function executeToolboxGeneration(
         } : {}),
         referenceImages: imageReferences,
         referenceVideos: videoReferences,
-        ...(referenceVideos.length > 0 ? { inputVideoSeconds } : {}),
+        ...(referenceVideos.length > 0 && inputVideoSeconds > 0 ? { inputVideoSeconds } : {}),
         referenceAudios: audioReferences,
         referenceNames,
         referenceImageNames,
@@ -1309,6 +1456,7 @@ async function executeToolboxGeneration(
         canvasId: canvasId || null,
         nodeId: outputNodeId || null,
         ...(type === 'image' ? { imageModel: modelKey } : { videoModel: modelKey }),
+        ...(videoReferenceSyntax && videoReferenceSyntax !== 'seedance' ? { referenceSyntax: videoReferenceSyntax } : {}),
         modelId: modelKey,
         count: 1,
       }

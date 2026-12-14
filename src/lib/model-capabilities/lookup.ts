@@ -114,6 +114,21 @@ function normalizeSelectionRecord(
   return { value: normalized, issues }
 }
 
+function isCapabilityOptionAllowed(
+  field: string,
+  allowedValues: readonly CapabilityOptionValue[],
+  value: CapabilityValue,
+): boolean {
+  if (allowedValues.includes(value)) return true
+  if (field === 'resolution' && typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    return allowedValues.some(
+      (allowed) => typeof allowed === 'string' && allowed.trim().toLowerCase() === normalized,
+    )
+  }
+  return false
+}
+
 export function validateCapabilitySelectionForModel(input: {
   modelKey: string
   modelType: UnifiedModelType
@@ -148,7 +163,7 @@ export function validateCapabilitySelectionForModel(input: {
     }
 
     const allowedValues = optionFields[field]
-    if (!allowedValues.includes(value)) {
+    if (!isCapabilityOptionAllowed(field, allowedValues, value)) {
       issues.push({
         code: 'CAPABILITY_VALUE_NOT_ALLOWED',
         field: `capabilities.${input.modelKey}.${field}`,
@@ -352,12 +367,15 @@ export function resolveGenerationOptionsForModel(input: {
     for (const [field, options] of Object.entries(optionFields)) {
       if (Object.prototype.hasOwnProperty.call(normalizedSelection, field)) continue
 
+      const isSupportedGenerateAudio = field === 'generateAudio'
+        && (options.includes(true) || input.capabilities.video?.supportGenerateAudio === true)
+
       const missingFieldIssue = precheckIssues.find(
         (issue) =>
           issue.code === 'CAPABILITY_REQUIRED'
           && issue.field === `capabilities.${input.modelKey}.${field}`,
       )
-      if (!missingFieldIssue) continue
+      if (!missingFieldIssue && !isSupportedGenerateAudio) continue
 
       const defaultValue = pickDefaultCapabilityOption(field, options)
       if (defaultValue === undefined) continue
@@ -388,6 +406,14 @@ export function resolveGenerationOptionsForModel(input: {
     if (value !== undefined) {
       options[field] = value
     }
+  }
+  if (
+    input.modelType === 'video'
+    && input.capabilities.video?.supportGenerateAudio === true
+    && options.generateAudio === undefined
+    && normalizedSelection.generateAudio === undefined
+  ) {
+    options.generateAudio = true
   }
 
   return { options, issues: [] }

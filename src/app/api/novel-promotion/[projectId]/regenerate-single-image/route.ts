@@ -12,6 +12,8 @@ import {
   hasLocationImageOutput
 } from '@/lib/task/has-output'
 import { prisma } from '@/lib/prisma'
+import { PRIMARY_APPEARANCE_INDEX } from '@/lib/constants'
+import { decodeImageUrlsFromDb } from '@/lib/contracts/image-urls-contract'
 
 function toNumber(value: unknown) {
   const parsed = Number(value)
@@ -65,6 +67,32 @@ export const POST = apiHandler(async (
         throw new ApiError('NOT_FOUND')
       }
       targetId = appearance.id
+      // Enforce base-before-variant rule: secondary character variants require the primary appearance image first.
+      const appearanceMeta = await prisma.characterAppearance.findUnique({
+        where: { id: appearance.id },
+        select: { appearanceIndex: true, characterId: true },
+      })
+      if (appearanceMeta && appearanceMeta.appearanceIndex > PRIMARY_APPEARANCE_INDEX) {
+        const primaryAppearance = await prisma.characterAppearance.findFirst({
+          where: {
+            characterId: appearanceMeta.characterId,
+            appearanceIndex: PRIMARY_APPEARANCE_INDEX,
+          },
+          select: { imageUrl: true, imageUrls: true },
+        })
+        const primaryUrls = typeof primaryAppearance?.imageUrls === 'string' && primaryAppearance.imageUrls.trim()
+          ? decodeImageUrlsFromDb(primaryAppearance.imageUrls, 'characterAppearance.imageUrls')
+          : []
+        const hasPrimaryImage = Boolean(
+          primaryAppearance?.imageUrl?.trim()
+          || primaryUrls.some((url) => typeof url === 'string' && url.trim().length > 0),
+        )
+        if (!hasPrimaryImage) {
+          throw new ApiError('INVALID_PARAMS', {
+            message: '请先生成该角色的主体形象图，再基于主图生成变体图（以保证同一角色人脸一致）。',
+          })
+        }
+      }
     } else {
       const character = await prisma.novelPromotionCharacter.findFirst({
         where: {
@@ -112,12 +140,25 @@ export const POST = apiHandler(async (
   const imageModel = type === 'character'
     ? projectModelConfig.characterModel
     : projectModelConfig.locationModel
+  const {
+    candidateCount: _ignoredCandidateCount,
+    count: _ignoredCount,
+    imageModel: _ignoredImageModel,
+    modelId: _ignoredModelId,
+    model: _ignoredModel,
+    resolution: _ignoredResolution,
+    generationOptions: _ignoredGenerationOptions,
+    billingInfo: _ignoredBillingInfo,
+    ...safeBody
+  } = body
   const basePayload = {
-    ...body,
+    ...safeBody,
     type,
     id,
     ...(appearanceId ? { appearanceId: targetId } : {}),
     imageIndex: parsedImageIndex,
+    // BILL-038: Single-image regeneration strictly generates and bills 1 image
+    count: 1,
   }
 
   let billingPayload: Record<string, unknown>

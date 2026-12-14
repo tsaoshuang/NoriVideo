@@ -23,6 +23,7 @@ export interface StoryRunSnapshot {
   trail: StoryTrailStep[]
   purchases?: Record<string, number>
   personality?: StoryPersonalityCounts
+  pending?: { nodeId: string; label: string }
 }
 
 /**
@@ -35,6 +36,7 @@ export function snapshotRun(run: StoryRun): StoryRunSnapshot | null {
   if (stop.kind !== 'scene' && stop.kind !== 'choice' && stop.kind !== 'interaction') return null
   const purchases = run.purchases && Object.keys(run.purchases).length ? { purchases: { ...run.purchases } } : {}
   const personality = run.personality && Object.keys(run.personality).length ? { personality: { ...run.personality } } : {}
+  const pending = run.pending ? { pending: { nodeId: run.pending.nodeId, label: run.pending.label } } : {}
   return {
     v: 1,
     mode: run.mode,
@@ -44,6 +46,7 @@ export function snapshotRun(run: StoryRun): StoryRunSnapshot | null {
     trail: run.trail.slice(-SNAPSHOT_TRAIL_STEPS).map((step) => ({ ...step })),
     ...purchases,
     ...personality,
+    ...pending,
   }
 }
 
@@ -82,6 +85,12 @@ export function readSnapshot(raw: unknown): StoryRunSnapshot | null {
   }
   const purchases = readCounts(raw.purchases)
   const personality = readCounts(raw.personality, (key) => STORY_PERSONALITY_TAGS.includes(key as (typeof STORY_PERSONALITY_TAGS)[number]))
+  const pending = isRecord(raw.pending) && nonEmpty(raw.pending.nodeId)
+    ? {
+        nodeId: raw.pending.nodeId,
+        label: typeof raw.pending.label === 'string' ? raw.pending.label.slice(0, SNAPSHOT_TITLE_MAX) : '',
+      }
+    : undefined
   return {
     v: 1,
     mode: raw.mode,
@@ -91,6 +100,7 @@ export function readSnapshot(raw: unknown): StoryRunSnapshot | null {
     trail: (Array.isArray(raw.trail) ? raw.trail : []).flatMap(readTrailStep).slice(-SNAPSHOT_TRAIL_STEPS),
     ...(purchases ? { purchases } : {}),
     ...(personality ? { personality: personality as StoryPersonalityCounts } : {}),
+    ...(pending ? { pending } : {}),
   }
 }
 
@@ -110,6 +120,9 @@ export function restoreRun(program: StoryProgram, snapshot: StoryRunSnapshot, op
   else if (node.kind === 'interaction') stop = { kind: 'interaction', projectId: chapter.projectId, node }
   else return null
   const vars = initialVariables(program.variables, { ...snapshot.vars, ...carriedPermanent(program.variables, options.permanent) })
+  const pendingTarget = snapshot.pending && chapter.nodes.some((item) => item.id === snapshot.pending!.nodeId)
+    ? { nodeId: snapshot.pending.nodeId, label: snapshot.pending.label }
+    : undefined
   return {
     mode: snapshot.mode,
     vars,
@@ -117,6 +130,7 @@ export function restoreRun(program: StoryProgram, snapshot: StoryRunSnapshot, op
     trail: snapshot.trail.map((step) => ({ ...step })),
     ...(snapshot.purchases ? { purchases: { ...snapshot.purchases } } : {}),
     ...(snapshot.personality ? { personality: { ...snapshot.personality } } : {}),
+    ...(pendingTarget ? { pending: pendingTarget } : {}),
   }
 }
 

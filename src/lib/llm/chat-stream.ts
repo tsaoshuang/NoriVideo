@@ -11,6 +11,7 @@ import {
   recordCompletionUsage,
   recordFailedCompletionUsage,
   resolveLlmRuntimeModel,
+  resolveLlmUsageActorId,
 } from './runtime-shared'
 
 export async function chatCompletionStream(
@@ -32,6 +33,7 @@ export async function chatCompletionStream(
   const provider = selection.provider
   const providerKey = getProviderKey(provider).toLowerCase()
   const projectId = options.projectId?.trim() || undefined
+  const usageUserId = resolveLlmUsageActorId(userId, options.actorId)
   const startedAt = Date.now()
   try {
     if (providerKey !== 'openlux') {
@@ -42,24 +44,30 @@ export async function chatCompletionStream(
     }
     await getProviderConfig(userId, provider, selection.modelId)
     logLlmRawInput({
-      userId, projectId, provider: providerKey, modelId: selection.modelId,
+      userId: usageUserId, projectId, provider: providerKey, modelId: selection.modelId,
       modelKey: selection.modelKey, stream: true, reasoning: options.reasoning ?? true,
       reasoningEffort: options.reasoningEffort || 'high', temperature: options.temperature ?? 0.7,
       action: options.action, messages,
     })
     emitStreamStage(callbacks, streamStep, 'streaming', 'openlux')
     const completion = await runOpenAICompatChatCompletionStream({
-      userId, providerId: provider, modelId: selection.modelId, messages,
+      userId,
+      providerId: provider,
+      modelId: selection.modelId,
+      messages,
       temperature: options.temperature ?? 0.7,
+      ...(typeof options.maxTokens === 'number' && options.maxTokens > 0 ? { maxTokens: options.maxTokens } : {}),
+      ...(options.reasoning !== undefined ? { reasoning: options.reasoning } : {}),
+      ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
     }, callbacks, streamStep)
     const parts = getCompletionParts(completion)
     logLlmRawOutput({
-      userId, projectId, provider: providerKey, modelId: selection.modelId,
+      userId: usageUserId, projectId, provider: providerKey, modelId: selection.modelId,
       modelKey: selection.modelKey, stream: true, action: options.action,
       text: parts.text, reasoning: parts.reasoning, usage: completionUsageSummary(completion),
     })
     recordCompletionUsage(selection.modelKey, completion, {
-      userId, provider, modelKey: selection.modelKey, projectId,
+      userId: usageUserId, provider, modelKey: selection.modelKey, projectId,
       operation: options.action || 'chat-completion-stream', latencyMs: Date.now() - startedAt,
     })
     emitStreamStage(callbacks, streamStep, 'completed', 'openlux')
@@ -67,7 +75,7 @@ export async function chatCompletionStream(
     return completion
   } catch (error) {
     recordFailedCompletionUsage({
-      userId, provider, modelKey: selection.modelKey, projectId,
+      userId: usageUserId, provider, modelKey: selection.modelKey, projectId,
       operation: options.action || 'chat-completion-stream', latencyMs: Date.now() - startedAt,
       errorCode: error instanceof Error ? error.name : 'LLM_STREAM_FAILED',
     })

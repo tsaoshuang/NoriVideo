@@ -18,15 +18,23 @@
  * - `advanceBatchRun`: supports both `gated` and `auto` execution with `hasPendingAsyncTasks`
  */
 
+import { randomUUID } from 'node:crypto'
 import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { ApiError } from '@/lib/api-errors'
+import { getAccountActorContext, withTaskQuotaContext } from '@/lib/account/request-context'
+import * as configService from '@/lib/config-service'
+import { DEFAULT_ANALYSIS_WORKFLOW_CONCURRENCY } from '@/lib/workflow-concurrency'
+import { withUserConcurrencyGate } from '@/lib/workers/user-concurrency-gate'
+import { BillingOperationError, InsufficientBalanceError } from '@/lib/billing/errors'
+import { withTextBilling } from '@/lib/billing/service'
 import { resolveModelSelection } from '@/lib/api-config'
 import { getCompletionContent } from '@/lib/llm-client'
 import { runModelGatewayTextCompletion } from '@/lib/model-gateway/llm'
 import { safeParseJsonObject } from '@/lib/json-repair'
 import { withInternalLLMStreamCallbacks } from '@/lib/llm-observe/internal-stream-context'
-import { NORI_DEFAULT_MODEL_KEYS } from '@/lib/nori-model-catalog'
+import { NORI_DEFAULT_MODEL_KEYS, resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
+import { isTeamModelKey } from '@/lib/platform-services/team-model-mappings-contract'
 import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
 import {
   listSelectableModelsForViewer,
@@ -44,18 +52,35 @@ import {
   type CanvasReferenceMediaSummary,
 } from '@/lib/canvas/generation-input-schema'
 import {
+  isBopbopModelKey,
+  isBopbopSeedanceVideoModelKey,
+  resolveVideoModelSurfaceFlags,
+} from '@/lib/canvas/generator-options'
+import {
   frameosAssetAliasesFromMetadata,
   frameosAssetCategoryFromMetadata,
   normalizeFrameosAssetCategory,
 } from '@/lib/frameos/material-category'
 import { characterVoiceMaterialId } from '@/lib/frameos/character-voice-reference'
 import { ensureFrameosReferenceMediaDurations } from '@/lib/frameos/reference-media-duration'
-import { understandStorageVideoWithSkill } from '@/lib/volcengine/video-understanding'
-import { understandStorageVideoWithGemini } from '@/lib/providers/openlux/video-understanding'
+import {
+  createBarePromptNameMatcher,
+  findQuotedDialogueRanges,
+  isInsideQuotedDialogue,
+  scanPromptMentions,
+} from '@/lib/prompt-mentions'
+import {
+  compileWorkflowVideoPrompt,
+  resolveVideoReferenceSyntax,
+  type SeedanceMentionReference,
+  type SeedancePromptAssetKind,
+} from '@/lib/novel-promotion/seedance-prompt-assets'
+import { resolveWanPromptExtend } from '@/lib/video/wan-prompt-extend'
 import { submitTask } from '@/lib/task/submitter'
 import { TASK_STATUS, TASK_TYPE } from '@/lib/task/types'
 import { workspaceUserWhere } from '@/lib/collaboration/access'
 import {
+  clampImageAspectRatioForCapabilities,
   getWorkflowSkillById,
   mapBatchItemRow,
   mapBatchRunRow,
@@ -70,26 +95,45 @@ import {
 } from './item-store'
 import {
   assertNormalizedWorkflowArtifact,
+  assertStoryboardCoverage,
   assertStrictWorkflowArtifact,
   buildQcCorrectionPrompt,
   evaluateWorkflowQuality,
+  normalizeWorkflowQcReport,
+  WORKFLOW_LONG_VIDEO_STAGE_TIMEOUT_MS,
   WORKFLOW_STAGE_TIMEOUT_MS,
   WORKFLOW_MAX_SHOTS,
 } from './quality'
+import { analyzeStorageVideoForStage1 } from './long-video-understanding'
+import { resolveEffectiveWorkflowVisualStyle } from './visual-styles'
 import {
+  DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC,
+  DEFAULT_WORKFLOW_MODEL_CONFIG,
+  LOCATION_REVERSE_ANGLE_PROMPT,
   WORKFLOW_STAGES,
   WORKFLOW_STAGE_META,
+  WORKFLOW_TARGET_DURATION_MAX_SEC,
+  WORKFLOW_TARGET_DURATION_MIN_SEC,
   buildOriginalScriptFromPastedText,
   clampImagePrompt,
+  formatBeatDialogueForScript,
+  formatRewrittenScriptSegments,
   getNextWorkflowStage,
   getStageIndex,
   hasBatchRunPendingAsyncTasks,
+  isNamedCharacterSpeaker,
   isWorkflowStage,
   normalizeBatchItemInputPayload,
+  normalizeScriptDialogueLines,
+  normalizeImageAspectRatio,
   normalizeVideoAspectRatio,
+  resolveStage2TargetDuration,
   normalizeVideoInputMode,
   normalizeVideoUnderstandingModel,
   reconcileShotAssetMentions,
+  stageUsesWorkflowSkill,
+  stripAssetMentionsInDialogue,
+  syncBeatDialogueFields,
   type AdvanceBatchRunResult,
   type AssetExtractionStageParams,
   type AssetsArtifact,
@@ -99,9 +143,12 @@ import {
   type BatchRunDTO,
   type BatchRunMode,
   type BatchStageState,
+  type WorkflowStageUsage,
+  type ImageAspectRatio,
   type ImageQualityLevel,
   type OriginalScriptArtifact,
   type OriginalScriptBeat,
+  type OriginalScriptChapter,
   type RewrittenScriptArtifact,
   type RewrittenScriptScene,
   type RunStageSkillTrialResult,
@@ -133,6 +180,7 @@ import {
   type WorkflowStage,
   type WorkflowTemplateStageConfig,
 } from './types'
+import { addUsage, buildStageCostPatch } from './cost-estimate'
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -159,20 +207,51 @@ function toJsonInput(value: unknown): Prisma.InputJsonValue {
   return JSON.parse(JSON.stringify(value ?? {})) as Prisma.InputJsonValue
 }
 
-function buildSystemPromptWithExamples(skill: WorkflowSkillDTO): string {
-  if (!skill.fewShotExamples || skill.fewShotExamples.length === 0) {
-    return skill.systemPrompt
+function mergeOptionalRecord<T extends Record<string, unknown>>(
+  base: T | null | undefined,
+  patch: T | null | undefined,
+): T | null {
+  if (patch === null) return null
+  if (!patch) return base ?? null
+  const merged: Record<string, unknown> = { ...(base || {}) }
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null || value === undefined) {
+      delete merged[key]
+    } else {
+      merged[key] = value
+    }
   }
-  const examplesBlock = skill.fewShotExamples
-    .map((ex, idx) => `### 示例 ${idx + 1}：${ex.title}\n输入：${ex.input}\n输出：\n${ex.output}`)
-    .join('\n\n')
-  return `${skill.systemPrompt}\n\n---\n参考高质量范例：\n${examplesBlock}`
+  return Object.keys(merged).length > 0 ? (merged as T) : null
+}
+
+function buildSystemPromptWithExamples(
+  skill: Pick<WorkflowSkillDTO, 'systemPrompt' | 'fewShotExamples'> & { qcRules?: WorkflowSkillDTO['qcRules'] },
+): string {
+  const sections: string[] = [skill.systemPrompt]
+  const checklist = Array.isArray(skill.qcRules?.checklist)
+    ? skill.qcRules.checklist.map((entry) => cleanText(entry)).filter(Boolean)
+    : []
+  if (checklist.length > 0) {
+    sections.push(`---\n质量自查清单（请在输出前逐项确认）：\n${checklist.map((item, idx) => `${idx + 1}. ${item}`).join('\n')}`)
+  }
+  if (skill.fewShotExamples && skill.fewShotExamples.length > 0) {
+    const examplesBlock = skill.fewShotExamples
+      .map((ex, idx) => `### 示例 ${idx + 1}：${ex.title}\n输入：${ex.input}\n输出：\n${ex.output}`)
+      .join('\n\n')
+    sections.push(`---\n参考高质量范例：\n${examplesBlock}`)
+  }
+  return sections.join('\n\n')
 }
 
 const ASSET_IMAGE_PROMPT_MAX_CHARS = 900
 const MEDIA_SUBMIT_CONCURRENCY = 4
+export const STAGE4_PARALLEL_CHUNK_CONCURRENCY = 8
 
-async function mapWithConcurrency<T, R>(values: readonly T[], worker: (value: T) => Promise<R>): Promise<R[]> {
+async function mapWithConcurrency<T, R>(
+  values: readonly T[],
+  worker: (value: T) => Promise<R>,
+  concurrency = MEDIA_SUBMIT_CONCURRENCY,
+): Promise<R[]> {
   const results = new Array<R>(values.length)
   let cursor = 0
   async function consume(): Promise<void> {
@@ -181,11 +260,13 @@ async function mapWithConcurrency<T, R>(values: readonly T[], worker: (value: T)
       results[index] = await worker(values[index])
     }
   }
-  await Promise.all(Array.from({ length: Math.min(MEDIA_SUBMIT_CONCURRENCY, values.length) }, consume))
+  const limit = Math.max(1, Math.min(concurrency, values.length))
+  await Promise.all(Array.from({ length: limit }, consume))
   return results
 }
 
-function mergeSkillWithDraftPatch(  baseSkill: WorkflowSkillDTO,
+function mergeSkillWithDraftPatch(
+  baseSkill: WorkflowSkillDTO,
   patch?: StageSkillDraftPatch | null,
 ): WorkflowSkillDTO {
   if (!patch) return baseSkill
@@ -196,9 +277,11 @@ function mergeSkillWithDraftPatch(  baseSkill: WorkflowSkillDTO,
       ? patch.systemPrompt.trim()
       : baseSkill.systemPrompt,
     fewShotExamples: Array.isArray(patch.fewShotExamples) ? patch.fewShotExamples : baseSkill.fewShotExamples,
-    qcRules: patch.qcRules !== undefined ? patch.qcRules : baseSkill.qcRules,
+    qcRules: patch.qcRules !== undefined
+      ? mergeOptionalRecord(baseSkill.qcRules as Record<string, unknown> | null, patch.qcRules as Record<string, unknown> | null) as WorkflowSkillQcRules | null
+      : baseSkill.qcRules,
     modelPreferences: patch.modelPreferences !== undefined
-      ? { ...(baseSkill.modelPreferences || {}), ...(patch.modelPreferences || {}) }
+      ? mergeOptionalRecord(baseSkill.modelPreferences as Record<string, unknown> | null, patch.modelPreferences as Record<string, unknown> | null) as WorkflowSkillModelPreferences | null
       : baseSkill.modelPreferences,
   }
 }
@@ -206,6 +289,55 @@ function mergeSkillWithDraftPatch(  baseSkill: WorkflowSkillDTO,
 // ============================================================
 // Viewer-Validated Model & Capability Helpers (exported for tests)
 // ============================================================
+
+function resolvePlatformDefaultForExecutor(
+  platformConfig: ReturnType<typeof getPlatformServiceConfigResponse>,
+  type: 'llm' | 'image' | 'video',
+  viewer: ModelViewerContext,
+): string | undefined {
+  const routes = Array.isArray(platformConfig?.catalogRoutes) ? platformConfig.catalogRoutes : []
+  const explicitDefault = routes.find((route) => route.type === type && route.isDefault === true && route.enabled)
+  if (explicitDefault) {
+    const checked = resolveModelKeyForViewer(platformConfig, explicitDefault.key, type, viewer)
+    if (checked.allowed) return checked.modelKey
+  }
+  const selectable = listSelectableModelsForViewer(platformConfig, type, viewer)
+  return selectable[0]?.modelKey || undefined
+}
+
+export function resolveStageVideoModelPriority(input: {
+  overrideModelKey?: string | null
+  stageModelKey?: string | null
+  userSelectedVideoModelKey?: string | null
+  platformDefaultVideoModelKey?: string | null
+  skillVideoModelKey?: string | null
+}): { requestedModelKey: string | undefined; explicitRequested: boolean } {
+  const overrideKey = cleanText(input.overrideModelKey)
+  const stageKey = cleanText(input.stageModelKey)
+  const userKey = cleanText(input.userSelectedVideoModelKey)
+  const platformKey = cleanText(input.platformDefaultVideoModelKey)
+  const skillKey = cleanText(input.skillVideoModelKey)
+  return {
+    requestedModelKey: overrideKey || stageKey || userKey || platformKey || skillKey || undefined,
+    explicitRequested: Boolean(overrideKey || stageKey),
+  }
+}
+
+export function resolveStageLlmModelPriority(input: {
+  stageModelOverride?: string | null
+  userSelectedTextModelKey?: string | null
+  platformDefaultLlmModelKey?: string | null
+  skillLlmModelKey?: string | null
+}): { requestedModelKey: string | undefined; explicitRequested: boolean } {
+  const stageKey = cleanText(input.stageModelOverride)
+  const userKey = cleanText(input.userSelectedTextModelKey)
+  const platformKey = cleanText(input.platformDefaultLlmModelKey)
+  const skillKey = cleanText(input.skillLlmModelKey)
+  return {
+    requestedModelKey: stageKey || userKey || platformKey || skillKey || undefined,
+    explicitRequested: Boolean(stageKey),
+  }
+}
 
 async function resolveValidatedModelForStage(params: {
   workspaceOwnerId: string
@@ -221,7 +353,8 @@ async function resolveValidatedModelForStage(params: {
     workspaceOwnerId: params.workspaceOwnerId,
   }
   const typeLabel = params.type === 'llm' ? '文本' : params.type === 'image' ? '图片' : '视频'
-  const fallbackDefault = NORI_DEFAULT_MODEL_KEYS[params.type]
+  const fallbackDefault = resolvePlatformDefaultForExecutor(platformConfig, params.type, viewer)
+    || NORI_DEFAULT_MODEL_KEYS[params.type]
   const candidate = cleanText(params.requestedModelKey) || fallbackDefault
 
   let chosenModelKey = candidate
@@ -258,8 +391,35 @@ async function resolveValidatedModelForStage(params: {
   }
 }
 
+function resolveEffectiveRuntimeVideoModelKey(
+  resolved: { modelKey: string; runtimeModelKey?: string | null; actualModelKey?: string | null },
+  viewer?: ModelViewerContext,
+): string {
+  const actual = cleanText(resolved.actualModelKey)
+  const runtime = cleanText(resolved.runtimeModelKey)
+  const raw = cleanText(resolved.modelKey)
+  if (actual) {
+    const resolvedActual = cleanText(resolveRuntimeModelKey(actual, viewer))
+    if (resolvedActual && !isTeamModelKey(resolvedActual)) return resolvedActual
+    if (!isTeamModelKey(actual)) return actual
+  }
+  if (runtime) {
+    const resolvedRuntime = cleanText(resolveRuntimeModelKey(runtime, viewer))
+    if (resolvedRuntime && !isTeamModelKey(resolvedRuntime)) return resolvedRuntime
+    if (!isTeamModelKey(runtime)) return runtime
+  }
+  if (raw) {
+    const resolvedRaw = cleanText(resolveRuntimeModelKey(raw, viewer))
+    if (resolvedRaw && !isTeamModelKey(resolvedRaw)) return resolvedRaw
+  }
+  return runtime || actual || raw
+}
+
 export interface VideoCapabilitiesSummary {
   supportsFirstLastFrame: boolean
+  supportsFirstFrame: boolean
+  supportsAdaptiveAspectRatio: boolean
+  aspectRatioOptions: string[]
   durationRange: { min: number; max: number; allowed: number[] }
   resolutionOptions: string[]
   supportsGenerateAudio: boolean
@@ -269,9 +429,11 @@ export interface VideoCapabilitiesSummary {
 }
 
 export function resolveVideoCapabilitiesSummary(actualVideoModelKey: string): VideoCapabilitiesSummary {
-  const capabilities = resolveBuiltinCapabilitiesByModelKey('video', actualVideoModelKey)
+  const runtimeKey = resolveRuntimeModelKey(actualVideoModelKey) || actualVideoModelKey
+  const capabilities = resolveBuiltinCapabilitiesByModelKey('video', runtimeKey)
   const fields = getCapabilityOptionFields('video', capabilities)
   const inputSchema = resolveCanvasGenerationInputSchema('video', capabilities)
+  const surfaceFlags = resolveVideoModelSurfaceFlags(runtimeKey)
 
   const durationNums = Array.isArray(fields.duration)
     ? fields.duration
@@ -283,6 +445,12 @@ export function resolveVideoCapabilitiesSummary(actualVideoModelKey: string): Vi
   const resolutionOptions = Array.isArray(fields.resolution)
     ? fields.resolution.filter((v): v is string => typeof v === 'string')
     : ['480p', '720p', '1080p']
+  const rawAspectRatios = Array.isArray(fields.aspectRatio)
+    ? fields.aspectRatio.filter((v): v is string => typeof v === 'string')
+    : []
+  const aspectRatioOptions = surfaceFlags.supportsAdaptiveAspectRatio
+    ? rawAspectRatios
+    : rawAspectRatios.filter((v) => v !== 'adaptive')
 
   const generationModes = Array.isArray(fields.generationMode)
     ? fields.generationMode.filter((v): v is string => typeof v === 'string')
@@ -291,13 +459,17 @@ export function resolveVideoCapabilitiesSummary(actualVideoModelKey: string): Vi
     capabilities?.video?.firstlastframe === true
     && (!generationModes || generationModes.includes('firstlastframe'))
 
-  const supportsGenerateAudio = capabilities?.video?.supportGenerateAudio !== false
+  const isBopbop = isBopbopModelKey(runtimeKey) || isBopbopModelKey(actualVideoModelKey)
+  const supportsGenerateAudio = !isBopbop && capabilities?.video?.supportGenerateAudio !== false
 
   return {
     supportsFirstLastFrame,
+    supportsFirstFrame: surfaceFlags.supportsFirstFrame,
+    supportsAdaptiveAspectRatio: surfaceFlags.supportsAdaptiveAspectRatio,
+    aspectRatioOptions,
     durationRange: {
       min: allowed[0] ?? 4,
-      max: allowed[allowed.length - 1] ?? 15,
+      max: allowed[allowed.length - 1] ?? DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC,
       allowed,
     },
     resolutionOptions,
@@ -309,7 +481,7 @@ export function resolveVideoCapabilitiesSummary(actualVideoModelKey: string): Vi
 }
 
 export function pickClosestAllowedDuration(desired: number, allowed: readonly number[]): number {
-  if (allowed.length === 0) return Math.max(4, Math.min(15, Math.round(desired || 5)))
+  if (allowed.length === 0) return Math.max(4, Math.min(DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC, Math.round(desired || 5)))
   const target = Number.isFinite(desired) ? desired : 5
   let best = allowed[0]
   let bestDiff = Math.abs(best - target)
@@ -328,26 +500,19 @@ export function pickClosestAllowedDuration(desired: number, allowed: readonly nu
  * (e.g. OpenLux pixel sizes `1024x1536`/`1536x1024`/`1024x1024` vs Huimengi `1K`/`2K`).
  */
 export function resolveImageGenerationOptionsForCapabilities(params: {
+  modelKey?: string
   capabilities?: ModelCapabilities
   preferredResolution?: string | null
   preferredQuality?: ImageQualityLevel | null
-  aspectRatio: VideoAspectRatio
-}): { aspectRatio: VideoAspectRatio; resolution?: string; quality?: ImageQualityLevel } {
+  aspectRatio: Exclude<ImageAspectRatio, 'auto'> | VideoAspectRatio
+}): { aspectRatio: Exclude<ImageAspectRatio, 'auto'>; resolution?: string; quality?: ImageQualityLevel } {
   const fields = getCapabilityOptionFields('image', params.capabilities)
-  const allowedAspectRatios = Array.isArray(fields.aspectRatio)
-    ? fields.aspectRatio.filter((v): v is string => typeof v === 'string')
-    : []
-  // Never pass video-only 'adaptive' to an image model; fall back cleanly to '16:9' (or first supported image ratio).
-  let resolvedAspectRatio: VideoAspectRatio =
-    params.aspectRatio === 'adaptive' ? '16:9' : params.aspectRatio
-  if (allowedAspectRatios.length > 0 && !allowedAspectRatios.includes(resolvedAspectRatio)) {
-    if (resolvedAspectRatio === '21:9' && allowedAspectRatios.includes('16:9')) {
-      resolvedAspectRatio = '16:9'
-    } else {
-      const firstAllowed = normalizeVideoAspectRatio(allowedAspectRatios[0], '16:9')
-      resolvedAspectRatio = firstAllowed === 'adaptive' ? '16:9' : firstAllowed
-    }
-  }
+  // Never pass video-only 'adaptive' or unsupported image ratios (e.g. 21:9 on GPT Image) to the provider.
+  const resolvedAspectRatio = clampImageAspectRatioForCapabilities({
+    modelKey: params.modelKey,
+    capabilities: params.capabilities,
+    aspectRatio: params.aspectRatio,
+  })
 
   const allowedResolutions = Array.isArray(fields.resolution)
     ? fields.resolution.filter((v): v is string => typeof v === 'string')
@@ -372,9 +537,12 @@ export function resolveImageGenerationOptionsForCapabilities(params: {
       const landscapeCandidates = ['1536x1024', '2048x1152', '1280x720', '3840x2160', 'auto']
       const squareCandidates = ['1024x1024', '2048x2048', 'auto']
       const candidates =
-        resolvedAspectRatio === '9:16' || resolvedAspectRatio === '3:4'
+        resolvedAspectRatio === '9:16' || resolvedAspectRatio === '3:4' || resolvedAspectRatio === '2:3'
           ? portraitCandidates
-          : resolvedAspectRatio === '16:9' || resolvedAspectRatio === '4:3' || resolvedAspectRatio === '21:9'
+          : resolvedAspectRatio === '16:9'
+            || resolvedAspectRatio === '4:3'
+            || resolvedAspectRatio === '21:9'
+            || resolvedAspectRatio === '3:2'
             ? landscapeCandidates
             : squareCandidates
       resolvedResolution =
@@ -414,20 +582,22 @@ export function resolveImageGenerationOptionsForCapabilities(params: {
 export function resolveShotVideoInputMode(params: {
   requested: VideoInputMode
   supportsFirstLastFrame: boolean
+  supportsFirstFrame?: boolean
   imageCount: number
   videoCount: number
   audioCount: number
 }): VideoInputMode {
+  const allowsFirstFrame = params.supportsFirstFrame !== false
   // First/last frame strictly requires model support, exactly 2 images, and 0 videos/audios
   if (params.requested === 'firstlastframe') {
     if (params.supportsFirstLastFrame && params.imageCount === 2 && params.videoCount === 0 && params.audioCount === 0) {
       return 'firstlastframe'
     }
-    return params.imageCount === 1 && params.videoCount === 0 && params.audioCount === 0 ? 'image' : 'text'
+    return allowsFirstFrame && params.imageCount === 1 && params.videoCount === 0 && params.audioCount === 0 ? 'image' : 'text'
   }
   // Single-image I2V forbids videos/audios and multiple images (multi-asset @mention needs 'text' omni-reference)
   if (params.requested === 'image') {
-    if (params.imageCount === 1 && params.videoCount === 0 && params.audioCount === 0) {
+    if (allowsFirstFrame && params.imageCount === 1 && params.videoCount === 0 && params.audioCount === 0) {
       return 'image'
     }
     return 'text'
@@ -446,7 +616,105 @@ function modelUnavailableError(modelKey: string, error: unknown): ApiError {
   })
 }
 
-async function callWorkflowLlmJson(params: {
+function isBillingPassthroughError(error: unknown): boolean {
+  if (error instanceof InsufficientBalanceError || error instanceof BillingOperationError) {
+    return true
+  }
+  if (error instanceof ApiError && (error.code === 'INSUFFICIENT_BALANCE' || error.code === 'DAILY_LIMIT_EXCEEDED')) {
+    return true
+  }
+  return false
+}
+
+function hasReasoningContentInCompletion(completion: unknown): boolean {
+  const msg = (completion as {
+    choices?: Array<{
+      message?: {
+        content?: unknown
+        reasoning_content?: unknown
+        reasoning?: unknown
+        thinking?: unknown
+      }
+    }>
+  } | null)?.choices?.[0]?.message
+  if (!msg) return false
+  if (typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim().length > 0) return true
+  if (typeof msg.reasoning === 'string' && msg.reasoning.trim().length > 0) return true
+  if (typeof msg.thinking === 'string' && msg.thinking.trim().length > 0) return true
+  if (typeof msg.content === 'string' && /<(?:think|thinking)\b/i.test(msg.content)) return true
+  if (Array.isArray(msg.content)) {
+    return msg.content.some((part) => {
+      if (!part || typeof part !== 'object') return false
+      const obj = part as Record<string, unknown>
+      const kind = typeof obj.type === 'string' ? obj.type.toLowerCase() : ''
+      const val = typeof obj.text === 'string' ? obj.text : (typeof obj.content === 'string' ? obj.content : '')
+      return (kind.includes('reason') || kind.includes('think')) && val.trim().length > 0
+    })
+  }
+  return false
+}
+
+async function resolveWorkflowAnalysisConcurrency(userId: string): Promise<number> {
+  try {
+    const getPolicy = (configService as unknown as Record<string, unknown>).getUserConcurrencyPolicy
+    if (typeof getPolicy === 'function') {
+      const policy = await (getPolicy as typeof configService.getUserConcurrencyPolicy)(userId)
+      if (typeof policy?.analysis === 'number' && Number.isFinite(policy.analysis)) {
+        return policy.analysis
+      }
+    }
+  } catch (error) {
+    const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST)
+    const message = error instanceof Error ? error.message : String(error)
+    const name = error instanceof Error ? error.name : ''
+    if (
+      isTestEnv
+      && (
+        name.includes('PrismaClient')
+        || /Can't reach database server|ECONNREFUSED|No "getUserConcurrencyPolicy" export/i.test(message)
+      )
+    ) {
+      return DEFAULT_ANALYSIS_WORKFLOW_CONCURRENCY
+    }
+    throw error
+  }
+  return DEFAULT_ANALYSIS_WORKFLOW_CONCURRENCY
+}
+
+async function submitTaskForWorkflowActor(params: {
+  workspaceOwnerId: string
+  actorId: string
+  submitParams: Omit<Parameters<typeof submitTask>[0], 'userId' | 'payload'> & {
+    payload: Record<string, unknown>
+  }
+}) {
+  const isSubaccountActor = Boolean(params.actorId && params.actorId !== params.workspaceOwnerId)
+  const existingMeta = asRecord(params.submitParams.payload.meta)
+  const payload = isSubaccountActor
+    ? {
+        ...params.submitParams.payload,
+        meta: {
+          ...existingMeta,
+          quotaUserId: params.actorId,
+        },
+      }
+    : params.submitParams.payload
+  const invokeSubmit = () => submitTask({
+    ...params.submitParams,
+    userId: params.workspaceOwnerId,
+    payload,
+  })
+  if (!isSubaccountActor) {
+    return await invokeSubmit()
+  }
+  return await withTaskQuotaContext(
+    params.workspaceOwnerId,
+    { meta: { quotaUserId: params.actorId } },
+    invokeSubmit,
+  )
+}
+
+export async function callWorkflowLlmJson(params: {
   workspaceOwnerId: string
   actorId: string
   projectId: string
@@ -456,9 +724,19 @@ async function callWorkflowLlmJson(params: {
   temperature?: number
   systemPrompt: string
   userPrompt: string
+  /** Used only for pre-freeze billing estimation; upstream LLM output is intentionally uncapped. */
   maxTokens?: number
-}): Promise<{ json: Record<string, unknown>; modelKey: string }> {
-  const requestedModelKey = cleanText(params.modelKey) || NORI_DEFAULT_MODEL_KEYS.llm
+  /** Only set true for super-admin studio tools (e.g. refineWorkflowSkillWithAi). */
+  skipBilling?: boolean
+}): Promise<{
+  json: Record<string, unknown>
+  modelKey: string
+  usage?: { inputTokens: number; outputTokens: number }
+  chargedCostCny?: number
+  truncated?: boolean
+  finishReason?: string | null
+}> {
+  const requestedModelKey = cleanText(params.modelKey) || undefined
   const resolved = await resolveValidatedModelForStage({
     workspaceOwnerId: params.workspaceOwnerId,
     actorId: params.actorId,
@@ -471,39 +749,129 @@ async function callWorkflowLlmJson(params: {
     ? Math.max(0, Math.min(1.2, params.temperature))
     : 0.55
 
+  const billingFreezeOutputTokens = params.maxTokens ?? 6000
+  const concurrencyUserId = cleanText(params.actorId) || params.workspaceOwnerId
+  const analysisConcurrencyLimit = await resolveWorkflowAnalysisConcurrency(concurrencyUserId)
   let content = ''
-  try {
-    const completion = await runModelGatewayTextCompletion({
-      userId: params.workspaceOwnerId,
-      model: resolved.actualModelKey,
-      messages: [
-        { role: 'system', content: params.systemPrompt },
-        { role: 'user', content: params.userPrompt },
-      ],
-      options: {
-        temperature,
-        reasoning: false,
-        maxRetries: 1,
-        maxTokens: params.maxTokens ?? 6000,
-        projectId: params.projectId,
-        action: params.action,
-      },
-    })
-    content = getCompletionContent(completion).trim()
-  } catch (error) {
-    throw modelUnavailableError(resolved.modelKey, error)
+  let usage: { inputTokens: number; outputTokens: number } | undefined
+  let chargedCostCny: number | undefined
+  let finishReason: string | null = null
+  let hadReasoningOnly = false
+
+  for (let emptyRetry = 0; emptyRetry <= 1; emptyRetry += 1) {
+    const attemptUserPrompt = emptyRetry === 0
+      ? params.userPrompt
+      : hadReasoningOnly
+        ? `${params.userPrompt}\n\n【重要】上一次调用正文为空，请精简内部思考并立即直接输出完整合法的 JSON 对象。`
+        : `${params.userPrompt}\n\n【重要】上一次调用返回为空，请立即直接输出完整合法的 JSON 对象。`
+
+    try {
+      const invokeGateway = () => runModelGatewayTextCompletion({
+        userId: params.workspaceOwnerId,
+        model: resolved.actualModelKey,
+        messages: [
+          { role: 'system', content: params.systemPrompt },
+          { role: 'user', content: attemptUserPrompt },
+        ],
+        options: {
+          temperature,
+          reasoning: false,
+          maxRetries: 1,
+          projectId: params.projectId,
+          action: params.action,
+          ...(cleanText(params.actorId) ? { actorId: cleanText(params.actorId) } : {}),
+        },
+      })
+
+      const runAttempt = async (): Promise<Awaited<ReturnType<typeof runModelGatewayTextCompletion>>> => {
+        if (params.skipBilling === true) {
+          return await invokeGateway()
+        }
+        const maxInputTokens = Math.max(
+          1000,
+          Math.ceil((params.systemPrompt.length + attemptUserPrompt.length) * 1.2),
+        )
+        const runBilled = () => withTextBilling(
+          params.workspaceOwnerId,
+          resolved.modelKey,
+          maxInputTokens,
+          billingFreezeOutputTokens,
+          {
+            projectId: params.projectId,
+            action: `workflow_${params.action}`,
+            billingKey: `wf_llm_${randomUUID()}`,
+            metadata: {
+              stageAction: params.action,
+              runtimeModelKey: resolved.actualModelKey,
+              ...(emptyRetry > 0 ? { emptyRetry } : {}),
+            },
+            onChargedCost: (cny) => {
+              chargedCostCny = (chargedCostCny || 0) + cny
+            },
+          },
+          invokeGateway,
+        )
+        const activeActorCtx = getAccountActorContext()
+        if (!activeActorCtx && params.actorId && params.actorId !== params.workspaceOwnerId) {
+          return await withTaskQuotaContext(
+            params.workspaceOwnerId,
+            { meta: { quotaUserId: params.actorId } },
+            runBilled,
+          )
+        }
+        return await runBilled()
+      }
+
+      const completion = await withUserConcurrencyGate({
+        scope: 'analysis',
+        userId: concurrencyUserId,
+        limit: analysisConcurrencyLimit,
+        run: runAttempt,
+      })
+
+      content = getCompletionContent(completion).trim()
+      finishReason = completion.choices?.[0]?.finish_reason ?? null
+      const rawUsage = completion.usage
+      if (rawUsage) {
+        const attemptUsage = {
+          inputTokens: Number(rawUsage.prompt_tokens) || 0,
+          outputTokens: Number(rawUsage.completion_tokens) || 0,
+        }
+        usage = usage
+          ? {
+            inputTokens: usage.inputTokens + attemptUsage.inputTokens,
+            outputTokens: usage.outputTokens + attemptUsage.outputTokens,
+          }
+          : attemptUsage
+      }
+      if (content) break
+      hadReasoningOnly = hasReasoningContentInCompletion(completion) || finishReason === 'length'
+    } catch (error) {
+      if (isBillingPassthroughError(error)) {
+        throw error
+      }
+      throw modelUnavailableError(resolved.modelKey, error)
+    }
   }
 
   if (!content) {
     throw new ApiError('EXTERNAL_ERROR', {
-      message: `文本大模型（${resolved.modelKey}）返回为空，请重试或切换模型/Skill。`,
+      message: hadReasoningOnly
+        ? `文本大模型（${resolved.modelKey}）因思考过程过长导致正文为空，请重试或切换更轻量的文本模型（如 DeepSeek v4.1 / Gemini Flash）。`
+        : `文本大模型（${resolved.modelKey}）返回为空，请重试或切换模型/Skill。`,
     })
   }
+
+  const truncated = finishReason === 'length'
 
   try {
     return {
       json: safeParseJsonObject(content),
       modelKey: resolved.modelKey,
+      ...(usage ? { usage } : {}),
+      ...(chargedCostCny !== undefined ? { chargedCostCny } : {}),
+      truncated,
+      finishReason,
     }
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
@@ -523,8 +891,7 @@ function formatOriginalScriptTextFromBeats(title: string, beats: readonly Origin
     const tc = beat.timecode ? ` · ${beat.timecode}` : ''
     lines.push(`\n【拍${beat.beatIndex}${tc} · ${beat.sceneHeading}】`)
     if (beat.visualAction) lines.push(`画面：${beat.visualAction}`)
-    if (beat.dialogue) lines.push(`对白：${beat.dialogue}`)
-    if (beat.voiceover) lines.push(`旁白：${beat.voiceover}`)
+    lines.push(...formatBeatDialogueForScript(beat))
     if (beat.sfxOrMusic) lines.push(`声音：${beat.sfxOrMusic}`)
   }
   return lines.join('\n').trim()
@@ -559,8 +926,14 @@ function normalizeStage1OriginalScript(params: {
         ? `${String(Math.floor(startSec / 60)).padStart(2, '0')}:${String(Math.floor(startSec % 60)).padStart(2, '0')} - ${String(Math.floor(endSec / 60)).padStart(2, '0')}:${String(Math.floor(endSec % 60)).padStart(2, '0')}`
         : undefined
     )
-    return {
-      beatIndex: toNumber(obj.beatIndex ?? obj.sceneIndex, idx + 1, 1, 100),
+    const rawDialogueLines = obj.dialogueLines ?? obj.lines ?? obj.utterances ?? obj.speeches
+    const normalizedLines = normalizeScriptDialogueLines(rawDialogueLines, {
+      dialogue: cleanText(obj.dialogue),
+      voiceover: cleanText(obj.voiceover),
+      speaker: cleanText(obj.speaker),
+    })
+    const baseBeat: OriginalScriptBeat = {
+      beatIndex: toNumber(obj.beatIndex ?? obj.sceneIndex, idx + 1, 1, 2000),
       ...(startSec !== null ? { startSec } : {}),
       ...(endSec !== null ? { endSec } : {}),
       ...(timecode ? { timecode } : {}),
@@ -571,9 +944,10 @@ function normalizeStage1OriginalScript(params: {
       ...(cleanText(obj.sfxOrMusic ?? obj.sfx) ? { sfxOrMusic: cleanText(obj.sfxOrMusic ?? obj.sfx) } : {}),
       ...(cleanText(obj.hookNote ?? obj.note) ? { hookNote: cleanText(obj.hookNote ?? obj.note) } : {}),
     }
+    return normalizedLines.length > 0 ? syncBeatDialogueFields(baseBeat, normalizedLines) : baseBeat
   })
 
-  const characters = (Array.isArray(raw.characters) ? raw.characters : []).map((entry, idx) => {
+  const rawCharacters = (Array.isArray(raw.characters) ? raw.characters : []).map((entry, idx) => {
     const obj = asRecord(entry)
     return {
       name: cleanText(obj.name, `角色${idx + 1}`),
@@ -582,6 +956,21 @@ function normalizeStage1OriginalScript(params: {
       ...(cleanText(obj.visualNote ?? obj.appearance) ? { visualNote: cleanText(obj.visualNote ?? obj.appearance) } : {}),
     }
   })
+
+  const characters = rawCharacters.length > 0
+    ? rawCharacters
+    : Array.from(
+        new Set(
+          beats
+            .flatMap((b) => b.dialogueLines || [])
+            .map((line) => line.speaker.trim())
+            .filter((speaker) => isNamedCharacterSpeaker(speaker)),
+        ),
+      ).map((name, idx) => ({
+        name,
+        role: idx === 0 ? '主角' : '角色',
+        traits: '',
+      }))
 
   const locations = (Array.isArray(raw.locations) ? raw.locations : []).map((entry, idx) => {
     const obj = asRecord(entry)
@@ -602,11 +991,21 @@ function normalizeStage1OriginalScript(params: {
   const fullScriptText = cleanText(raw.fullScriptText)
     || (beats.length > 0 ? formatOriginalScriptTextFromBeats(title, beats) : params.rawText.trim())
 
+  const measuredDuration =
+    (typeof params.durationSeconds === 'number' && Number.isFinite(params.durationSeconds) && params.durationSeconds > 0
+      ? params.durationSeconds
+      : null)
+    ?? (typeof params.item.inputPayload.sourceVideoDurationSec === 'number'
+      && Number.isFinite(params.item.inputPayload.sourceVideoDurationSec)
+      && params.item.inputPayload.sourceVideoDurationSec > 0
+      ? params.item.inputPayload.sourceVideoDurationSec
+      : null)
+
   const estimatedDurationSec = toNumber(
-    raw.estimatedDurationSec ?? params.durationSeconds ?? params.item.inputPayload.sourceVideoDurationSec,
+    measuredDuration ?? raw.estimatedDurationSec,
     30,
     5,
-    600,
+    7200,
   )
 
   return {
@@ -635,17 +1034,12 @@ function normalizeStage1OriginalScript(params: {
   }
 }
 
-function formatRewrittenScriptTextFromScenes(title: string, scenes: readonly RewrittenScriptScene[]): string {
-  const lines: string[] = [`# ${title}`]
-  for (const sc of scenes) {
-    lines.push(`\n【场${sc.sceneIndex} · ${sc.beat} · ${sc.location} · ${sc.durationSec}s】`)
-    if (sc.visualAction) lines.push(`画面：${sc.visualAction}`)
-    if (sc.dialogue) lines.push(`台词：${sc.dialogue}`)
-    if (sc.voiceover) lines.push(`旁白：${sc.voiceover}`)
-    if (sc.onscreenText) lines.push(`花字：${sc.onscreenText}`)
-    if (sc.highlightNote) lines.push(`亮点：${sc.highlightNote}`)
-  }
-  return lines.join('\n').trim()
+function formatRewrittenScriptTextFromScenes(
+  _title: string,
+  scenes: readonly RewrittenScriptScene[],
+  originalBeats?: readonly OriginalScriptBeat[],
+): string {
+  return formatRewrittenScriptSegments({ scenes: [...scenes], fullScriptText: '' }, originalBeats)
 }
 
 function normalizeStage2RewrittenScript(
@@ -680,7 +1074,7 @@ function normalizeStage2RewrittenScript(
       ...(cleanText(obj.voiceover) ? { voiceover: cleanText(obj.voiceover) } : {}),
       ...(cleanText(obj.onscreenText) ? { onscreenText: cleanText(obj.onscreenText) } : {}),
       ...(cleanText(obj.highlightNote ?? obj.productHighlight) ? { highlightNote: cleanText(obj.highlightNote ?? obj.productHighlight) } : {}),
-      durationSec: toNumber(obj.durationSec, 5, 3, 20),
+      durationSec: toNumber(obj.durationSec, 5, 3, 180),
     }
   })
 
@@ -689,9 +1083,15 @@ function normalizeStage2RewrittenScript(
   const effectiveScenes: RewrittenScriptScene[] = scenes
 
   const fullScriptText = cleanText(raw.fullScriptText)
-    || formatRewrittenScriptTextFromScenes(title, effectiveScenes)
+    || formatRewrittenScriptTextFromScenes(title, effectiveScenes, item.stageOutputs.script_analysis?.beats)
 
   const changeHighlights = cleanStringArray(raw.changeHighlights)
+
+  const resolvedDuration = resolveStage2TargetDuration({
+    stageParams,
+    inputPayload: item.inputPayload,
+    s1: item.stageOutputs.script_analysis,
+  })
 
   return {
     title,
@@ -702,10 +1102,10 @@ function normalizeStage2RewrittenScript(
       : ['前3秒钩子强化', '台词口语化提炼', '视觉动作重构'],
     hookLine3s: cleanText(raw.hookLine3s, effectiveScenes[0]?.dialogue || ''),
     estimatedDurationSec: toNumber(
-      raw.estimatedDurationSec,
-      totalSec || stageParams?.targetDurationSec || item.inputPayload.durationTargetSec || 30,
-      8,
-      300,
+      totalSec > 0 ? totalSec : raw.estimatedDurationSec,
+      resolvedDuration.targetSec,
+      WORKFLOW_TARGET_DURATION_MIN_SEC,
+      WORKFLOW_TARGET_DURATION_MAX_SEC,
     ),
     conflictArc: {
       hook: cleanText(arcObj.hook, '前3秒制造核心冲突或悬念'),
@@ -805,17 +1205,20 @@ function normalizeStage3Assets(params: {
   raw: Record<string, unknown>
   projectId: string
   videoAspectRatio: VideoAspectRatio
+  imageAspectRatio?: ImageAspectRatio
   preferWorkspaceReuse: boolean
-  maxAssetsPerKind: number
   workspaceImageMaterials: readonly WorkspaceMaterialMatchCandidate[]
   workspaceAudioById: ReadonlyMap<string, WorkspaceMaterialMatchCandidate>
 }): AssetsArtifact {
   const rawItems = Array.isArray(params.raw.items) ? params.raw.items : []
   const kindCounts: Record<WorkflowAssetKind, number> = { character: 0, location: 0, prop: 0 }
   const seenNames = new Set<string>()
+  const seenIds = new Set<string>()
   const nowIso = new Date().toISOString()
 
   const items: WorkflowAssetItem[] = []
+  const rawIdToFinalId = new Map<string, string>()
+  const pendingSourceAssetRefs: Array<{ itemIndex: number; rawSourceId: string }> = []
 
   for (const entry of rawItems) {
     const obj = asRecord(entry)
@@ -827,29 +1230,49 @@ function normalizeStage3Assets(params: {
           ? 'prop'
           : 'character'
 
-    if (kindCounts[kind] >= params.maxAssetsPerKind) continue
-    kindCounts[kind] += 1
-
-    const rawName = cleanText(obj.name) || `${kind === 'character' ? '角色' : kind === 'location' ? '场景' : '道具'}${kindCounts[kind]}`
-    const safeName = rawName.replace(/[@\s]+/g, '').slice(0, 24) || `${kind}_${kindCounts[kind]}`
+    const nextKindIndex = kindCounts[kind] + 1
+    const rawName = cleanText(obj.name) || `${kind === 'character' ? '角色' : kind === 'location' ? '场景' : '道具'}${nextKindIndex}`
+    const safeName = rawName.replace(/[@\s]+/g, '').slice(0, 24) || `${kind}_${nextKindIndex}`
     const nameKey = safeName.toLowerCase()
     if (seenNames.has(nameKey)) continue
     seenNames.add(nameKey)
+    kindCounts[kind] = nextKindIndex
 
-    const id = cleanText(obj.id).replace(/[^a-zA-Z0-9_-]/g, '') || `${kind === 'character' ? 'char' : kind === 'location' ? 'loc' : 'prop'}_${kindCounts[kind]}`
+    const rawIdClean = cleanText(obj.id).replace(/[^a-zA-Z0-9_-]/g, '')
+    const baseId = rawIdClean || `${kind === 'character' ? 'char' : kind === 'location' ? 'loc' : 'prop'}_${kindCounts[kind]}`
+    let id = baseId
+    let suffix = 2
+    while (seenIds.has(id)) {
+      id = `${baseId}_${suffix}`
+      suffix += 1
+    }
+    seenIds.add(id)
+    if (rawIdClean && !rawIdToFinalId.has(rawIdClean)) {
+      rawIdToFinalId.set(rawIdClean, id)
+    }
+    const rawSourceAssetId = cleanText(obj.sourceAssetId).replace(/[^a-zA-Z0-9_-]/g, '')
+    if (rawSourceAssetId) {
+      pendingSourceAssetRefs.push({ itemIndex: items.length, rawSourceId: rawSourceAssetId })
+    }
     const aliases = cleanStringArray(obj.aliases).filter((a) => a.toLowerCase() !== nameKey).slice(0, 6)
     const description = cleanText(obj.description, `${safeName} 视觉定妆设定`)
     // OpenLux 1000-char hard limit -> strictly clamp <= 900 chars!
     const imagePrompt = clampImagePrompt(cleanText(obj.imagePrompt, description), ASSET_IMAGE_PROMPT_MAX_CHARS)
 
-    const locationAspectRatio: VideoAspectRatio =
+    const locationAspectRatio: Exclude<ImageAspectRatio, 'auto'> =
       params.videoAspectRatio === 'adaptive' ? '16:9' : params.videoAspectRatio
-    const aspectRatio: VideoAspectRatio =
-      kind === 'character'
-        ? '3:4'
-        : kind === 'prop'
-          ? '1:1'
-          : locationAspectRatio
+    const resolvedModelImageRatio = normalizeImageAspectRatio(
+      params.imageAspectRatio,
+      DEFAULT_WORKFLOW_MODEL_CONFIG.imageAspectRatio,
+    )
+    const aspectRatio: Exclude<ImageAspectRatio, 'auto'> =
+      resolvedModelImageRatio !== 'auto'
+        ? resolvedModelImageRatio
+        : kind === 'character'
+          ? '3:4'
+          : kind === 'prop'
+            ? '1:1'
+            : locationAspectRatio
 
     const matched = params.preferWorkspaceReuse
       ? findBestWorkspaceMaterialMatch({
@@ -918,6 +1341,36 @@ function normalizeStage3Assets(params: {
     })
   }
 
+  // Resolve and validate optional causal parent linkage (`sourceAssetId`, e.g. 受伤后 -> 受伤前)
+  // ensuring same-kind targets, no self-reference, and no dependency cycles.
+  if (pendingSourceAssetRefs.length > 0) {
+    const itemById = new Map(items.map((item) => [item.id, item]))
+    for (const ref of pendingSourceAssetRefs) {
+      const target = items[ref.itemIndex]
+      const resolvedParentId = itemById.has(ref.rawSourceId)
+        ? ref.rawSourceId
+        : rawIdToFinalId.get(ref.rawSourceId) || null
+      if (!resolvedParentId || resolvedParentId === target.id) continue
+      const parentItem = itemById.get(resolvedParentId)
+      if (!parentItem || parentItem.kind !== target.kind) continue
+      // Walk ancestors from parentItem to make sure linking won't create a cycle
+      let cursor: WorkflowAssetItem | undefined = parentItem
+      let hasCycle = false
+      const visited = new Set<string>([target.id])
+      while (cursor) {
+        if (visited.has(cursor.id)) {
+          hasCycle = true
+          break
+        }
+        visited.add(cursor.id)
+        cursor = cursor.sourceAssetId ? itemById.get(cursor.sourceAssetId) : undefined
+      }
+      if (!hasCycle) {
+        target.sourceAssetId = resolvedParentId
+      }
+    }
+  }
+
   return recomputeAssetsArtifactCounts({
     styleBible: cleanText(params.raw.styleBible, '高质感统一视觉摄影风格，自然光影，跨镜头外观一致'),
     colorPalette: cleanText(params.raw.colorPalette, '干净克制商业影调 + 核心主体高光点缀'),
@@ -930,20 +1383,40 @@ function normalizeStage3Assets(params: {
   })
 }
 
-function normalizeStage4Storyboard(params: {
+export function normalizeStage4Storyboard(params: {
   raw: Record<string, unknown>
   item: BatchItemDTO
   modelConfig: WorkflowModelConfig
   videoModelKey: string
   videoCaps: VideoCapabilitiesSummary
+  maxShotDuration?: number
+  requireNoSubtitles?: boolean
 }): StoryboardArtifact {
   const s3Items = params.item.stageOutputs.asset_extraction?.items || []
   const assetById = new Map(s3Items.map((a) => [a.id, a]))
 
-  const aspectRatio = normalizeVideoAspectRatio(
+  const rawAspectRatio = normalizeVideoAspectRatio(
     params.raw.aspectRatio,
     params.modelConfig.videoAspectRatio || params.item.inputPayload.aspectRatio || '9:16',
   )
+  const fallbackNonAdaptiveRatio: VideoAspectRatio =
+    params.item.inputPayload.aspectRatio && params.item.inputPayload.aspectRatio !== 'adaptive'
+      ? params.item.inputPayload.aspectRatio
+      : '9:16'
+  const aspectRatio: VideoAspectRatio =
+    !params.videoCaps.supportsAdaptiveAspectRatio && rawAspectRatio === 'adaptive'
+      ? fallbackNonAdaptiveRatio
+      : rawAspectRatio
+
+  const effectiveMaxDur = resolveEffectiveStage4MaxShotDuration(
+    params.videoCaps,
+    typeof params.maxShotDuration === 'number' ? { maxShotDurationSec: params.maxShotDuration } : undefined,
+  )
+  const cappedAllowedDurations = params.videoCaps.durationRange.allowed.filter((d) => d <= effectiveMaxDur)
+  const effectiveAllowedDurations =
+    cappedAllowedDurations.length > 0
+      ? cappedAllowedDurations
+      : [Math.min(effectiveMaxDur, params.videoCaps.durationRange.max)]
 
   const shotsRaw = Array.isArray(params.raw.shots) ? params.raw.shots : []
   const shots: StoryboardShotItem[] = shotsRaw.map((entry, idx) => {
@@ -951,41 +1424,64 @@ function normalizeStage4Storyboard(params: {
     const shotIndex = toNumber(obj.shotIndex, idx + 1, 1, WORKFLOW_MAX_SHOTS)
     const shotId = cleanText(obj.shotId).replace(/[^a-zA-Z0-9_-]/g, '') || `shot_${shotIndex}`
 
-    const desiredDuration = Number(obj.durationSec ?? params.modelConfig.videoDurationSeconds ?? 5)
-    const durationSec = pickClosestAllowedDuration(desiredDuration, params.videoCaps.durationRange.allowed)
+    const fallbackDuration = Math.min(effectiveMaxDur, Math.max(params.videoCaps.durationRange.min, Math.round(effectiveMaxDur * 0.75)))
+    const desiredDuration = Number(obj.durationSec ?? fallbackDuration)
+    const durationSec = pickClosestAllowedDuration(desiredDuration, effectiveAllowedDurations)
 
     const rawPrompt = cleanText(
       obj.videoPrompt,
       cleanText(obj.visualDescription, `镜${shotIndex}：流畅运镜与主体表演`),
     )
-    const videoPrompt = rawPrompt.includes('no subtitles')
-      ? rawPrompt
-      : `${rawPrompt}，no music, no subtitles`
+    const rawWithSuffix = params.requireNoSubtitles && !rawPrompt.toLowerCase().includes('no subtitles')
+      ? `${rawPrompt}，no music, no subtitles`
+      : rawPrompt
+    const dialogueSanitized = stripAssetMentionsInDialogue(rawWithSuffix, s3Items)
+    const videoPrompt = dialogueSanitized.videoPrompt
 
-    // Reconcile referencedAssetIds from BOTH explicit array AND any @AssetName / @Alias mentioned in videoPrompt
-    const explicitIds = cleanStringArray(obj.referencedAssetIds).filter((id) => assetById.has(id))
+    // Reconcile referencedAssetIds from BOTH explicit array AND any @AssetName / @Alias mentioned outside dialogue
     const mentioned = reconcileShotAssetMentions(videoPrompt, s3Items)
+    const dialogueOnlyIds = new Set(
+      dialogueSanitized.strippedAssetIds.filter((id) => !mentioned.referencedAssetIds.includes(id)),
+    )
+    const explicitIds = cleanStringArray(obj.referencedAssetIds).filter(
+      (id) => assetById.has(id) && !dialogueOnlyIds.has(id),
+    )
     const referencedAssetIds = Array.from(new Set([...mentioned.referencedAssetIds, ...explicitIds]))
     const referencedAssetNames = referencedAssetIds
       .map((id) => assetById.get(id)?.name)
       .filter((name): name is string => Boolean(name))
 
-    // Enforce target model firstlastframe capability (auto-forbid on Huimengi Seedance!)
+    // Enforce target model firstlastframe / first-frame capability
     const requestedMode = normalizeVideoInputMode(obj.inputMode, params.modelConfig.videoInputMode || 'text')
     const inputMode: VideoInputMode =
-      requestedMode === 'firstlastframe' && !params.videoCaps.supportsFirstLastFrame
+      (requestedMode === 'firstlastframe' && !params.videoCaps.supportsFirstLastFrame)
+      || (requestedMode === 'image' && !params.videoCaps.supportsFirstFrame)
         ? 'text'
         : requestedMode
+
+    const shotTitle = cleanText(obj.title, `镜${shotIndex}`)
+    const derivedVisualSummary = cleanText(obj.visualDescription)
+      || shotTitle
+      || rawPrompt.split('\n').map((line) => line.trim()).find(Boolean)?.slice(0, 100)
+      || `镜${shotIndex}`
+
+    const sceneIndex = toNumber(obj.sceneIndex, idx + 1, 1, WORKFLOW_MAX_SHOTS)
+    const rawSceneEnd = Math.floor(Number(obj.sceneEndIndex))
+    const sceneEndIndex =
+      Number.isFinite(rawSceneEnd) && rawSceneEnd > sceneIndex && rawSceneEnd <= WORKFLOW_MAX_SHOTS
+        ? rawSceneEnd
+        : undefined
 
     return {
       shotId,
       shotIndex,
-      sceneIndex: toNumber(obj.sceneIndex, idx + 1, 1, WORKFLOW_MAX_SHOTS),
-      title: cleanText(obj.title, `镜${shotIndex}`),
+      sceneIndex,
+      ...(sceneEndIndex !== undefined ? { sceneEndIndex } : {}),
+      title: shotTitle,
       durationSec,
-      shotType: cleanText(obj.shotType, '中近景'),
-      cameraMovement: cleanText(obj.cameraMovement, '平稳推进'),
-      visualDescription: cleanText(obj.visualDescription, rawPrompt),
+      shotType: cleanText(obj.shotType, '中景'),
+      cameraMovement: cleanText(obj.cameraMovement, '固定镜头'),
+      visualDescription: derivedVisualSummary,
       ...(cleanText(obj.firstFramePrompt) ? { firstFramePrompt: cleanText(obj.firstFramePrompt) } : {}),
       videoPrompt,
       ...(cleanText(obj.dialogue) ? { dialogue: cleanText(obj.dialogue) } : {}),
@@ -995,21 +1491,28 @@ function normalizeStage4Storyboard(params: {
       inputMode,
       negativeConstraints: cleanText(
         obj.negativeConstraints,
-        'no music, no subtitles, 无多余文字水印, 保持角色与场景资产一致',
+        '禁止生成字幕、禁止添加水印、禁止出现logo、禁止出现背景音乐，只保留人声与动作环境音效；每个角色画面内仅出现一个本人严禁分身；禁止手部变形、五官漂移、物体穿模和背景闪烁',
       ),
     }
   })
 
   const totalDurationSec = shots.reduce((sum, s) => sum + s.durationSec, 0)
+  const fallbackTotalDurationSec =
+    totalDurationSec
+    || params.item.stageOutputs.script_rewrite?.estimatedDurationSec
+    || params.item.stageOutputs.script_analysis?.estimatedDurationSec
+    || params.item.inputPayload.sourceVideoDurationSec
+    || params.item.inputPayload.durationTargetSec
+    || 30
   return {
     aspectRatio,
-    totalDurationSec: totalDurationSec || params.item.inputPayload.durationTargetSec || 30,
+    totalDurationSec: fallbackTotalDurationSec,
     pacingStyle: cleanText(params.raw.pacingStyle, '快节奏流畅剪辑'),
     videoModelKey: params.videoModelKey,
     supportsFirstLastFrame: params.videoCaps.supportsFirstLastFrame,
     allowedDurationRange: {
       min: params.videoCaps.durationRange.min,
-      max: params.videoCaps.durationRange.max,
+      max: effectiveMaxDur,
     },
     shots,
   }
@@ -1094,7 +1597,7 @@ export function applyStageOutcomeToItemState(params: {
   stage: WorkflowStage
   runMode: BatchRunMode
   templateStages: readonly WorkflowTemplateStageConfig[]
-  skill: Pick<WorkflowSkillDTO, 'id' | 'slug' | 'name' | 'version'>
+  skill?: Pick<WorkflowSkillDTO, 'id' | 'slug' | 'name' | 'version'> | null
   stageOutput: unknown
   startedAtIso: string
   finishedAtIso: string
@@ -1141,18 +1644,24 @@ export function applyStageOutcomeToItemState(params: {
     `上游「${stageLabel}」已重新生成，建议重新运行本阶段以同步最新变更`,
   )
 
+  const nextHistoricalTaskIds = Array.from(new Set([
+    ...(statesWithStale[params.stage].historicalTaskIds || []),
+    ...(statesWithStale[params.stage].taskIds || []),
+    ...(params.taskIds || []),
+  ]))
   const nextStageStates: Record<WorkflowStage, BatchStageState> = {
     ...statesWithStale,
     [params.stage]: {
       ...statesWithStale[params.stage],
       status: nextStageStatus,
-      skillSlug: params.skill.slug,
-      skillId: params.skill.id,
-      skillName: params.skill.name,
-      skillVersion: params.skill.version,
-      ...(params.executionMeta?.qcReport ? { qcStatus: params.executionMeta.qcReport.status } : {}),
+      skillSlug: params.skill?.slug || '',
+      skillId: params.skill?.id ?? null,
+      skillName: params.skill?.name ?? null,
+      skillVersion: params.skill?.version ?? 1,
+      ...(params.executionMeta?.qcReport ? { qcStatus: params.executionMeta.qcReport.status, qcReport: params.executionMeta.qcReport } : {}),
       ...(params.executionMeta?.qcReport ? { attempt: params.executionMeta.qcReport.retryCount + 1 } : {}),
       ...(params.executionMeta?.modelKey ? { modelKey: params.executionMeta.modelKey } : {}),
+      ...buildStageCostPatch(statesWithStale[params.stage], params.executionMeta || {}),
       startedAt: params.startedAtIso,
       finishedAt: params.asyncPending ? null : params.finishedAtIso,
       durationMs: params.durationMs,
@@ -1163,7 +1672,9 @@ export function applyStageOutcomeToItemState(params: {
       stale: false,
       staleReason: null,
       trialPending: false,
+      ...(!params.asyncPending ? { executionKey: null } : {}),
       ...(params.taskIds ? { taskIds: params.taskIds } : {}),
+      ...(nextHistoricalTaskIds.length > 0 ? { historicalTaskIds: nextHistoricalTaskIds } : {}),
     },
   }
 
@@ -1197,6 +1708,17 @@ export function applyStageOutcomeToItemState(params: {
     && getStageIndex(params.nextStageOverride) > getStageIndex(params.stage)
       ? params.nextStageOverride
       : defaultNextStage
+  if (isPastedScriptSkipIn && nextStage === 'asset_extraction') {
+    nextStageStates.script_rewrite = {
+      ...nextStageStates.script_rewrite,
+      status: 'skipped',
+      finishedAt: params.finishedAtIso,
+      reviewNote: '直接导入剧本，跳过改编阶段',
+      error: null,
+      stale: false,
+      staleReason: null,
+    }
+  }
   return {
     currentStage: nextStage || params.stage,
     status: nextStage ? 'queued' : 'completed',
@@ -1211,10 +1733,11 @@ export function applyReviewActionToItemState(params: {
   item: Pick<BatchItemDTO, 'currentStage' | 'status' | 'stageStates' | 'stageOutputs' | 'errorMessage'>
   stage: WorkflowStage
   templateStages: readonly WorkflowTemplateStageConfig[]
-  action: 'approve' | 'reject' | 'save_draft'
+  action: 'approve' | 'reject' | 'save_draft' | 'skip'
   editedOutput?: Record<string, unknown> | null
   reviewNote?: string | null
   clearStale?: boolean
+  skipScriptRewrite?: boolean
 }): {
   currentStage: WorkflowStage
   status: BatchItemStatus
@@ -1233,10 +1756,8 @@ export function applyReviewActionToItemState(params: {
     : { ...params.item.stageOutputs }
 
   const stageLabel = WORKFLOW_STAGE_META[params.stage].label
-  // On save_draft (including persistent stale-banner dismissal), only mark downstream stages stale if editedOutput actually changed.
-  const shouldMarkDownstreamStale = params.action === 'save_draft'
-    ? outputChanged
-    : Boolean(params.editedOutput)
+  // Only mark downstream stages stale when the stage output actually changed (both save_draft and approve).
+  const shouldMarkDownstreamStale = outputChanged
   const baseStageStates = shouldMarkDownstreamStale
     ? markDownstreamStagesStale(
         params.item.stageStates,
@@ -1247,7 +1768,8 @@ export function applyReviewActionToItemState(params: {
 
   const existingStageState = baseStageStates[params.stage]
 
-  if (params.action === 'approve') {
+  if (params.action === 'skip') {
+    const nowIso = new Date().toISOString()
     const nextStage = getNextWorkflowStage(params.stage, params.templateStages)
     return {
       currentStage: nextStage || params.stage,
@@ -1256,13 +1778,54 @@ export function applyReviewActionToItemState(params: {
         ...baseStageStates,
         [params.stage]: {
           ...existingStageState,
-          status: 'approved',
-          reviewNote: cleanText(params.reviewNote) || null,
+          status: 'skipped',
+          finishedAt: nowIso,
+          reviewNote: cleanText(params.reviewNote) || '跳过改编，直接使用原剧本',
+          executionKey: null,
           error: null,
           stale: false,
           staleReason: null,
         },
       },
+      stageOutputs: nextOutputs,
+      errorMessage: null,
+    }
+  }
+
+  if (params.action === 'approve') {
+    const skipS2OnApprove =
+      params.stage === 'script_analysis'
+      && (params.skipScriptRewrite === true || baseStageStates.script_rewrite?.status === 'skipped')
+    const nextStage = skipS2OnApprove
+      ? (getNextWorkflowStage('script_rewrite', params.templateStages) || 'asset_extraction')
+      : getNextWorkflowStage(params.stage, params.templateStages)
+    const nextStageStates: Record<WorkflowStage, BatchStageState> = {
+      ...baseStageStates,
+      [params.stage]: {
+        ...existingStageState,
+        status: 'approved',
+        reviewNote: cleanText(params.reviewNote) || null,
+        executionKey: null,
+        error: null,
+        stale: false,
+        staleReason: null,
+      },
+    }
+    if (params.stage === 'script_analysis' && params.skipScriptRewrite === true) {
+      nextStageStates.script_rewrite = {
+        ...nextStageStates.script_rewrite,
+        status: 'skipped',
+        finishedAt: new Date().toISOString(),
+        reviewNote: '跳过改编，直接使用原剧本',
+        error: null,
+        stale: false,
+        staleReason: null,
+      }
+    }
+    return {
+      currentStage: nextStage || params.stage,
+      status: nextStage ? 'queued' : 'completed',
+      stageStates: nextStageStates,
       stageOutputs: nextOutputs,
       errorMessage: null,
     }
@@ -1296,6 +1859,7 @@ export function applyReviewActionToItemState(params: {
         ...existingStageState,
         status: 'waiting_review',
         reviewNote: cleanText(params.reviewNote) || '需修改后重新审核',
+        executionKey: null,
       },
     },
     stageOutputs: nextOutputs,
@@ -1310,6 +1874,15 @@ export function applyReviewActionToItemState(params: {
 export interface WorkflowStageExecutionMeta {
   qcReport?: ReturnType<typeof evaluateWorkflowQuality>
   modelKey?: string
+  usage?: WorkflowStageUsage
+  costEntries?: Array<{ modelKey?: string | null; inputTokens: number; outputTokens: number }>
+  /** Exact wallet CNY settled across all LLM calls in this stage execution. */
+  chargedCostCny?: number
+}
+
+function addChargedCost(meta: WorkflowStageExecutionMeta | undefined, cny: number | undefined): void {
+  if (!meta || typeof cny !== 'number' || !Number.isFinite(cny) || cny < 0) return
+  meta.chargedCostCny = (meta.chargedCostCny || 0) + cny
 }
 
 async function generateStageLlmArtifactWithQc<T>(params: {
@@ -1317,20 +1890,30 @@ async function generateStageLlmArtifactWithQc<T>(params: {
   skill: WorkflowSkillDTO
   systemPrompt: string
   userPrompt: string
-  invoke: (userPrompt: string, maxTokens?: number) => Promise<{ json: Record<string, unknown>; modelKey: string }>
+  invoke: (userPrompt: string, maxTokens?: number) => Promise<{
+    json: Record<string, unknown>
+    modelKey: string
+    usage?: { inputTokens: number; outputTokens: number }
+    chargedCostCny?: number
+    truncated?: boolean
+  }>
   normalize: (json: Record<string, unknown>) => T
-  validateRaw?: (json: Record<string, unknown>) => void
+  validateRaw?: (json: Record<string, unknown>, meta?: { truncated?: boolean }) => void
   validateNormalized?: (artifact: T) => void
   maxTokens?: number
   executionMeta?: WorkflowStageExecutionMeta
 }): Promise<T> {
   let currentPrompt = params.userPrompt
   for (let retryCount = 0; retryCount <= 1; retryCount += 1) {
-    const { json, modelKey } = await params.invoke(currentPrompt, params.maxTokens)
-    if (params.executionMeta) params.executionMeta.modelKey = modelKey
+    const { json, modelKey, usage, chargedCostCny, truncated } = await params.invoke(currentPrompt, params.maxTokens)
+    if (params.executionMeta) {
+      params.executionMeta.modelKey = modelKey
+      if (usage) params.executionMeta.usage = addUsage(params.executionMeta.usage, usage)
+      addChargedCost(params.executionMeta, chargedCostCny)
+    }
     let artifact: T
     try {
-      params.validateRaw?.(json)
+      params.validateRaw?.(json, { truncated })
       artifact = params.normalize(json)
       params.validateNormalized?.(artifact)
     } catch (error) {
@@ -1401,11 +1984,13 @@ async function loadWorkspaceMaterials(workspaceOwnerId: string, types: Array<'im
 
 async function executeStage1ScriptAnalysisCore(params: {
   workspaceOwnerId: string
+  actorId?: string
   projectId: string
   modelConfig: WorkflowModelConfig
   item: BatchItemDTO
   skill: WorkflowSkillDTO
   stageParams: ScriptAnalysisStageParams
+  executionKey?: string | null
   executionMeta?: WorkflowStageExecutionMeta
 }): Promise<OriginalScriptArtifact> {
   // Option B: Pasted-script skip-in (ZERO video understanding API call required!)
@@ -1436,25 +2021,43 @@ async function executeStage1ScriptAnalysisCore(params: {
   }
 
   // Option A: Video analysis via selected engine (Gemini 3.8 Flash vs Volcengine Ark Doubao Seed 2.1 Pro)
-  let storageKey = cleanText(params.item.inputPayload.sourceVideoStorageKey)
+  const rawStorageKey = cleanText(params.item.inputPayload.sourceVideoStorageKey)
+  const rawMaterialId = cleanText(params.item.inputPayload.sourceVideoMaterialId)
+  let storageKey = ''
   let fileName = cleanText(params.item.inputPayload.sourceVideoFileName)
 
-  if (!storageKey && params.item.inputPayload.sourceVideoMaterialId) {
-    const workspaceUsers = await prisma.user.findMany({
-      where: workspaceUserWhere(params.workspaceOwnerId),
-      select: { id: true },
-    })
-    const mat = await prisma.frameosMaterial.findFirst({
-      where: {
-        id: params.item.inputPayload.sourceVideoMaterialId,
-        userId: { in: workspaceUsers.map((u) => u.id) },
-        deletedAt: null,
-      },
-      select: { storageKey: true, title: true },
-    })
+  if (rawMaterialId || rawStorageKey) {
+    const workspaceUsers = typeof prisma.user?.findMany === 'function'
+      ? await prisma.user.findMany({
+          where: workspaceUserWhere(params.workspaceOwnerId),
+          select: { id: true },
+        })
+      : []
+    const workspaceUserIds = Array.from(new Set([params.workspaceOwnerId, ...workspaceUsers.map((u) => u.id)]))
+    const mat = rawMaterialId
+      ? await prisma.frameosMaterial.findFirst({
+          where: {
+            id: rawMaterialId,
+            userId: { in: workspaceUserIds },
+            deletedAt: null,
+          },
+          select: { storageKey: true, title: true },
+        })
+      : await prisma.frameosMaterial.findFirst({
+          where: {
+            storageKey: rawStorageKey,
+            userId: { in: workspaceUserIds },
+            deletedAt: null,
+          },
+          select: { storageKey: true, title: true },
+        })
     if (mat?.storageKey) {
       storageKey = mat.storageKey
       fileName = fileName || cleanText(mat.title)
+    } else if (rawMaterialId || rawStorageKey) {
+      throw new ApiError('FORBIDDEN', {
+        message: '源视频不存在或不属于当前工作区，请重新从素材库选择或上传。',
+      })
     }
   }
 
@@ -1475,33 +2078,137 @@ async function executeStage1ScriptAnalysisCore(params: {
     params.item.inputPayload.extraNotes ? `补充背景备注：${params.item.inputPayload.extraNotes}` : '',
   ].filter(Boolean)
 
+  const actorId = params.actorId || params.workspaceOwnerId
+  const persistCheckpoint = params.executionKey
+    ? async (
+        checkpoint: NonNullable<BatchItemDTO['stageOutputs']['longVideoCheckpoint']>,
+        progress: NonNullable<BatchStageState['longVideoProgress']>,
+      ) => {
+        await updateBatchItemWithRetry(params.item.id, (latest) => {
+          const current = mapBatchItemRow(latest)
+          if (!matchesStageExecutionKey(current, 'script_analysis', params.executionKey)) return null
+          return {
+            stageOutputs: {
+              ...current.stageOutputs,
+              longVideoCheckpoint: checkpoint,
+            },
+            stageStates: {
+              ...current.stageStates,
+              script_analysis: {
+                ...current.stageStates.script_analysis,
+                longVideoProgress: progress,
+              },
+            },
+          }
+        }, { workspaceOwnerId: params.workspaceOwnerId })
+      }
+    : undefined
+
+  const persistProgress = params.executionKey
+    ? async (progress: NonNullable<BatchStageState['longVideoProgress']>) => {
+        await updateBatchItemWithRetry(params.item.id, (latest) => {
+          const current = mapBatchItemRow(latest)
+          if (!matchesStageExecutionKey(current, 'script_analysis', params.executionKey)) return null
+          return {
+            stageStates: {
+              ...current.stageStates,
+              script_analysis: {
+                ...current.stageStates.script_analysis,
+                longVideoProgress: progress,
+              },
+            },
+          }
+        }, { workspaceOwnerId: params.workspaceOwnerId })
+      }
+    : undefined
+
   try {
     for (let retryCount = 0; retryCount <= 1; retryCount += 1) {
       const promptText = retryCount === 0
         ? userPromptLines.join('\n')
         : `${userPromptLines.join('\n')}\n\n${buildQcCorrectionPrompt(params.executionMeta?.qcReport || { status: 'failed', violations: [], retryCount, checkedAt: new Date().toISOString() })}`
-      const sharedArgs = {
+
+      const analyzed = await analyzeStorageVideoForStage1({
         storageKey,
         fileName: fileName || undefined,
+        itemTitle: params.item.title || fileName || '源视频解析剧本',
+        workspaceOwnerId: params.workspaceOwnerId,
+        actorId,
+        projectId: params.projectId,
+        videoEngine,
         systemPrompt: buildSystemPromptWithExamples(params.skill),
         userPrompt: promptText,
         samplingPreset: params.stageParams.samplingPreset || 'standard',
         detectSceneCuts: params.stageParams.detectSceneCuts !== false,
-      }
-      const result = videoEngine === 'gemini-3.8-flash'
-        ? await understandStorageVideoWithGemini({
-            ...sharedArgs,
-            userId: params.workspaceOwnerId,
+        knownDurationSec: params.item.inputPayload.sourceVideoDurationSec ?? null,
+        existingCheckpoint: params.item.stageOutputs.longVideoCheckpoint ?? null,
+        onCheckpointUpdate: persistCheckpoint,
+        onProgressUpdate: persistProgress,
+        onUsage: (entry) => {
+          if (!params.executionMeta) return
+          if (!params.executionMeta.modelKey) params.executionMeta.modelKey = entry.modelKey
+          params.executionMeta.usage = addUsage(params.executionMeta.usage, entry)
+          if (!params.executionMeta.costEntries) params.executionMeta.costEntries = []
+          params.executionMeta.costEntries.push(entry)
+        },
+        onChargedCost: (cny) => {
+          addChargedCost(params.executionMeta, cny)
+        },
+        callMergeLlmJson: async (mergeInput) => {
+          const mergeRes = await callWorkflowLlmJson({
+            workspaceOwnerId: params.workspaceOwnerId,
+            actorId,
             projectId: params.projectId,
+            action: 'batch-workflow.long_video_merge',
+            modelKey: params.modelConfig.textModelKey,
+            temperature: 0.25,
+            systemPrompt: mergeInput.systemPrompt,
+            userPrompt: mergeInput.userPrompt,
+            maxTokens: mergeInput.maxTokens ?? 8000,
           })
-        : await understandStorageVideoWithSkill(sharedArgs)
+          addChargedCost(params.executionMeta, mergeRes.chargedCostCny)
+          return mergeRes
+        },
+      })
 
-      if (params.executionMeta) params.executionMeta.modelKey = result.model
-      const artifact = normalizeStage1OriginalScript({
+      let artifact: OriginalScriptArtifact
+      if (analyzed.mode === 'segmented') {
+        if (params.executionMeta) {
+          params.executionMeta.modelKey = analyzed.modelKey
+          // Segmented usage is already recorded per-call via `onUsage` with exact segment/merge model keys;
+          // only fall back to `analyzed.usage` when custom deps bypassed `onUsage`.
+          if (analyzed.usage && (!params.executionMeta.costEntries || params.executionMeta.costEntries.length === 0)) {
+            params.executionMeta.usage = addUsage(params.executionMeta.usage, analyzed.usage)
+          }
+        }
+        artifact = analyzed.artifact
+        const report = evaluateWorkflowQuality({
+          stage: 'script_analysis',
+          artifact,
+          // Segmented long videos naturally exceed short-video maxChars/maxShots bounds; enforce keywords & minShots only.
+          qcRules: params.skill.qcRules
+            ? {
+                ...params.skill.qcRules,
+                maxChars: undefined,
+                maxShots: undefined,
+              }
+            : null,
+          retryCount,
+        })
+        if (params.executionMeta) params.executionMeta.qcReport = report
+        return { ...artifact, qc: report }
+      }
+
+      const result = analyzed.rawResult
+      if (params.executionMeta) {
+        params.executionMeta.modelKey = result.model
+        if (result.usage) params.executionMeta.usage = addUsage(params.executionMeta.usage, result.usage)
+      }
+      artifact = normalizeStage1OriginalScript({
         raw: result.json,
         rawText: result.text,
         item: params.item,
-        durationSeconds: result.durationSeconds,
+        durationSeconds: result.durationSeconds ?? analyzed.durationSec,
         cutHints: result.cutHints,
         arkFileId: result.fileId,
         arkModel: result.model,
@@ -1516,10 +2223,441 @@ async function executeStage1ScriptAnalysisCore(params: {
     }
     throw new ApiError('QC_FAILED', { message: '质量检查失败' })
   } catch (error) {
-    if (error instanceof ApiError) throw error
+    if (error instanceof ApiError || isBillingPassthroughError(error)) throw error
     const detail = error instanceof Error ? error.message : String(error)
     throw new ApiError('EXTERNAL_ERROR', { message: detail })
   }
+}
+
+interface Stage2RewriteChunk {
+  chunkIndex: number
+  label: string
+  beats: OriginalScriptBeat[]
+  targetSec: number
+  recommendedMinScenes: number
+  recommendedMaxScenes: number
+}
+
+/**
+ * Derives a single S1 beat's natural duration in seconds without inflating short 3-7s beats to 10s.
+ */
+export function resolveSingleBeatDurationSec(beat: OriginalScriptBeat): number {
+  if (
+    typeof beat.startSec === 'number'
+    && Number.isFinite(beat.startSec)
+    && typeof beat.endSec === 'number'
+    && Number.isFinite(beat.endSec)
+    && beat.endSec > beat.startSec
+  ) {
+    return Math.max(2, beat.endSec - beat.startSec)
+  }
+  const spokenLen = (beat.dialogue || beat.voiceover || '').trim().length
+  if (spokenLen > 0) {
+    return Math.max(3, Math.round(spokenLen / 5.5))
+  }
+  const actionLen = (beat.visualAction || '').trim().length
+  if (actionLen > 0) {
+    return Math.max(3, Math.min(12, Math.round(actionLen / 18) + 2))
+  }
+  return Math.max(3, Math.round(18 / 5.5))
+}
+
+function estimateBeatSpanSec(beats: readonly OriginalScriptBeat[]): number {
+  let sum = 0
+  for (const b of beats) {
+    sum += resolveSingleBeatDurationSec(b)
+  }
+  return beats.length <= 1 ? Math.max(3, sum) : Math.max(10, sum)
+}
+
+/**
+ * Partitions a long-form S1 script (>= 180s and >= 16 beats or >= 3 chapters) into 3–6 balanced chunks
+ * aligned on chapter boundaries whenever possible, so S2 can rewrite all chunks in parallel.
+ */
+function partitionBeatsForParallelRewrite(
+  scopedBeats: readonly OriginalScriptBeat[],
+  chapters: readonly OriginalScriptChapter[] | null | undefined,
+  totalTargetSec: number,
+): Stage2RewriteChunk[] {
+  const rawGroups: Array<{ label: string; beats: OriginalScriptBeat[] }> = []
+
+  if (chapters && chapters.length >= 3) {
+    const targetChunkCount = Math.min(6, Math.max(3, Math.round(scopedBeats.length / 12)))
+    const idealBeatsPerChunk = Math.max(6, Math.ceil(scopedBeats.length / targetChunkCount))
+
+    let curLabels: string[] = []
+    let curBeats: OriginalScriptBeat[] = []
+    for (let i = 0; i < chapters.length; i += 1) {
+      const ch = chapters[i]
+      const chBeats = scopedBeats.filter(
+        (b) => b.beatIndex >= ch.beatStartIndex && b.beatIndex <= ch.beatEndIndex,
+      )
+      if (chBeats.length === 0) continue
+      const remainingChapters = chapters.length - i
+      const remainingChunksNeeded = Math.max(1, targetChunkCount - rawGroups.length)
+      const wouldOverflow = curBeats.length > 0
+        && (
+          curBeats.length >= idealBeatsPerChunk
+          || (curBeats.length + chBeats.length > idealBeatsPerChunk + 2 && remainingChapters >= remainingChunksNeeded - 1)
+        )
+        && rawGroups.length < targetChunkCount - 1
+      if (wouldOverflow) {
+        rawGroups.push({ label: curLabels.join(' / '), beats: curBeats })
+        curLabels = []
+        curBeats = []
+      }
+      curLabels.push(`第${ch.chapterIndex}章《${ch.title}》`)
+      curBeats.push(...chBeats)
+    }
+    if (curBeats.length > 0) {
+      rawGroups.push({ label: curLabels.join(' / '), beats: curBeats })
+    }
+  } else {
+    const targetChunkCount = Math.min(6, Math.max(3, Math.round(scopedBeats.length / 12)))
+    const chunkSize = Math.ceil(scopedBeats.length / targetChunkCount)
+    for (let start = 0; start < scopedBeats.length; start += chunkSize) {
+      const slice = scopedBeats.slice(start, start + chunkSize)
+      if (slice.length === 0) continue
+      rawGroups.push({
+        label: `节拍 #${slice[0].beatIndex}-#${slice[slice.length - 1].beatIndex}`,
+        beats: slice,
+      })
+    }
+  }
+
+  const weights = rawGroups.map((g) => estimateBeatSpanSec(g.beats))
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || 1
+  let allocatedSec = 0
+
+  return rawGroups.map((group, idx) => {
+    const isLast = idx === rawGroups.length - 1
+    const rawSec = isLast
+      ? Math.max(20, totalTargetSec - allocatedSec)
+      : Math.max(20, Math.round((totalTargetSec * weights[idx]) / totalWeight))
+    allocatedSec += rawSec
+    const minScenes = Math.max(3, Math.min(25, Math.round(Math.max(group.beats.length * 0.55, rawSec / 38))))
+    const maxScenes = Math.max(minScenes + 3, Math.min(35, Math.round(Math.max(group.beats.length * 1.1, rawSec / 14))))
+    return {
+      chunkIndex: idx,
+      label: group.label,
+      beats: group.beats,
+      targetSec: rawSec,
+      recommendedMinScenes: minScenes,
+      recommendedMaxScenes: maxScenes,
+    }
+  })
+}
+
+export function buildStage2ProductReplacementInstruction(params: {
+  stageParams?: ScriptRewriteStageParams | null
+  inputPayload?: Partial<Pick<BatchItemDTO['inputPayload'], 'productName' | 'sellingPoints' | 'hookAngle' | 'ctaText'>> | null
+}): {
+  replaceProduct: boolean
+  targetProductName: string | null
+  productBrief?: ScriptRewriteStageParams['productBrief']
+  promptBlock: string
+} {
+  const stageParams = params.stageParams || undefined
+  const inputPayload = params.inputPayload || undefined
+
+  if (stageParams?.replaceProduct === false) {
+    return {
+      replaceProduct: false,
+      targetProductName: null,
+      productBrief: undefined,
+      promptBlock: '',
+    }
+  }
+
+  const mergedProductName = cleanText(stageParams?.productBrief?.productName)
+    || cleanText(inputPayload?.productName)
+  const mergedSellingPoints = stageParams?.productBrief?.sellingPoints?.length
+    ? stageParams.productBrief.sellingPoints
+    : inputPayload?.sellingPoints
+  const mergedHookAngle = cleanText(stageParams?.productBrief?.hookAngle)
+    || cleanText(inputPayload?.hookAngle)
+    || undefined
+  const mergedCtaText = cleanText(stageParams?.productBrief?.ctaText)
+    || cleanText(inputPayload?.ctaText)
+    || undefined
+
+  if (stageParams?.replaceProduct === true) {
+    if (!mergedProductName) {
+      return {
+        replaceProduct: false,
+        targetProductName: null,
+        productBrief: undefined,
+        promptBlock: '',
+      }
+    }
+    const productBrief: NonNullable<ScriptRewriteStageParams['productBrief']> = {
+      productName: mergedProductName,
+      ...(mergedSellingPoints && mergedSellingPoints.length > 0 ? { sellingPoints: mergedSellingPoints } : {}),
+      ...(mergedHookAngle ? { hookAngle: mergedHookAngle } : {}),
+      ...(mergedCtaText ? { ctaText: mergedCtaText } : {}),
+    }
+    const lines = [
+      '【带货商品替换要求（必须严格执行）】：',
+      `- 目标替换商品：「${mergedProductName}」`,
+      `- 请将原剧本/原视频中的原有商品、核心带货道具、产品痛点、使用演示桥段、口碑反转与口播话术，全面自然地替换为「${mergedProductName}」，严禁在改编后的任何场次、对白、旁白、花字或道具描写中残留原商品名称或无关品类。`,
+      `- 请围绕「${mergedProductName}」的真实消费场景、目标人群痛点、可拍视觉展示动作（如开箱/材质细节特写/对比体验/真实效果反馈）与带货转化钩子重写剧情冲突与台词，让剧情爽感与带货卖点高度匹配、自然种草不生硬。`,
+      ...(productBrief.sellingPoints && productBrief.sellingPoints.length > 0
+        ? [`- 核心卖点参考：${productBrief.sellingPoints.join('、')}`]
+        : []),
+      ...(productBrief.hookAngle ? [`- 切入钩子角度：${productBrief.hookAngle}`] : []),
+      ...(productBrief.ctaText ? [`- 引导转化话术：${productBrief.ctaText}`] : []),
+    ]
+    return {
+      replaceProduct: true,
+      targetProductName: mergedProductName,
+      productBrief,
+      promptBlock: lines.join('\n'),
+    }
+  }
+
+  const legacyBrief = stageParams?.productBrief || (
+    mergedProductName
+      ? {
+          productName: mergedProductName,
+          sellingPoints: mergedSellingPoints,
+          hookAngle: mergedHookAngle,
+          ctaText: mergedCtaText,
+        }
+      : undefined
+  )
+  return {
+    replaceProduct: false,
+    targetProductName: cleanText(legacyBrief?.productName) || null,
+    productBrief: legacyBrief,
+    promptBlock: legacyBrief ? `带货/商品植入信息：\n${JSON.stringify(legacyBrief, null, 2)}` : '',
+  }
+}
+
+async function executeStage2LongFormParallelCore(params: {
+  workspaceOwnerId: string
+  actorId: string
+  projectId: string
+  modelConfig: WorkflowModelConfig
+  item: BatchItemDTO
+  skill: WorkflowSkillDTO
+  stageParams: ScriptRewriteStageParams
+  stageModelOverride?: string | null
+  s1: OriginalScriptArtifact
+  scopedBeats: OriginalScriptBeat[]
+  effectiveChapters?: OriginalScriptChapter[] | null
+  resolvedDuration: ReturnType<typeof resolveStage2TargetDuration>
+  intensityLabel: string
+  productBrief?: ScriptRewriteStageParams['productBrief']
+  productPromptBlock?: string
+  targetProductName?: string | null
+  visualStyle: ReturnType<typeof resolveEffectiveWorkflowVisualStyle>
+  hasStructuredDialogueLines: boolean
+  effectiveSkillForQc: WorkflowSkillDTO
+  executionMeta?: WorkflowStageExecutionMeta
+}): Promise<RewrittenScriptArtifact> {
+  const chunks = partitionBeatsForParallelRewrite(
+    params.scopedBeats,
+    params.effectiveChapters,
+    params.resolvedDuration.targetSec,
+  )
+  const platformDefaultLlm = resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(), 'llm', {
+    userId: params.actorId,
+    actorId: params.actorId,
+    workspaceOwnerId: params.workspaceOwnerId,
+  })
+  const llmPriority = resolveStageLlmModelPriority({
+    stageModelOverride: params.stageModelOverride,
+    userSelectedTextModelKey: params.modelConfig.textModelKey,
+    platformDefaultLlmModelKey: platformDefaultLlm,
+    skillLlmModelKey: params.skill.modelPreferences?.llmModelKey,
+  })
+  const modelKey = llmPriority.requestedModelKey
+  const temperature = params.skill.modelPreferences?.temperature ?? params.modelConfig.textCreativity ?? 0.65
+
+  const recordUsage = (res: { modelKey: string; usage?: { inputTokens: number; outputTokens: number }; chargedCostCny?: number }) => {
+    if (!params.executionMeta) return
+    params.executionMeta.modelKey = res.modelKey
+    if (res.usage) {
+      params.executionMeta.usage = addUsage(params.executionMeta.usage, res.usage)
+    }
+    addChargedCost(params.executionMeta, res.chargedCostCny)
+  }
+
+  // Phase 1: Fast global bible + unified cast rename lock (~5-10s)
+  const outlineSummary = chunks.map((ch) => ({
+    part: `${ch.chunkIndex + 1}/${chunks.length}`,
+    label: ch.label,
+    targetSec: ch.targetSec,
+    beatRange: `${ch.beats[0]?.beatIndex}-${ch.beats[ch.beats.length - 1]?.beatIndex}`,
+    keyEvents: ch.beats.slice(0, 4).map((b) => (b.visualAction || b.dialogue).slice(0, 60)),
+  }))
+
+  const bibleSystemPrompt = [
+    params.skill.systemPrompt,
+    '---',
+    '【长剧并行改编 · 阶段一：全剧总纲与统一角色表】',
+    '当前为中长剧本并行洗稿的阶段一，你**只需输出全剧元数据与统一换皮角色表**（严禁在此步输出 scenes 或 fullScriptText，请保持内部思考极简、勿逐场推演正文，直接输出精简合法的 JSON 以便极速返回）。',
+    '严格只输出如下 JSON 对象：',
+    '{ "title": "新剧标题", "styleTag": "风格标签", "rewriteSummary": "一句话改编总纲", "changeHighlights": ["亮点1", "亮点2", "亮点3", "亮点4"], "hookLine3s": "开场3秒钩子台词", "conflictArc": { "hook": "", "escalation": "", "twistOrReveal": "", "climaxOrDemo": "", "ctaOrEnding": "" }, "characters": [{ "name": "新角色名", "role": "主角/反派/配角", "persona": "人设性格", "voiceTone": "声线语气" }], "characterRenameMap": { "原角色名": "新角色名" }, "locationRenameMap": { "原场景名": "新场景名" }, "propRenameMap": { "原道具或术语": "新道具或术语" } }',
+  ].join('\n\n')
+
+  const bibleUserPrompt = [
+    `洗稿强度：${params.intensityLabel}`,
+    `全剧目标总时长：约 ${params.resolvedDuration.targetSec} 秒（约 ${(params.resolvedDuration.targetSec / 60).toFixed(1)} 分钟，共分 ${chunks.length} 段并行改编）`,
+    params.visualStyle.prompt ? `项目锁定画面风格（${params.visualStyle.name || '指定画风'}）：${params.visualStyle.prompt}` : '',
+    params.stageParams.tone ? `目标语调/情绪风格：${params.stageParams.tone}` : '',
+    params.productPromptBlock || (params.productBrief ? `带货/商品植入信息：\n${JSON.stringify(params.productBrief, null, 2)}` : ''),
+    params.stageParams.customInstruction ? `导演特别指示：${params.stageParams.customInstruction}` : '',
+    `原剧本总览：\n${JSON.stringify({
+      title: params.s1.title,
+      summary: params.s1.summary,
+      hookAnalysis: params.s1.hookAnalysis,
+      characters: params.s1.characters,
+      locations: params.s1.locations,
+      props: params.s1.props,
+      outline: outlineSummary,
+    }, null, 2)}`,
+  ].filter(Boolean).join('\n\n')
+
+  const bibleRes = await callWorkflowLlmJson({
+    workspaceOwnerId: params.workspaceOwnerId,
+    actorId: params.actorId,
+    projectId: params.projectId,
+    action: 'batch-workflow.script_rewrite.bible',
+    modelKey,
+    temperature,
+    systemPrompt: bibleSystemPrompt,
+    userPrompt: bibleUserPrompt,
+    maxTokens: 12000,
+  })
+  recordUsage(bibleRes)
+  const bibleRaw = bibleRes.json
+
+  const lockedTitle = cleanText(bibleRaw.title, params.s1.title || params.item.title)
+  const lockedStyleTag = cleanText(bibleRaw.styleTag, params.skill.name)
+  const lockedCharacters = (Array.isArray(bibleRaw.characters) ? bibleRaw.characters : []).map((entry, idx) => {
+    const obj = asRecord(entry)
+    return {
+      name: cleanText(obj.name, idx === 0 ? '主角' : `角色${idx + 1}`),
+      role: cleanText(obj.role, idx === 0 ? '主角' : '配角'),
+      persona: cleanText(obj.persona, '性格鲜明、立体真实'),
+      voiceTone: cleanText(obj.voiceTone, '自然口语、节奏明快'),
+    }
+  })
+  const lockedRenameMap = asRecord(bibleRaw.characterRenameMap)
+  const lockedLocationRenameMap = asRecord(bibleRaw.locationRenameMap)
+  const lockedPropRenameMap = asRecord(bibleRaw.propRenameMap)
+  const lockedArc = asRecord(bibleRaw.conflictArc)
+
+  // Phase 2: Parallel chunk scene rewrites (concurrency 4 -> 4x-5x wall-clock speedup!)
+  const chunkSystemPrompt = [
+    params.skill.systemPrompt,
+    '---',
+    '【长剧并行改编 · 阶段二：分段场次精写】',
+    '你正在负责整部长剧中的其中一个连续段落，必须严格沿用已锁定的全剧角色名、人设、画风与冲突弧线，确保前后无缝衔接。',
+    '严格要求：',
+    '1. 只输出 JSON 对象 `{ "scenes": [ ... ] }`，**不要**输出 fullScriptText / characters / conflictArc 等重复字段。',
+    '2. 每条 scene 必须包含：`sceneIndex`（本段从 1 起算）、`sourceBeatId`（对应 S1 节拍 beatIndex 字符串）、`location`、`beat`、`visualAction`、`dialogue`、`voiceover`、`onscreenText`、`highlightNote`、`durationSec`（10-60 秒整数，视对白密度合理分配）。',
+    '3. 完整保留本段的核心剧情、人物对手戏与对白体量，各场 durationSec 之和必须贴近本段目标时长，严禁压缩跳戏！',
+  ].join('\n\n')
+
+  const chunkScenesList = await mapWithConcurrency(chunks, async (chunk) => {
+    const prevChunk = chunks[chunk.chunkIndex - 1]
+    const nextChunk = chunks[chunk.chunkIndex + 1]
+    const prevTail = prevChunk?.beats[prevChunk.beats.length - 1]
+    const nextHead = nextChunk?.beats[0]
+
+    const chunkUserPrompt = [
+      `正在改编全剧第 ${chunk.chunkIndex + 1}/${chunks.length} 段（${chunk.label}）：`,
+      `洗稿强度：${params.intensityLabel}`,
+      `本段目标时长：约 ${chunk.targetSec} 秒，请展开为 ${chunk.recommendedMinScenes}-${chunk.recommendedMaxScenes} 场（各场 durationSec 之和应落在 ${Math.round(chunk.targetSec * 0.85)}-${Math.round(chunk.targetSec * 1.15)} 秒之间）。`,
+      params.hasStructuredDialogueLines
+        ? '台词结构说明：本段 beats 中的 dialogueLines 已区分说话人（speaker）、发声方式（dialogue/offscreen/voiceover/inner_monologue/group）及跨镜衔接（span），请忠实承接。'
+        : '',
+      params.visualStyle.prompt ? `项目锁定画面风格（${params.visualStyle.name || '指定画风'}）：${params.visualStyle.prompt}` : '',
+      params.stageParams.tone ? `目标语调/情绪风格：${params.stageParams.tone}` : '',
+      params.productPromptBlock || (params.productBrief ? `带货/商品植入信息：\n${JSON.stringify(params.productBrief, null, 2)}` : ''),
+      params.stageParams.customInstruction ? `导演特别指示：${params.stageParams.customInstruction}` : '',
+      `已锁定的全剧设定（所有角色名、场景名、道具术语与风格必须全篇严格一致，严禁原片旧名回流）：\n${JSON.stringify({
+        title: lockedTitle,
+        styleTag: lockedStyleTag,
+        ...(params.targetProductName ? { targetProductName: params.targetProductName } : {}),
+        conflictArc: lockedArc,
+        characters: lockedCharacters,
+        characterRenameMap: lockedRenameMap,
+        ...(Object.keys(lockedLocationRenameMap).length > 0 ? { locationRenameMap: lockedLocationRenameMap } : {}),
+        ...(Object.keys(lockedPropRenameMap).length > 0 ? { propRenameMap: lockedPropRenameMap } : {}),
+      }, null, 2)}`,
+      prevTail ? `上一段结尾衔接（仅供参考，勿重复改写）：${prevTail.sceneHeading} — ${(prevTail.dialogue || prevTail.visualAction).slice(0, 120)}` : '',
+      nextHead ? `下一段开头走向（仅供参考，勿提前写完）：${nextHead.sceneHeading} — ${(nextHead.dialogue || nextHead.visualAction).slice(0, 120)}` : '',
+      `本段必须完整改编的 S1 原剧本节拍（共 ${chunk.beats.length} 拍）：\n${JSON.stringify(chunk.beats, null, 2)}`,
+    ].filter(Boolean).join('\n\n')
+
+    const chunkMaxTokens = Math.min(20000, Math.max(8000, 3000 + chunk.recommendedMaxScenes * 550))
+    let lastError: unknown = null
+    for (let attempt = 0; attempt <= 1; attempt += 1) {
+      try {
+        const res = await callWorkflowLlmJson({
+          workspaceOwnerId: params.workspaceOwnerId,
+          actorId: params.actorId,
+          projectId: params.projectId,
+          action: `batch-workflow.script_rewrite.chunk_${chunk.chunkIndex + 1}`,
+          modelKey,
+          temperature,
+          systemPrompt: chunkSystemPrompt,
+          userPrompt: attempt === 0
+            ? chunkUserPrompt
+            : `${chunkUserPrompt}\n\n上一次输出缺少有效 scenes JSON 数组，请严格只输出 { "scenes": [...] }，不要解释。`,
+          maxTokens: chunkMaxTokens,
+        })
+        recordUsage(res)
+        const rawScenes = Array.isArray(res.json.scenes) ? res.json.scenes : []
+        if (rawScenes.length === 0) {
+          throw new Error(`第 ${chunk.chunkIndex + 1} 段返回空 scenes`)
+        }
+        return rawScenes
+      } catch (err) {
+        lastError = err
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(`第 ${chunk.chunkIndex + 1} 段洗稿失败`)
+  })
+
+  // Phase 3: Stitch chunks in order, renumber 1..N, normalize, and run QC
+  const stitchedRawScenes = chunkScenesList
+    .flat()
+    .slice(0, WORKFLOW_MAX_SHOTS)
+    .map((entry, idx) => ({
+      ...asRecord(entry),
+      sceneIndex: idx + 1,
+    }))
+
+  const combinedRaw: Record<string, unknown> = {
+    ...bibleRaw,
+    title: lockedTitle,
+    styleTag: lockedStyleTag,
+    characters: lockedCharacters,
+    scenes: stitchedRawScenes,
+    fullScriptText: '',
+  }
+
+  assertStrictWorkflowArtifact('script_rewrite', combinedRaw)
+  const artifact = normalizeStage2RewrittenScript(combinedRaw, params.item, params.skill, params.stageParams)
+  assertNormalizedWorkflowArtifact('script_rewrite', artifact)
+  const report = evaluateWorkflowQuality({
+    stage: 'script_rewrite',
+    artifact,
+    qcRules: params.effectiveSkillForQc.qcRules,
+    retryCount: 0,
+  })
+  if (params.executionMeta) params.executionMeta.qcReport = report
+  if (report.status === 'failed') {
+    throw new ApiError('QC_FAILED', {
+      message: `质量检查未通过：${report.violations.map((v) => v.message).join('；')}`,
+      qc: report as unknown as Record<string, unknown>,
+    })
+  }
+  return { ...artifact, qc: report }
 }
 
 async function executeStage2ScriptRewriteCore(params: {
@@ -1546,23 +2684,147 @@ async function executeStage2ScriptRewriteCore(params: {
         ? 'heavy（深度翻拍：仅保留爆款情绪骨架，彻底重构人设、世界观与视觉桥段）'
         : 'medium（结构改编：复用节奏骨架，原创换皮角色、场景与核心台词）'
 
-  const productBrief = params.stageParams.productBrief || (
-    params.item.inputPayload.productName
+  const productReplacement = buildStage2ProductReplacementInstruction({
+    stageParams: params.stageParams,
+    inputPayload: params.item.inputPayload,
+  })
+  const productBrief = productReplacement.productBrief
+
+  const selectedChapterSet = Array.isArray(params.stageParams.chapterIndices) && params.stageParams.chapterIndices.length > 0
+    ? new Set(params.stageParams.chapterIndices.map((n) => Math.floor(Number(n))).filter((n) => Number.isFinite(n) && n >= 1))
+    : null
+  const s1Chapters = s1?.chapters && s1.chapters.length > 0 ? s1.chapters : undefined
+  const selectedChapters = selectedChapterSet && s1Chapters
+    ? s1Chapters.filter((ch) => selectedChapterSet.has(ch.chapterIndex))
+    : null
+  const scopedBeats = s1
+    ? (selectedChapters && selectedChapters.length > 0
+        ? s1.beats.filter((b) => selectedChapters.some((ch) => b.beatIndex >= ch.beatStartIndex && b.beatIndex <= ch.beatEndIndex))
+        : s1.beats)
+    : []
+  const compactBeats = scopedBeats.length > 80
+    ? scopedBeats.map((b) => ({
+        beatIndex: b.beatIndex,
+        timecode: b.timecode,
+        sceneHeading: b.sceneHeading,
+        visualAction: b.visualAction.slice(0, 140),
+        dialogue: b.dialogue.slice(0, 180),
+        ...(b.voiceover ? { voiceover: b.voiceover.slice(0, 140) } : {}),
+        ...(b.dialogueLines && b.dialogueLines.length > 0
+          ? {
+              dialogueLines: b.dialogueLines.map((line) => ({
+                speaker: line.speaker,
+                delivery: line.delivery,
+                text: line.text.slice(0, 140),
+                ...(line.span && line.span !== 'single' ? { span: line.span } : {}),
+                ...(line.emotion ? { emotion: line.emotion } : {}),
+              })),
+            }
+          : {}),
+      }))
+    : scopedBeats
+  const hasStructuredDialogueLines = scopedBeats.some((b) => Array.isArray(b.dialogueLines) && b.dialogueLines.length > 0)
+  const scopedFullScriptText = s1
+    ? (selectedChapters && selectedChapters.length > 0
+        ? undefined
+        : scopedBeats.length > 12 && !s1.editedScriptText
+          ? undefined
+          : (s1.editedScriptText ?? s1.fullScriptText).slice(0, 32000))
+    : undefined
+
+  const resolvedDuration = resolveStage2TargetDuration({
+    stageParams: params.stageParams,
+    inputPayload: params.item.inputPayload,
+    s1,
+    selectedChapterIndices: selectedChapters?.map((ch) => ch.chapterIndex),
+  })
+  const effectiveChapters = selectedChapters && selectedChapters.length > 0 ? selectedChapters : s1Chapters
+  const visualStyle = resolveEffectiveWorkflowVisualStyle(params.modelConfig)
+
+  // Relax legacy short-video maxShots / maxChars QC bounds for mid/long-form scripts (> 60s or > 8 beats)
+  const effectiveSkillForQc: WorkflowSkillDTO =
+    (resolvedDuration.targetSec > 60 || scopedBeats.length > 8) && params.skill.qcRules
       ? {
-          productName: params.item.inputPayload.productName,
-          sellingPoints: params.item.inputPayload.sellingPoints,
-          hookAngle: params.item.inputPayload.hookAngle,
-          ctaText: params.item.inputPayload.ctaText,
+          ...params.skill,
+          qcRules: {
+            ...params.skill.qcRules,
+            maxShots: undefined,
+            maxChars: undefined,
+          },
         }
-      : undefined
-  )
+      : params.skill
+
+  // Fast parallel chunked rewrite for long multi-chapter/multi-beat scripts (>= 180s and >= 16 beats or >= 3 chapters)
+  if (
+    s1
+    && resolvedDuration.targetSec >= 180
+    && (scopedBeats.length >= 16 || (effectiveChapters && effectiveChapters.length >= 3))
+  ) {
+    return await executeStage2LongFormParallelCore({
+      workspaceOwnerId: params.workspaceOwnerId,
+      actorId: params.actorId,
+      projectId: params.projectId,
+      modelConfig: params.modelConfig,
+      item: params.item,
+      skill: params.skill,
+      stageParams: params.stageParams,
+      stageModelOverride: params.stageModelOverride,
+      s1,
+      scopedBeats,
+      effectiveChapters,
+      resolvedDuration,
+      intensityLabel,
+      productBrief,
+      productPromptBlock: productReplacement.promptBlock,
+      targetProductName: productReplacement.replaceProduct ? productReplacement.targetProductName : null,
+      visualStyle,
+      hasStructuredDialogueLines,
+      effectiveSkillForQc,
+      executionMeta: params.executionMeta,
+    })
+  }
+
+  const sourceScriptLength = (s1 ? (s1.editedScriptText ?? s1.fullScriptText) : fallbackPasted).length
+  const isLongFormRewrite = resolvedDuration.targetSec > 90 || scopedBeats.length > 10
+  const recommendedMinScenes = isLongFormRewrite
+    ? Math.max(8, Math.min(WORKFLOW_MAX_SHOTS - 10, Math.round(Math.max(scopedBeats.length * 0.65, resolvedDuration.targetSec / 35))))
+    : 4
+  const recommendedMaxScenes = isLongFormRewrite
+    ? Math.max(recommendedMinScenes + 6, Math.min(WORKFLOW_MAX_SHOTS, Math.round(Math.max(scopedBeats.length * 1.15, resolvedDuration.targetSec / 14))))
+    : 8
+  const durationInstruction = resolvedDuration.mode === 'follow_source'
+    ? (resolvedDuration.sourceSec
+        ? `目标总时长：约 ${resolvedDuration.targetSec} 秒（约 ${(resolvedDuration.targetSec / 60).toFixed(1)} 分钟，跟随原片/原剧本时长与节奏，请贴近原片约 ${resolvedDuration.targetSec} 秒分配各场次 durationSec，不要强行压缩或改写成 30 秒或 180 秒）`
+        : `目标总时长：跟随原剧本自然篇幅与节奏（参考约 ${resolvedDuration.targetSec} 秒，按原剧情节拍自然展开，不要强行压缩为 30 秒）`)
+    : `目标总时长：${resolvedDuration.targetSec} 秒（用户指定的目标时长，请严格按总时长约 ${resolvedDuration.targetSec} 秒合理分配各场次 durationSec）`
+
+  const longFormFidelityInstruction = isLongFormRewrite
+    ? `中长剧篇幅与场次红线（必须严格遵守，优先级高于示例中的 30 秒短片模板）：上游原剧本约 ${resolvedDuration.targetSec} 秒（约 ${(resolvedDuration.targetSec / 60).toFixed(1)} 分钟）、共 ${scopedBeats.length || '多个'} 个节拍（约 ${sourceScriptLength} 字）。请完整保留故事主线、人物弧线与对话体量，展开为约 ${recommendedMinScenes}-${recommendedMaxScenes} 个场次（每场 durationSec 可按实际对话量自然分配在 10-60 秒，总和必须贴近 ${resolvedDuration.targetSec} 秒，允许范围 ${Math.round(resolvedDuration.targetSec * 0.85)}-${Math.round(resolvedDuration.targetSec * 1.15)} 秒），严禁把中长剧本压缩成 4-7 场或大幅删减剧情与台词！`
+    : ''
+  const skipDuplicateFullTextInstruction = (resolvedDuration.targetSec > 60 || scopedBeats.length > 8)
+    ? '提速要求：JSON 中的 "fullScriptText" 请直接输出空字符串 ""（系统会自动根据 scenes 完整拼装），避免重复输出浪费生成时间。'
+    : ''
 
   const userPrompt = [
-    '请基于以下上游【S1 原剧本解析】与编导洗稿参数，输出严格 JSON 格式的 S2【洗稿新剧本】：',
+    '请基于以下上游【S1 原剧本解析】与编导洗稿参数，输出严格 JSON 格式的 S2【洗稿新剧本】（洗出来的每段都必须是可直接开拍的实拍剧本：全片统一换皮人物/场景/道具零旧名回流，visualAction 采用「地点建立+景别动作链」写法，dialogue 逐句口语短台词每句一行）：',
+    s1 && s1.beats.length > 0
+      ? '对齐要求：若某场次改编自 S1 原剧本的某个节拍，请在对应 scene 对象中填写 "sourceBeatId"（字符串形式的对应 beatIndex，例如 "1"）；若是全新新增场次则省略或填 null。'
+      : '',
+    hasStructuredDialogueLines
+      ? '台词结构说明：S1 节拍中的 dialogueLines 已按时间顺序列出说话人（speaker）、发声方式（dialogue 镜头内对白 / offscreen 画外音 / voiceover 旁白 / inner_monologue 内心独白 / group 群杂）及跨镜衔接（span），请在洗稿时准确承接一镜多台词、跨镜头台词与画外音/旁白层次。'
+      : '',
     `洗稿强度：${intensityLabel}`,
-    `目标总时长：${params.stageParams.targetDurationSec || params.item.inputPayload.durationTargetSec || s1?.estimatedDurationSec || 30} 秒`,
+    durationInstruction,
+    longFormFidelityInstruction,
+    skipDuplicateFullTextInstruction,
+    selectedChapters && selectedChapters.length > 0
+      ? `洗稿范围（按章洗稿）：仅改写以下指定章节，但严格沿用全片角色设定与前后剧情连贯性：${selectedChapters.map((ch) => `第${ch.chapterIndex}章《${ch.title}》(${ch.timecode})`).join('、')}`
+      : '',
+    visualStyle.prompt
+      ? `项目锁定画面风格（${visualStyle.name || '指定画风'}，请让场景氛围、服化道描写及对白语种/口音与该画风保持一致）：${visualStyle.prompt}`
+      : '',
     params.stageParams.tone ? `目标语调/情绪风格：${params.stageParams.tone}` : '',
-    productBrief ? `带货/商品植入信息：\n${JSON.stringify(productBrief, null, 2)}` : '',
+    productReplacement.promptBlock,
     params.stageParams.customInstruction ? `导演特别指示：${params.stageParams.customInstruction}` : '',
     params.item.inputPayload.styleNotes ? `风格补充备注：${params.item.inputPayload.styleNotes}` : '',
     s1
@@ -1575,28 +2837,49 @@ async function executeStage2ScriptRewriteCore(params: {
           characters: s1.characters,
           locations: s1.locations,
           props: s1.props,
-          beats: s1.beats,
-          fullScriptText: s1.editedScriptText ?? s1.fullScriptText,
+          ...(s1Chapters ? { chapters: s1Chapters } : {}),
+          beats: compactBeats,
+          ...(scopedFullScriptText ? { fullScriptText: scopedFullScriptText } : {}),
         }, null, 2)}`
       : `原始导入剧本文本：\n${fallbackPasted}`,
   ].filter(Boolean).join('\n\n')
 
+  const estimatedOutputScenes = Math.max(
+    scopedBeats.length,
+    Math.ceil(resolvedDuration.targetSec / 18),
+  )
+  const maxTokens = Math.min(32000, Math.max(8000, 3000 + estimatedOutputScenes * 550))
+
   return await generateStageLlmArtifactWithQc({
     stage: 'script_rewrite',
-    skill: params.skill,
+    skill: effectiveSkillForQc,
     systemPrompt: buildSystemPromptWithExamples(params.skill),
     userPrompt,
-    invoke: async (prompt, maxTokens) => await callWorkflowLlmJson({
-      workspaceOwnerId: params.workspaceOwnerId,
-      actorId: params.actorId,
-      projectId: params.projectId,
-      action: 'batch-workflow.script_rewrite',
-      modelKey: cleanText(params.stageModelOverride) || params.skill.modelPreferences?.llmModelKey || params.modelConfig.textModelKey,
-      temperature: params.modelConfig.textCreativity ?? params.skill.modelPreferences?.temperature ?? 0.65,
-      systemPrompt: buildSystemPromptWithExamples(params.skill),
-      userPrompt: prompt,
-      ...(maxTokens !== undefined ? { maxTokens } : {}),
-    }),
+    maxTokens,
+    invoke: async (prompt, tokenBudget) => {
+      const llmPriority = resolveStageLlmModelPriority({
+        stageModelOverride: params.stageModelOverride,
+        userSelectedTextModelKey: params.modelConfig.textModelKey,
+        platformDefaultLlmModelKey: resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(), 'llm', {
+          userId: params.actorId,
+          actorId: params.actorId,
+          workspaceOwnerId: params.workspaceOwnerId,
+        }),
+        skillLlmModelKey: params.skill.modelPreferences?.llmModelKey,
+      })
+      return await callWorkflowLlmJson({
+        workspaceOwnerId: params.workspaceOwnerId,
+        actorId: params.actorId,
+        projectId: params.projectId,
+        action: 'batch-workflow.script_rewrite',
+        modelKey: llmPriority.requestedModelKey,
+        explicitModel: llmPriority.explicitRequested,
+        temperature: params.skill.modelPreferences?.temperature ?? params.modelConfig.textCreativity ?? 0.65,
+        systemPrompt: buildSystemPromptWithExamples(params.skill),
+        userPrompt: prompt,
+        ...(tokenBudget !== undefined ? { maxTokens: tokenBudget } : {}),
+      })
+    },
     validateRaw: (json) => assertStrictWorkflowArtifact('script_rewrite', json),
     normalize: (json) => normalizeStage2RewrittenScript(json, params.item, params.skill, params.stageParams),
     validateNormalized: (artifact) => assertNormalizedWorkflowArtifact('script_rewrite', artifact),
@@ -1621,8 +2904,7 @@ async function executeStage3AssetExtractLlmCore(params: {
     throw new ApiError('INVALID_PARAMS', { message: '请先完成 S2 剧本洗稿（或导入原剧本），再执行 S3 资产解析。' })
   }
 
-  const preferWorkspaceReuse = params.stageParams.preferWorkspaceReuse !== false
-  const maxAssetsPerKind = toNumber(params.stageParams.maxAssetsPerKind, 4, 1, 10)
+  const preferWorkspaceReuse = params.stageParams.preferWorkspaceReuse === true
   const videoAspectRatio = params.modelConfig.videoAspectRatio || params.item.inputPayload.aspectRatio || '9:16'
 
   const allWorkspaceMaterials = preferWorkspaceReuse
@@ -1633,16 +2915,21 @@ async function executeStage3AssetExtractLlmCore(params: {
     allWorkspaceMaterials.filter((m) => m.type === 'audio').map((m) => [m.id, m]),
   )
 
-  const existingCatalogHint = workspaceImageMaterials.slice(0, 40).map((m) => ({
+  const existingCatalogHint = workspaceImageMaterials.slice(0, 60).map((m) => ({
     title: m.title,
     category: frameosAssetCategoryFromMetadata(m.metadata),
     aliases: frameosAssetAliasesFromMetadata(m.metadata),
   }))
 
+  const visualStyle = resolveEffectiveWorkflowVisualStyle(params.modelConfig)
   const userPrompt = [
     '请基于以下剧本内容，提炼全片需要的视觉资产清单（character / location / prop），每条 imagePrompt 不超过 900 字符：',
+    visualStyle.prompt
+      ? `项目锁定画面风格（${visualStyle.name || '指定画风'}，必须严格写入 styleBible 并落实到每条资产的 imagePrompt 中）：${visualStyle.prompt}`
+      : '',
     params.stageParams.artStyle ? `目标美术风格：${params.stageParams.artStyle}` : '',
-    `每类资产最多提取数量：${maxAssetsPerKind}`,
+    '资产提取数量要求：不限制角色（character）、场景（location）、道具/商品（prop）的提取数量，请完整提取剧本中所有出场的独立角色、出现的独立场景以及关键道具/商品，禁止因数量限制遗漏任何角色、场景或道具；仅对同一实体同一视觉阶段的不同称呼/别名做去重合并。',
+    '人物、物品与环境三类因果变体及先主后变体要求（防后续视频穿帮）：人物除年龄阶段与变身形态外，凡因剧本明确事件产生持续性外貌/身体/服饰变化（如受伤前与受伤后、换装前与换装后、战损/落水/康复前后）；物品凡因明确动作/事件产生持续性物理变化（如完好→破损/碎裂/捏皱/裂口/溅满泡沫/点亮）；环境/场景凡因昼夜/天气/破坏/改造产生持续性形态变化（如白天→暴雨夜、整洁→砸乱/漫水、停产蒙布→通电开工），三类资产都必须按因果先后拆分独立资产。同一实体先输出 1 个无 sourceAssetId 的主体基础资产（文生图定脸/定形/定空间），所有同实体因果衍生变体排在主体之后并强制填写 sourceAssetId 指向主体或直接前置阶段资产 id（由系统强制先出主图再走图生图锁定一致）；因前态严禁提前混入后期伤痕/破损/污渍，并在 roleOrUsage 写明所处阶段区间。有台词的主要角色请尽量填写简洁准确的 voiceProfile 供 S4 声线绑定。',
     params.stageParams.customInstruction ? `美术指导补充要求：${params.stageParams.customInstruction}` : '',
     existingCatalogHint.length > 0
       ? `当前工作区已有素材参考名称（若角色/场景/商品定位匹配，可沿用相同简洁名称以便自动复用）：\n${JSON.stringify(existingCatalogHint, null, 2)}`
@@ -1656,40 +2943,167 @@ async function executeStage3AssetExtractLlmCore(params: {
             characters: s1.characters,
             locations: s1.locations,
             props: s1.props,
+            beats: s1.beats,
             fullScriptText: s1.editedScriptText ?? s1.fullScriptText,
           }, null, 2)}`
         : `粘贴剧本：\n${params.item.inputPayload.pastedScript}`,
   ].filter(Boolean).join('\n\n')
+
+  const estimatedEntityCount =
+    (s2?.characters?.length || s1?.characters?.length || 0)
+    + (s2?.scenes?.length || s1?.locations?.length || 0)
+    + (s1?.props?.length || 0)
+  const maxTokens = Math.min(32000, Math.max(8000, 3000 + estimatedEntityCount * 450))
 
   return await generateStageLlmArtifactWithQc({
     stage: 'asset_extraction',
     skill: params.skill,
     systemPrompt: buildSystemPromptWithExamples(params.skill),
     userPrompt,
-    invoke: async (prompt, maxTokens) => await callWorkflowLlmJson({
-      workspaceOwnerId: params.workspaceOwnerId,
-      actorId: params.actorId,
-      projectId: params.projectId,
-      action: 'batch-workflow.asset_extraction',
-      modelKey: cleanText(params.stageModelOverride) || params.skill.modelPreferences?.llmModelKey || params.modelConfig.textModelKey,
-      temperature: Math.min(0.45, params.modelConfig.textCreativity ?? 0.35),
-      systemPrompt: buildSystemPromptWithExamples(params.skill),
-      userPrompt: prompt,
-      ...(maxTokens !== undefined ? { maxTokens } : {}),
-    }),
+    maxTokens,
+    invoke: async (prompt, tokenBudget) => {
+      const llmPriority = resolveStageLlmModelPriority({
+        stageModelOverride: params.stageModelOverride,
+        userSelectedTextModelKey: params.modelConfig.textModelKey,
+        platformDefaultLlmModelKey: resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(), 'llm', {
+          userId: params.actorId,
+          actorId: params.actorId,
+          workspaceOwnerId: params.workspaceOwnerId,
+        }),
+        skillLlmModelKey: params.skill.modelPreferences?.llmModelKey,
+      })
+      return await callWorkflowLlmJson({
+        workspaceOwnerId: params.workspaceOwnerId,
+        actorId: params.actorId,
+        projectId: params.projectId,
+        action: 'batch-workflow.asset_extraction',
+        modelKey: llmPriority.requestedModelKey,
+        explicitModel: llmPriority.explicitRequested,
+        temperature: params.skill.modelPreferences?.temperature ?? Math.min(0.45, params.modelConfig.textCreativity ?? 0.35),
+        systemPrompt: buildSystemPromptWithExamples(params.skill),
+        userPrompt: prompt,
+        ...(tokenBudget !== undefined ? { maxTokens: tokenBudget } : {}),
+      })
+    },
     validateRaw: (json) => assertStrictWorkflowArtifact('asset_extraction', json),
     normalize: (json) => normalizeStage3Assets({
       raw: json,
       projectId: params.projectId,
       videoAspectRatio,
+      imageAspectRatio: params.modelConfig.imageAspectRatio,
       preferWorkspaceReuse,
-      maxAssetsPerKind,
       workspaceImageMaterials,
       workspaceAudioById,
     }),
     validateNormalized: (artifact) => assertNormalizedWorkflowArtifact('asset_extraction', artifact),
     executionMeta: params.executionMeta,
   })
+}
+
+const SELF_CONTAINED_ASSET_STYLE_RE =
+  /(基于参考图|反打视角|三视图|设定图|摄影棚|棚拍|纯白背景|纯浅灰背景|纯色背景|均匀柔光|电影级质感|电影大画幅|商业实拍|实拍质感|写实人物|二次元|国漫|水墨|赛博|8K|4K|定妆照|空镜场景|静物摄影)/i
+
+/**
+ * Composes the actual prompt submitted to the S3B image model without mutating `asset.imagePrompt`.
+ * - Preserves reference-image editing prompts (e.g. location reverse-angle shots) and self-contained
+ *   custom Skill prompts (e.g., studio turnaround sheets) verbatim without duplicating visual style
+ *   prefixes or injecting full-drama multi-scene palettes/lighting.
+ * - Avoids duplicate `统一风格锚点：` appending on regenerations.
+ * - Still injects a clean style anchor when the asset prompt is brief / lacks style directives.
+ */
+export function composeStage3AssetImagePrompt(params: {
+  asset: Pick<WorkflowAssetItem, 'kind' | 'name' | 'description' | 'imagePrompt' | 'sourceAssetId'>
+  artifact: Pick<AssetsArtifact, 'styleBible' | 'colorPalette' | 'lightingDirection'>
+  visualStyle?: { prompt?: string | null } | null
+  hasReferenceImage?: boolean
+  maxChars?: number
+}): string {
+  const maxChars = params.maxChars ?? ASSET_IMAGE_PROMPT_MAX_CHARS
+  const rawPrompt = cleanText(params.asset.imagePrompt, params.asset.description || params.asset.name)
+  if (!rawPrompt) return ''
+
+  // Never append style anchors onto reference-image edits or already-anchored prompts.
+  if (params.hasReferenceImage || rawPrompt.includes('统一风格锚点：')) {
+    if (
+      params.hasReferenceImage
+      && params.asset.sourceAssetId
+      && !rawPrompt.includes('基于参考图')
+    ) {
+      const causalAnchorPrefix = params.asset.kind === 'character'
+        ? '基于参考图中同一人物的五官、肤色、发色、发型与身形严格保持同一身份，按以下当前阶段状态生成：'
+        : params.asset.kind === 'prop'
+          ? '基于参考图中同一物品的造型轮廓、比例、材质与表面纹理严格保持同一物件，按以下当前因果状态变化生成：'
+          : '基于参考图中同一空间的建筑结构、门窗方位、固定陈设与空间比例严格保持同一场景（纯空镜无人物），按以下当前时段/天气/因果状态变化生成：'
+      return clampImagePrompt(`${causalAnchorPrefix}${rawPrompt.replace(/。{2,}/g, '。')}`, maxChars)
+    }
+    return clampImagePrompt(rawPrompt.replace(/。{2,}/g, '。'), maxChars)
+  }
+
+  const visualPrompt = cleanText(params.visualStyle?.prompt)
+  const styleBible = cleanText(params.artifact.styleBible)
+  const overlapsVisual = Boolean(visualPrompt && rawPrompt.includes(visualPrompt.slice(0, Math.min(12, visualPrompt.length))))
+  const overlapsBible = Boolean(styleBible && rawPrompt.includes(styleBible.slice(0, Math.min(12, styleBible.length))))
+  const hasSelfContainedStyle =
+    rawPrompt.length >= 60
+    && (overlapsVisual || overlapsBible || SELF_CONTAINED_ASSET_STYLE_RE.test(rawPrompt))
+
+  if (hasSelfContainedStyle) {
+    return clampImagePrompt(rawPrompt.replace(/。{2,}/g, '。'), maxChars)
+  }
+
+  const stylePromptPrefix =
+    visualPrompt
+    && !rawPrompt.includes(visualPrompt.slice(0, Math.min(12, visualPrompt.length)))
+    && !styleBible.includes(visualPrompt.slice(0, Math.min(12, visualPrompt.length)))
+      ? visualPrompt
+      : ''
+  const styleBiblePart =
+    styleBible && !rawPrompt.includes(styleBible.slice(0, Math.min(12, styleBible.length)))
+      ? styleBible
+      : ''
+  const styleAnchor = [
+    stylePromptPrefix,
+    styleBiblePart,
+    params.artifact.colorPalette ? `色板：${params.artifact.colorPalette}` : '',
+    params.artifact.lightingDirection ? `光影：${params.artifact.lightingDirection}` : '',
+  ].filter(Boolean).join('；')
+
+  if (!styleAnchor) {
+    return clampImagePrompt(rawPrompt, maxChars)
+  }
+  const cleanBase = rawPrompt.replace(/[。.\s]+$/g, '')
+  return clampImagePrompt(`${cleanBase}。统一风格锚点：${styleAnchor}`, maxChars)
+}
+
+function hasAssetReadyImage(asset: Pick<WorkflowAssetItem, 'storageKey' | 'imageUrl'> | null | undefined): boolean {
+  if (!asset) return false
+  return Boolean(cleanText(asset.storageKey) || cleanText(asset.imageUrl))
+}
+
+function isAssetInFlight(asset: Pick<WorkflowAssetItem, 'status' | 'awaitingSourceAsset' | 'versions'> | null | undefined): boolean {
+  if (!asset) return false
+  return asset.status === 'queued'
+    || asset.status === 'processing'
+    || asset.awaitingSourceAsset === true
+    || (asset.versions || []).some((version) => version.status === 'queued' || version.status === 'processing')
+}
+
+function hasUnblockedAncestorInScope(
+  asset: WorkflowAssetItem,
+  byId: ReadonlyMap<string, WorkflowAssetItem>,
+  scheduledIds: ReadonlySet<string>,
+): boolean {
+  const visited = new Set<string>([asset.id])
+  let cur = asset.sourceAssetId ? byId.get(asset.sourceAssetId) : undefined
+  while (cur) {
+    if (visited.has(cur.id)) return false
+    visited.add(cur.id)
+    if (hasAssetReadyImage(cur) || cleanText(cur.referenceImageUrl)) return true
+    if (!scheduledIds.has(cur.id) && !isAssetInFlight(cur)) return false
+    if (!cur.sourceAssetId) return true
+    cur = byId.get(cur.sourceAssetId)
+  }
+  return true
 }
 
 async function submitStage3AssetImageTasks(params: {
@@ -1709,6 +3123,7 @@ async function submitStage3AssetImageTasks(params: {
   taskIds: string[]
   submittedCount: number
   failedCount: number
+  deferredCount: number
 }> {
   const requestedImageModel = cleanText(params.imageModelKeyOverride) || params.modelConfig.imageModelKey
   const resolved = await resolveValidatedModelForStage({
@@ -1724,9 +3139,52 @@ async function submitStage3AssetImageTasks(params: {
   const taskIds: string[] = []
   let submittedCount = 0
   let failedCount = 0
-  const targets = params.artifact.items.filter((asset) => (params.assetItemIds && params.assetItemIds.length > 0
-    ? params.assetItemIds.includes(asset.id)
+  const explicitSelection = Boolean(params.assetItemIds && params.assetItemIds.length > 0)
+  const rawTargets = params.artifact.items.filter((asset) => (explicitSelection
+    ? params.assetItemIds!.includes(asset.id)
     : asset.status === 'pending' || asset.status === 'failed'))
+  const itemById = new Map(params.artifact.items.map((asset) => [asset.id, asset]))
+  const rawTargetIds = new Set(rawTargets.map((asset) => asset.id))
+
+  // Enforce strict base-before-variant rule:
+  // - Base assets (no sourceAssetId) use text-to-image.
+  // - Derived variant assets (with sourceAssetId) MUST use image-to-image anchored on their source asset image.
+  //   If explicitly requested without a ready source image (and source is not also submitted in this call), reject clearly.
+  //   In batch generation, defer derived variants until Wave 1 base images complete, then auto-cascade via syncBatchItemTaskStatuses.
+  const targets: WorkflowAssetItem[] = []
+  const deferredDependents: WorkflowAssetItem[] = []
+  for (const asset of rawTargets) {
+    if (cleanText(asset.referenceImageUrl) || !asset.sourceAssetId) {
+      targets.push(asset)
+      continue
+    }
+    const sourceSibling = itemById.get(asset.sourceAssetId)
+    if (!sourceSibling || hasAssetReadyImage(sourceSibling)) {
+      targets.push(asset)
+      continue
+    }
+    if (explicitSelection && !rawTargetIds.has(sourceSibling.id)) {
+      const parentActive = isAssetInFlight(sourceSibling)
+      const consistencyReason = asset.kind === 'character'
+        ? '以保证同一角色人脸与外形一致'
+        : asset.kind === 'prop'
+          ? '以保证同一物品造型材质一致、前后不穿帮'
+          : '以保证同一环境空间结构一致、前后不穿帮'
+      throw new ApiError('INVALID_PARAMS', {
+        message: parentActive
+          ? `主体参考图「${sourceSibling.name}」正在生成中，请待主体图完成后再生成变体「${asset.name}」（变体必须基于主体图走图生图${consistencyReason}）。`
+          : `请先生成主体参考图「${sourceSibling.name}」，再基于主体图生成变体「${asset.name}」（变体必须基于主体图走图生图${consistencyReason}）。`,
+      })
+    }
+    if (hasUnblockedAncestorInScope(asset, itemById, rawTargetIds)) {
+      deferredDependents.push(asset)
+    } else {
+      throw new ApiError('INVALID_PARAMS', {
+        message: `请先生成前置主体参考图「${sourceSibling.name}」，再生成变体「${asset.name}」。`,
+      })
+    }
+  }
+
   const activeByAssetId = new Map(params.artifact.items.map((asset) => [asset.id, asset.versions.find((version) => version.taskId && (version.status === 'queued' || version.status === 'processing'))]))
   const submittedByAssetId = new Map(await mapWithConcurrency(targets, async (asset): Promise<[string, WorkflowAssetItem | null]> => {
     const active = activeByAssetId.get(asset.id)
@@ -1735,17 +3193,39 @@ async function submitStage3AssetImageTasks(params: {
       return [asset.id, null]
     }
 
-    const styleAnchor = [
-      params.artifact.styleBible,
-      params.artifact.colorPalette ? `色板：${params.artifact.colorPalette}` : '',
-      params.artifact.lightingDirection ? `光影：${params.artifact.lightingDirection}` : '',
-    ].filter(Boolean).join('；')
-    const clampedPrompt = clampImagePrompt(`${asset.imagePrompt || asset.description || asset.name}。统一风格锚点：${styleAnchor}`, ASSET_IMAGE_PROMPT_MAX_CHARS)
+    const visualStyle = resolveEffectiveWorkflowVisualStyle(params.modelConfig)
+    const sourceSibling = asset.sourceAssetId
+      ? itemById.get(asset.sourceAssetId)
+      : null
+    const resolvedReferenceImage =
+      cleanText(asset.referenceImageUrl)
+      || cleanText(sourceSibling?.storageKey)
+      || cleanText(sourceSibling?.imageUrl)
+      || ''
+    const referenceImages = resolvedReferenceImage ? [resolvedReferenceImage] : []
+    const clampedPrompt = composeStage3AssetImagePrompt({
+      asset,
+      artifact: params.artifact,
+      visualStyle,
+      hasReferenceImage: referenceImages.length > 0,
+      maxChars: ASSET_IMAGE_PROMPT_MAX_CHARS,
+    })
+    const fallbackModelImageRatio = normalizeImageAspectRatio(
+      params.modelConfig.imageAspectRatio,
+      DEFAULT_WORKFLOW_MODEL_CONFIG.imageAspectRatio,
+    )
+    const preferredAssetAspectRatio: Exclude<ImageAspectRatio, 'auto'> | VideoAspectRatio =
+      asset.aspectRatioCustomized
+        ? asset.aspectRatio
+        : fallbackModelImageRatio !== 'auto'
+          ? fallbackModelImageRatio
+          : asset.aspectRatio
     const imgOpts = resolveImageGenerationOptionsForCapabilities({
+      modelKey: resolved.actualModelKey,
       capabilities,
       preferredResolution: params.resolutionOverride || params.modelConfig.imageResolution,
       preferredQuality: params.qualityOverride || params.modelConfig.imageQuality,
-      aspectRatio: asset.aspectRatio,
+      aspectRatio: preferredAssetAspectRatio,
     })
 
     const assetTitle = asset.name.slice(0, 120)
@@ -1768,6 +3248,7 @@ async function submitStage3AssetImageTasks(params: {
           prompt: clampedPrompt,
           modelKey: resolved.modelKey,
           assetCategory,
+          ...(referenceImages.length > 0 ? { referenceImages } : {}),
           batchRunId: params.item.batchRunId,
           batchItemId: params.item.id,
           workflowAssetId: asset.id,
@@ -1776,25 +3257,32 @@ async function submitStage3AssetImageTasks(params: {
     })
 
     try {
-      const submitted = await submitTask({
-        userId: params.workspaceOwnerId,
-        locale: params.locale,
-        projectId: params.projectId,
-        type: TASK_TYPE.TOOLBOX_IMAGE,
-        targetType: 'FrameosToolboxAsset',
-        targetId: toolboxAsset.id,
-        payload: {
-          ...imgOpts,
-          title: assetTitle,
-          personalOwnerId: params.actorId,
-          prompt: clampedPrompt,
-          imageModel: resolved.modelKey,
-          modelId: resolved.modelKey,
-          assetCategory,
-          referenceImages: [],
-          count: 1,
+      const submitted = await submitTaskForWorkflowActor({
+        workspaceOwnerId: params.workspaceOwnerId,
+        actorId: params.actorId,
+        submitParams: {
+          locale: params.locale,
+          projectId: params.projectId,
+          type: TASK_TYPE.TOOLBOX_IMAGE,
+          targetType: 'FrameosToolboxAsset',
+          targetId: toolboxAsset.id,
+          payload: {
+            ...imgOpts,
+            title: assetTitle,
+            personalOwnerId: params.actorId,
+            billingOrigin: 'batch-workflow',
+            workflowSource: 'batch_workflow',
+            batchRunId: params.item.batchRunId,
+            batchItemId: params.item.id,
+            prompt: clampedPrompt,
+            imageModel: resolved.modelKey,
+            modelId: resolved.modelKey,
+            assetCategory,
+            referenceImages,
+            count: 1,
+          },
+          dedupeKey: `${TASK_TYPE.TOOLBOX_IMAGE}:${toolboxAsset.id}`,
         },
-        dedupeKey: `${TASK_TYPE.TOOLBOX_IMAGE}:${toolboxAsset.id}`,
       })
 
       const newVersion: WorkflowAssetImageVersion = {
@@ -1821,8 +3309,10 @@ async function submitStage3AssetImageTasks(params: {
 
       return [asset.id, {
         ...asset,
-        imagePrompt: clampedPrompt,
+        aspectRatio: imgOpts.aspectRatio,
         status: newVersion.status,
+        awaitingSourceAsset: false,
+        requestedByActorId: null,
         toolboxAssetId: toolboxAsset.id,
         taskId: submitted.taskId,
         errorMessage: null,
@@ -1856,8 +3346,10 @@ async function submitStage3AssetImageTasks(params: {
       const nextVersions = [...(asset.versions || []), failedVersion]
       return [asset.id, {
         ...asset,
-        imagePrompt: clampedPrompt,
+        aspectRatio: imgOpts.aspectRatio,
         status: 'failed',
+        awaitingSourceAsset: false,
+        requestedByActorId: null,
         toolboxAssetId: toolboxAsset.id,
         taskId: null,
         errorMessage: message,
@@ -1866,14 +3358,896 @@ async function submitStage3AssetImageTasks(params: {
       }]
     }
   }))
-  const nextItems = params.artifact.items.map((asset) => submittedByAssetId.get(asset.id) || asset)
+  const deferredIdSet = new Set(deferredDependents.map((asset) => asset.id))
+  const nextItems = params.artifact.items.map((asset) => {
+    const submittedAsset = submittedByAssetId.get(asset.id)
+    if (submittedAsset) return submittedAsset
+    if (deferredIdSet.has(asset.id)) {
+      return {
+        ...asset,
+        status: 'pending' as const,
+        awaitingSourceAsset: true,
+        requestedByActorId: params.actorId,
+        errorMessage: null,
+      }
+    }
+    return asset
+  })
 
   return {
     artifact: recomputeAssetsArtifactCounts({ ...params.artifact, items: nextItems }),
     taskIds,
     submittedCount,
     failedCount,
+    deferredCount: deferredDependents.length,
   }
+}
+
+export interface Stage4UpstreamUnit {
+  unitIndex: number
+  durationSec: number
+  label: string
+  payload: RewrittenScriptScene | OriginalScriptBeat
+}
+
+export interface Stage4StoryboardChunk {
+  chunkIndex: number
+  label: string
+  sourceKind: 'scenes' | 'beats'
+  units: Stage4UpstreamUnit[]
+  startUnitIndex: number
+  endUnitIndex: number
+  targetSec: number
+  recommendedMinShots: number
+  recommendedMaxShots: number
+}
+
+/**
+ * Strips empty / unused fields from an upstream S2 scene or S1 beat before sending to S4
+ * to shrink prompt token footprint and speed up storyboard generation.
+ */
+export function compactStage4UnitPayload(unit: Stage4UpstreamUnit): Record<string, unknown> {
+  const rec = asRecord(unit.payload)
+  const out: Record<string, unknown> = {}
+  const numericSceneIndex = Number(rec.sceneIndex)
+  out.sceneIndex = Number.isFinite(numericSceneIndex) && numericSceneIndex >= 1 ? Math.floor(numericSceneIndex) : unit.unitIndex
+  if (rec.beatIndex !== undefined) out.beatIndex = rec.beatIndex
+  if (cleanText(rec.location)) out.location = cleanText(rec.location)
+  else if (cleanText(rec.sceneHeading)) out.sceneHeading = cleanText(rec.sceneHeading)
+  if (cleanText(rec.beat)) out.beat = cleanText(rec.beat)
+  if (cleanText(rec.visualAction)) out.visualAction = cleanText(rec.visualAction)
+  if (Array.isArray(rec.dialogueLines) && rec.dialogueLines.length > 0) out.dialogueLines = rec.dialogueLines
+  else if (cleanText(rec.dialogue)) out.dialogue = cleanText(rec.dialogue)
+  if (cleanText(rec.voiceover)) out.voiceover = cleanText(rec.voiceover)
+  if (cleanText(rec.sfxOrMusic)) out.sfxOrMusic = cleanText(rec.sfxOrMusic)
+  const effectiveDuration = Number.isFinite(unit.durationSec) && unit.durationSec > 0 ? unit.durationSec : Number(rec.durationSec)
+  if (effectiveDuration > 0) out.durationSec = effectiveDuration
+  return out
+}
+
+function normalizeSceneLocationKey(unit: Stage4UpstreamUnit): string {
+  const rec = asRecord(unit.payload)
+  const raw = cleanText(rec.location || rec.sceneHeading || unit.label)
+  return raw.replace(/[·•\-—\s（）()]/g, '').toLowerCase()
+}
+
+function summarizeChunkLocations(units: readonly Stage4UpstreamUnit[]): string {
+  const seen = new Set<string>()
+  const names: string[] = []
+  for (const unit of units) {
+    const rec = asRecord(unit.payload)
+    const loc = cleanText(rec.location || rec.sceneHeading || unit.label)
+    const key = loc.replace(/[·•\-—\s（）()]/g, '').toLowerCase()
+    if (!loc || !key || seen.has(key)) continue
+    seen.add(key)
+    names.push(loc)
+    if (names.length >= 3) break
+  }
+  return names.join(' / ')
+}
+
+/**
+ * Resolves the effective single-shot duration ceiling for S4 storyboard splitting:
+ * defaults to `DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC` (15s, bounded by `[modelMin, modelMax]`)
+ * when `stageParams?.maxShotDurationSec` is unset, while honoring explicit user caps
+ * (clamped cleanly within `[modelMin, modelMax]`).
+ */
+export function resolveEffectiveStage4MaxShotDuration(
+  videoCaps: Pick<VideoCapabilitiesSummary, 'durationRange'>,
+  stageParams?: Pick<StoryboardStageParams, 'maxShotDurationSec'> | null,
+): number {
+  const modelMin = Math.max(1, Math.round(videoCaps.durationRange.min))
+  const modelMax = Math.max(modelMin, Math.round(videoCaps.durationRange.max))
+  const requested = stageParams?.maxShotDurationSec
+  if (typeof requested === 'number' && Number.isFinite(requested) && requested > 0) {
+    return Math.min(modelMax, Math.max(modelMin, Math.round(requested)))
+  }
+  return Math.min(modelMax, Math.max(modelMin, DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC))
+}
+
+/**
+ * Resolves single-shot duration cap with Skill-level guardrails:
+ * explicit `stageParams.maxShotDurationSec` > Skill `enforceMaxShotDurationSec` cap > 15s default (bounded by model range).
+ */
+export function resolveSkillAwareStage4MaxShotDuration(
+  videoCaps: Pick<VideoCapabilitiesSummary, 'durationRange'>,
+  stageParams?: Pick<StoryboardStageParams, 'maxShotDurationSec'> | null,
+  skill?: Pick<WorkflowSkillDTO, 'modelPreferences' | 'qcRules'> | null,
+): number {
+  const explicitRequested = stageParams?.maxShotDurationSec
+  if (typeof explicitRequested === 'number' && Number.isFinite(explicitRequested) && explicitRequested > 0) {
+    return resolveEffectiveStage4MaxShotDuration(videoCaps, stageParams)
+  }
+  const skillDefaultParams = asRecord(skill?.modelPreferences?.defaultStageParams)
+  if (skillDefaultParams.enforceMaxShotDurationSec === true) {
+    const skillRequested = Number(skillDefaultParams.maxShotDurationSec ?? skill?.qcRules?.maxShotDurationSec)
+    if (Number.isFinite(skillRequested) && skillRequested > 0) {
+      return resolveEffectiveStage4MaxShotDuration(videoCaps, { maxShotDurationSec: skillRequested })
+    }
+  }
+  return resolveEffectiveStage4MaxShotDuration(videoCaps, stageParams)
+}
+
+/**
+ * Translates a single-shot ceiling (e.g. 10s / 15s / 20s / 30s) into consistent prompt
+ * guidance for scene-based multi-cut planning so chunk budgets and prompts stay aligned.
+ */
+export function describeSceneDurationGuidance(maxShotDuration: number): {
+  preferredRange: string
+  shortRange: string
+  subCutRange: string
+} {
+  const max = Math.max(6, Math.round(maxShotDuration))
+  if (max >= 26) {
+    return { preferredRange: `16–${max} 秒`, shortRange: '8–15 秒', subCutRange: '3–6 个连续子镜头' }
+  }
+  if (max >= 18) {
+    return { preferredRange: `12–${max} 秒`, shortRange: '6–11 秒', subCutRange: '2–5 个连续子镜头' }
+  }
+  if (max >= 12) {
+    return { preferredRange: `10–${max} 秒`, shortRange: '5–9 秒', subCutRange: '2–4 个连续子镜头' }
+  }
+  const low = Math.max(5, max - 3)
+  return { preferredRange: `${low}–${max} 秒`, shortRange: `4–${Math.max(4, low - 1)} 秒`, subCutRange: '2–3 个连续子镜头' }
+}
+
+function computeSceneClipBudget(sliceDurationSec: number, maxShotDuration: number, maxBudgetCap: number): {
+  recommendedMinShots: number
+  recommendedMaxShots: number
+} {
+  const effectiveMaxDur = Math.max(6, maxShotDuration)
+  // Scale ideal & floor clip durations cleanly with the configured single-shot ceiling (10s / 15s / 20s / 30s).
+  const idealClipSec = Math.max(7, Math.min(effectiveMaxDur, Math.round(effectiveMaxDur * 0.85)))
+  const softFloorClipSec = Math.max(6, Math.min(idealClipSec - 1, Math.round(effectiveMaxDur * 0.68)))
+  const rawMin = Math.max(
+    1,
+    Math.floor(sliceDurationSec / effectiveMaxDur),
+    Math.ceil((sliceDurationSec * 0.85) / effectiveMaxDur),
+  )
+  const rawIdeal = Math.max(rawMin, Math.round(sliceDurationSec / idealClipSec))
+  const rawMax = Math.max(rawIdeal + 1, Math.ceil(sliceDurationSec / softFloorClipSec))
+  const recommendedMinShots = Math.min(maxBudgetCap, rawMin)
+  const recommendedMaxShots = Math.min(maxBudgetCap, Math.max(recommendedMinShots + 1, rawMax))
+  return { recommendedMinShots, recommendedMaxShots }
+}
+
+/**
+ * Groups consecutive upstream scenes/beats by physical scene location and packs them
+ * into balanced duration chunks (~95–130s each, <= 8 chunks for typical dramas so they
+ * execute in 1 single parallel wave). Each chunk budgets 10–15s scene-coherent multi-cut
+ * clips instead of 1 fragmented shot per 3–5s upstream row.
+ */
+export function partitionUpstreamUnitsForParallelStoryboard(params: {
+  sourceKind: 'scenes' | 'beats'
+  units: readonly Stage4UpstreamUnit[]
+  maxShotDuration: number
+  requestedTotalShots?: number
+}): Stage4StoryboardChunk[] {
+  const units = params.units
+  if (units.length === 0) return []
+
+  const unitLabel = params.sourceKind === 'scenes' ? '场次' : '节拍'
+  const effectiveMaxDur = Math.max(6, params.maxShotDuration)
+  const unitDur = (u: Stage4UpstreamUnit) => Math.max(2, Number(u.durationSec) || 5)
+  const totalDurationSec = units.reduce((sum, u) => sum + unitDur(u), 0)
+
+  // Step 1: Group consecutive units sharing the same location into atomic scene blocks.
+  const atomicBlocks: Array<{ units: Stage4UpstreamUnit[]; durationSec: number }> = []
+  let currentKey = ''
+  for (const unit of units) {
+    const key = normalizeSceneLocationKey(unit)
+    const last = atomicBlocks[atomicBlocks.length - 1]
+    if (last && key && key === currentKey) {
+      last.units.push(unit)
+      last.durationSec += unitDur(unit)
+    } else {
+      atomicBlocks.push({ units: [unit], durationSec: unitDur(unit) })
+      currentKey = key
+    }
+  }
+
+  // Step 2: Determine balanced chunk count (cap at 8 for <900s dramas -> 1 single parallel wave!).
+  const targetChunkCount = Math.min(
+    14,
+    Math.max(2, Math.min(units.length, Math.ceil(totalDurationSec / 110))),
+  )
+  const idealChunkDur = Math.max(45, totalDurationSec / targetChunkCount)
+
+  // Split any oversized single-location block (e.g. a 256s hotel stage scene) along unit boundaries
+  // so no single parallel chunk becomes a slow straggler.
+  const splitBlocks: Array<{ units: Stage4UpstreamUnit[]; durationSec: number }> = []
+  const maxBlockDur = Math.max(idealChunkDur * 1.25, 130)
+  for (const block of atomicBlocks) {
+    if (block.durationSec <= maxBlockDur || block.units.length <= 1) {
+      splitBlocks.push(block)
+      continue
+    }
+    const subCount = Math.max(2, Math.ceil(block.durationSec / idealChunkDur))
+    const subTarget = block.durationSec / subCount
+    let curUnits: Stage4UpstreamUnit[] = []
+    let curDur = 0
+    for (let i = 0; i < block.units.length; i += 1) {
+      const u = block.units[i]
+      const d = unitDur(u)
+      const remaining = block.units.length - i
+      if (
+        curUnits.length > 0
+        && curDur + d > subTarget * 1.2
+        && curDur >= subTarget * 0.65
+        && remaining >= 1
+      ) {
+        splitBlocks.push({ units: curUnits, durationSec: curDur })
+        curUnits = [u]
+        curDur = d
+      } else {
+        curUnits.push(u)
+        curDur += d
+      }
+    }
+    if (curUnits.length > 0) splitBlocks.push({ units: curUnits, durationSec: curDur })
+  }
+
+  // Step 3: Pack scene blocks into balanced chunks along scene boundaries without leaving straggler tails.
+  const rawSlices: Stage4UpstreamUnit[][] = []
+  let accUnits: Stage4UpstreamUnit[] = []
+  let accDur = 0
+  let unallocatedDur = totalDurationSec
+  for (let i = 0; i < splitBlocks.length; i += 1) {
+    const blk = splitBlocks[i]
+    const chunksLeft = Math.max(1, targetChunkCount - rawSlices.length)
+    const dynamicTarget = unallocatedDur / chunksLeft
+    if (
+      accUnits.length > 0
+      && chunksLeft > 1
+      && accDur + blk.durationSec * 0.5 > dynamicTarget
+      && accDur >= dynamicTarget * 0.5
+    ) {
+      rawSlices.push(accUnits)
+      unallocatedDur -= accDur
+      accUnits = [...blk.units]
+      accDur = blk.durationSec
+    } else {
+      accUnits.push(...blk.units)
+      accDur += blk.durationSec
+    }
+  }
+  if (accUnits.length > 0) rawSlices.push(accUnits)
+
+  return rawSlices.map((slice, idx) => {
+    const startUnitIndex = slice[0].unitIndex
+    const endUnitIndex = slice[slice.length - 1].unitIndex
+    const sliceDuration = slice.reduce((sum, u) => sum + unitDur(u), 0)
+    const maxBudgetPerChunk = Math.max(2, Math.min(20, Math.floor(WORKFLOW_MAX_SHOTS / rawSlices.length)))
+    let recommendedMinShots: number
+    let recommendedMaxShots: number
+    if (params.requestedTotalShots && params.requestedTotalShots > 0) {
+      const share = totalDurationSec > 0 ? sliceDuration / totalDurationSec : slice.length / units.length
+      const proportional = Math.max(1, Math.round(Math.min(WORKFLOW_MAX_SHOTS, params.requestedTotalShots) * share))
+      recommendedMinShots = Math.min(maxBudgetPerChunk, Math.max(1, Math.floor(proportional * 0.85)))
+      recommendedMaxShots = Math.min(maxBudgetPerChunk, Math.max(recommendedMinShots + 1, Math.ceil(proportional * 1.15)))
+    } else {
+      const budget = computeSceneClipBudget(sliceDuration, effectiveMaxDur, maxBudgetPerChunk)
+      recommendedMinShots = budget.recommendedMinShots
+      recommendedMaxShots = budget.recommendedMaxShots
+    }
+    const locSummary = summarizeChunkLocations(slice)
+    return {
+      chunkIndex: idx,
+      label: locSummary
+        ? `${locSummary} · ${unitLabel} #${startUnitIndex}-#${endUnitIndex}`
+        : `${unitLabel} #${startUnitIndex}-#${endUnitIndex}`,
+      sourceKind: params.sourceKind,
+      units: slice,
+      startUnitIndex,
+      endUnitIndex,
+      targetSec: sliceDuration,
+      recommendedMinShots,
+      recommendedMaxShots,
+    }
+  })
+}
+
+/**
+ * Remaps local 1..K sceneIndex (and optional sceneEndIndex) values back to the chunk's
+ * global scene/beat indices when an LLM restarts numbering at 1 for a later chunk, and fills
+ * omitted sceneIndex values.
+ */
+export function remapChunkStoryboardShots(
+  rawShots: readonly unknown[],
+  chunk: Pick<Stage4StoryboardChunk, 'units' | 'startUnitIndex' | 'endUnitIndex'>,
+): Array<Record<string, unknown>> {
+  const records = rawShots.map((entry) => ({ ...asRecord(entry) }))
+  if (records.length === 0 || chunk.units.length === 0) return records
+
+  const chunkUnitSet = new Set(chunk.units.map((u) => u.unitIndex))
+  const numericSceneIndices = records
+    .map((rec) => Math.floor(Number(rec.sceneIndex)))
+    .filter((n) => Number.isFinite(n) && n >= 1)
+
+  const hasInChunkIndices = numericSceneIndices.some((n) => chunkUnitSet.has(n))
+  const minNumericSceneIndex = numericSceneIndices.length > 0 ? Math.min(...numericSceneIndices) : Number.NaN
+
+  // True 1-based local renumbering starts at 1 and falls inside 1..K while remaining outside global chunk range.
+  const looksLocalOneBased =
+    chunk.startUnitIndex > 1
+    && !hasInChunkIndices
+    && numericSceneIndices.length > 0
+    && minNumericSceneIndex === 1
+    && numericSceneIndices.every((n) => n >= 1 && n <= chunk.units.length)
+
+  // Models processing S1 beats often copy chapter/heading numbers like "场景2"/"场景3" into sceneIndex instead
+  // of the beat unit's sceneIndex (e.g. 2..3 for beats 7..11). When zero indices land inside this chunk and it isn't
+  // a 1-based local restart, partition the ordered shots proportionally across chunk.units.
+  const needsProportionalUnitMapping = !hasInChunkIndices && !looksLocalOneBased
+
+  return records.map((rec, idx) => {
+    const rawNum = Math.floor(Number(rec.sceneIndex))
+    const rawEnd = Math.floor(Number(rec.sceneEndIndex))
+    if (looksLocalOneBased && Number.isFinite(rawNum) && rawNum >= 1 && rawNum <= chunk.units.length) {
+      const mappedStart = chunk.units[rawNum - 1].unitIndex
+      const mappedEnd =
+        Number.isFinite(rawEnd) && rawEnd >= rawNum && rawEnd <= chunk.units.length
+          ? chunk.units[rawEnd - 1].unitIndex
+          : undefined
+      return {
+        ...rec,
+        sceneIndex: mappedStart,
+        ...(mappedEnd !== undefined ? { sceneEndIndex: mappedEnd } : {}),
+      }
+    }
+    if (needsProportionalUnitMapping || !Number.isFinite(rawNum) || rawNum < 1) {
+      const sliceStart = Math.min(chunk.units.length - 1, Math.floor((idx * chunk.units.length) / records.length))
+      const sliceEnd = Math.min(
+        chunk.units.length - 1,
+        Math.max(sliceStart, Math.floor(((idx + 1) * chunk.units.length) / records.length) - 1),
+      )
+      const mappedStart = chunk.units[sliceStart].unitIndex
+      const mappedEnd = sliceEnd > sliceStart ? chunk.units[sliceEnd].unitIndex : undefined
+      if (mappedEnd !== undefined) {
+        return { ...rec, sceneIndex: mappedStart, sceneEndIndex: mappedEnd }
+      }
+      const next: Record<string, unknown> = { ...rec, sceneIndex: mappedStart }
+      delete next.sceneEndIndex
+      return next
+    }
+    return rec
+  })
+}
+
+/**
+ * Flattens parallel chunk shots in order, caps at WORKFLOW_MAX_SHOTS,
+ * and assigns strictly monotonic shotIndex & unique shotId values.
+ */
+export function stitchParallelStoryboardShots(
+  chunkShotLists: ReadonlyArray<readonly Record<string, unknown>[]>,
+): Array<Record<string, unknown>> {
+  return chunkShotLists
+    .flat()
+    .slice(0, WORKFLOW_MAX_SHOTS)
+    .map((entry, idx) => {
+      const shotIndex = idx + 1
+      return {
+        ...entry,
+        shotIndex,
+        shotId: `shot_${shotIndex}`,
+      }
+    })
+}
+
+function splitStoryboardChunkInHalf(chunk: Stage4StoryboardChunk): [Stage4StoryboardChunk, Stage4StoryboardChunk] {
+  const mid = Math.ceil(chunk.units.length / 2)
+  const makeSub = (units: Stage4UpstreamUnit[], suffix: number): Stage4StoryboardChunk => {
+    const startUnitIndex = units[0].unitIndex
+    const endUnitIndex = units[units.length - 1].unitIndex
+    const targetSec = units.reduce((sum, u) => sum + Math.max(2, u.durationSec || 0), 0)
+    const ratio = chunk.targetSec > 0 ? targetSec / chunk.targetSec : units.length / chunk.units.length
+    const minShots = Math.max(1, Math.round(chunk.recommendedMinShots * ratio))
+    const maxShots = Math.max(minShots + 1, Math.round(chunk.recommendedMaxShots * ratio))
+    const unitLabel = chunk.sourceKind === 'scenes' ? '场次' : '节拍'
+    const locSummary = summarizeChunkLocations(units)
+    return {
+      chunkIndex: chunk.chunkIndex * 10 + suffix,
+      label: locSummary
+        ? `${locSummary} · ${unitLabel} #${startUnitIndex}-#${endUnitIndex}`
+        : `${unitLabel} #${startUnitIndex}-#${endUnitIndex}`,
+      sourceKind: chunk.sourceKind,
+      units,
+      startUnitIndex,
+      endUnitIndex,
+      targetSec,
+      recommendedMinShots: minShots,
+      recommendedMaxShots: maxShots,
+    }
+  }
+  return [
+    makeSub(chunk.units.slice(0, mid), 1),
+    makeSub(chunk.units.slice(mid), 2),
+  ]
+}
+
+export function formatStage4DurationBudgetRange(targetSec: number): {
+  targetSec: number
+  minTotalSec: number
+  maxTotalSec: number
+} {
+  const safeTarget = Math.max(0, Math.round(targetSec))
+  if (safeTarget <= 0) {
+    return { targetSec: 0, minTotalSec: 0, maxTotalSec: 0 }
+  }
+  const minTotalSec = Math.max(2, Math.round(safeTarget * 0.85))
+  const maxTotalSec = Math.max(minTotalSec + 1, Math.round(safeTarget * 1.15))
+  return { targetSec: safeTarget, minTotalSec, maxTotalSec }
+}
+
+/**
+ * Builds S4 upstream units from S2 scenes (or S1 beats when S2 is skipped) and proportionally
+ * rescales unit durations when user-edited `estimatedDurationSec` diverges by >8% from unit sum.
+ */
+export function buildStage4UpstreamUnits(params: {
+  s2?: RewrittenScriptArtifact | null
+  s1?: OriginalScriptArtifact | null
+}): {
+  upstreamSourceKind: 'scenes' | 'beats'
+  upstreamUnits: Stage4UpstreamUnit[]
+  upstreamDurationSec: number
+} {
+  const { s2, s1 } = params
+  const useScenes = Boolean(s2 && s2.scenes.length > 0)
+  const upstreamSourceKind: 'scenes' | 'beats' = useScenes ? 'scenes' : 'beats'
+  const rawUnits: Stage4UpstreamUnit[] = useScenes
+    ? (s2?.scenes || []).map((scene, idx) => ({
+        unitIndex: scene.sceneIndex > 0 ? scene.sceneIndex : idx + 1,
+        durationSec: Math.max(2, Number(scene.durationSec) || 5),
+        label: scene.location || `场景${idx + 1}`,
+        payload: scene,
+      }))
+    : (s1?.beats || []).map((beat, idx) => ({
+        unitIndex: beat.beatIndex > 0 ? beat.beatIndex : idx + 1,
+        durationSec: resolveSingleBeatDurationSec(beat),
+        label: beat.sceneHeading || `节拍${idx + 1}`,
+        payload: beat,
+      }))
+
+  const rawSum = rawUnits.reduce((sum, u) => sum + u.durationSec, 0)
+  const authoritativeSec = s2?.estimatedDurationSec || s1?.estimatedDurationSec || 0
+  let upstreamUnits = rawUnits
+
+  if (
+    authoritativeSec > 0
+    && rawUnits.length > 0
+    && Math.abs(rawSum - authoritativeSec) / authoritativeSec > 0.08
+  ) {
+    const minUnit = 2
+    const targetTotal = Math.max(minUnit, Math.round(authoritativeSec))
+    const scale = rawSum > 0 ? targetTotal / rawSum : 1
+    const scaled = rawUnits.map((u) => Math.max(minUnit, Math.round(u.durationSec * scale)))
+    let diff = targetTotal - scaled.reduce((sum, d) => sum + d, 0)
+    if (diff !== 0) {
+      const order = rawUnits
+        .map((u, i) => ({
+          i,
+          err: u.durationSec * scale - scaled[i],
+          dur: u.durationSec,
+        }))
+        .sort((a, b) => (diff > 0 ? b.err - a.err : a.err - b.err) || b.dur - a.dur)
+      let cursor = 0
+      while (diff !== 0 && cursor < order.length * 4) {
+        const idx = order[cursor % order.length].i
+        if (diff > 0) {
+          scaled[idx] += 1
+          diff -= 1
+        } else if (scaled[idx] > minUnit) {
+          scaled[idx] -= 1
+          diff += 1
+        } else if (cursor >= order.length && scaled.every((d) => d <= minUnit)) {
+          break
+        }
+        cursor += 1
+      }
+    }
+    upstreamUnits = rawUnits.map((u, idx) => ({
+      ...u,
+      durationSec: scaled[idx],
+    }))
+  }
+
+  const finalSum = upstreamUnits.reduce((sum, u) => sum + u.durationSec, 0)
+  const upstreamDurationSec = authoritativeSec > 0 ? authoritativeSec : finalSum
+
+  return {
+    upstreamSourceKind,
+    upstreamUnits,
+    upstreamDurationSec,
+  }
+}
+
+function formatCompactClipDurationRange(maxShotDuration: number): string {
+  const max = Math.max(4, Math.round(maxShotDuration))
+  return max >= 12 ? '6–12 秒' : `${Math.min(6, max)}–${max} 秒`
+}
+
+export function buildStage4ParallelChunkPrompts(params: {
+  skill: Pick<WorkflowSkillDTO, 'systemPrompt' | 'fewShotExamples'> & { qcRules?: WorkflowSkillDTO['qcRules'] }
+  maxShotDuration: number
+  videoModelKey: string
+  videoCaps: Pick<VideoCapabilitiesSummary, 'durationRange' | 'supportsFirstLastFrame'>
+  aspectRatio: string
+  visualStyle: { name?: string | null; prompt?: string | null }
+  stageParams: Pick<StoryboardStageParams, 'pacingStyle' | 'customInstruction'>
+  upstreamTitle: string
+  upstreamSourceKind: 'scenes' | 'beats'
+  chunk: Stage4StoryboardChunk
+  totalChunkLabel: string
+  assetContextJson: string
+  prevUnitSummary?: string
+  nextUnitSummary?: string
+}): {
+  systemPrompt: string
+  userPrompt: string
+} {
+  const durationGuide = describeSceneDurationGuidance(params.maxShotDuration)
+  const compactRange = formatCompactClipDurationRange(params.maxShotDuration)
+  const allowedDurations = params.videoCaps.durationRange.allowed.filter((d) => d <= params.maxShotDuration)
+  const allowedDurationsLabel = (allowedDurations.length > 0 ? allowedDurations : [params.maxShotDuration]).join(', ')
+  const unitNoun = params.upstreamSourceKind === 'scenes' ? '场次' : '节拍'
+  const budget = formatStage4DurationBudgetRange(params.chunk.targetSec)
+  const skillUsesSixSectionTemplate = (params.skill.systemPrompt || '').includes('[出镜角色-物品-场景]')
+
+  const systemPrompt = [
+    buildSystemPromptWithExamples(params.skill),
+    '---',
+    '【长剧并行分镜 · 结合单镜上限按场景与景别切镜硬性要求】',
+    `当前为中长剧并行分镜的一个连续场景段落，单镜时长上限为 ${params.maxShotDuration} 秒（常规参考 ${durationGuide.preferredRange}，镜头较多时优先 ${compactRange}，内部按景别编排 ${durationGuide.subCutRange}），只需为本段指定的剧本内容编排连贯分镜，完整覆盖至本段结尾且严禁细碎拆镜，同时严格守住本段总时长预算。`,
+    '严格要求：',
+    '1. 仅输出紧凑合法 JSON：`{ "pacingStyle": "按场景与景别连贯切镜", "shots": [ ... ] }`，不输出多余解释。',
+    skillUsesSixSectionTemplate
+      ? `2. 每条 shot 只需输出核心字段：shotId、shotIndex、sceneIndex（必须直接抄写下方每条 JSON 对象的 \`sceneIndex\` 数值，严禁从 sceneHeading 文字如“场景2”中另行取号）、sceneEndIndex（若合并了连续多条，填结束对象的 \`sceneIndex\` 数值）、title、durationSec（不超过 ${params.maxShotDuration} 秒，常规参考 ${durationGuide.preferredRange}，需要更多镜头时选用 ${compactRange}，确保全段 sum(durationSec) 贴近目标总时长 targetSec ±15%）、shotType、cameraMovement、videoPrompt（按六段式无穿帮结构撰写：[出镜角色-物品-场景]与角色-声线绑定 → 【素材与场景状态】锁定画面左右站位与上段【关键锁定】承接 → ｜镜头1｜…多切镜含单人运动隔离与逐字台词音效 → 【表演】 → 【关键锁定】 → 【视觉风格】；引号外每次提及已绑定资产都用裸 @完整资产名）、referencedAssetIds（无资产引用填 []，仅填 S3 清单合法 id）、inputMode；严禁输出 onscreenText、dialogue、firstFramePrompt、visualDescription、negativeConstraints 等冗余字段。`
+      : `2. 每条 shot 输出核心字段：shotId、shotIndex、sceneIndex（必须直接抄写下方每条 JSON 对象的 \`sceneIndex\` 数值，严禁从 sceneHeading 文字如“场景2”中另行取号）、sceneEndIndex（若合并了连续多条，填结束对象的 \`sceneIndex\` 数值）、title、durationSec（不超过 ${params.maxShotDuration} 秒，常规参考 ${durationGuide.preferredRange}，需要更多镜头时选用 ${compactRange}，确保全段 sum(durationSec) 贴近目标总时长 targetSec ±15%）、shotType、cameraMovement、videoPrompt（严格遵循上方 Skill 系统提示词规定的结构、景别与写实表达，引号外每次提及已绑定资产都用裸 @完整资产名）、referencedAssetIds（无资产引用填 []，仅填 S3 清单合法 id）、inputMode，以及（若需要防穿帮禁忌）negativeConstraints；严禁输出 onscreenText、dialogue、firstFramePrompt、visualDescription 等冗余字段。`,
+    `3. **结合单镜上限合并短拍、严禁细碎**：连续多条 3–7 秒短场/细拍必须合并进同一条 ${durationGuide.preferredRange} 多切镜片段，严格控制在每段指定的建议镜数区间内，绝不允许把每个 3–5 秒细拍拆成独立分镜！`,
+    `4. **总时长守恒硬约束（严禁时长膨胀）**：本段全部 shot 的 \`durationSec\` 累加总和必须贴近本段目标总时长（严格控制在 \`targetSec ±15%\` 区间内）；需要更多镜头数来覆盖剧情时，请主动选用 ${compactRange} 的紧凑片段搭配组合，绝不可每条都顶满 ${params.maxShotDuration} 秒！`,
+  ].join('\n\n')
+
+  const userPrompt = [
+    `正在生成《${params.upstreamTitle}》S4 分镜：${params.totalChunkLabel}（${params.chunk.label}，共 ${params.chunk.units.length} 条上游${unitNoun}，本段目标总时长约 ${budget.targetSec} 秒）。`,
+    `本段覆盖与节奏要求：必须完整覆盖第 ${params.chunk.startUnitIndex}–${params.chunk.endUnitIndex} ${unitNoun}（sceneIndex 必须落在 ${params.chunk.startUnitIndex}–${params.chunk.endUnitIndex} 之间，切勿填 sceneHeading 文本里的章节场次号），**严格控制在 ${params.chunk.recommendedMinShots}–${params.chunk.recommendedMaxShots} 条连贯分镜内**，且**本段全部 shot 的 durationSec 累加总和必须守恒在 ${budget.targetSec} 秒左右（允许误差 ±15%，即 ${budget.minTotalSec}–${budget.maxTotalSec} 秒）**。当镜头数较多时请选用 ${compactRange} 片段组合拼齐总时长，切勿每条都顶满 ${params.maxShotDuration} 秒（合并连续短拍为 ${durationGuide.preferredRange} 多切镜片段时内部按景别切换 ${durationGuide.subCutRange}，填写 sceneIndex 与 sceneEndIndex，第一条从 ${params.chunk.startUnitIndex} 开始，最后一条必须覆盖至 ${params.chunk.endUnitIndex}）。`,
+    `目标视频模型：${params.videoModelKey}（原生支持单镜时长 ${params.videoCaps.durationRange.min}–${params.videoCaps.durationRange.max} 秒）`,
+    `画幅比例：${params.aspectRatio}`,
+    `模型允许单镜时长：${params.videoCaps.durationRange.min}–${params.maxShotDuration} 秒（可选值：${allowedDurationsLabel}；不超过单镜上限 ${params.maxShotDuration} 秒，且全段 durationSec 总和须控制在 ${budget.minTotalSec}–${budget.maxTotalSec} 秒（±15%）内，由你根据 Skill 与场景台词节奏设定 durationSec）`,
+    `是否支持首尾帧模式（firstlastframe）：${params.videoCaps.supportsFirstLastFrame ? '支持（多资产引用优先用 text 全能参考）' : '不支持（全部使用 inputMode="text"）'}`,
+    params.visualStyle.prompt
+      ? `项目锁定画面风格（${params.visualStyle.name || '指定画风'}）：${params.visualStyle.prompt}`
+      : '',
+    params.stageParams.pacingStyle ? `期望剪辑节奏：${params.stageParams.pacingStyle}` : '',
+    params.stageParams.customInstruction ? `导演分镜特别指示：${params.stageParams.customInstruction}` : '',
+    `S3 资产清单（仅可用以下精确 @name 并在 referencedAssetIds 填对应 id，无引用填 []）：\n${params.assetContextJson}`,
+    params.prevUnitSummary ? `上一段结尾衔接（仅供参考，勿重复拆分）：${params.prevUnitSummary}` : '',
+    params.nextUnitSummary ? `下一段开头走向（仅供参考，勿提前拆分）：${params.nextUnitSummary}` : '',
+    `本段必须完整拆分的上游${unitNoun}（共 ${params.chunk.units.length} 条，每条 shot 的 sceneIndex/sceneEndIndex 必须直接取下方对象的 \`sceneIndex\` 值 ${params.chunk.startUnitIndex}–${params.chunk.endUnitIndex}）：\n${JSON.stringify(
+      params.chunk.units.map((u) => compactStage4UnitPayload(u)),
+    )}`,
+  ].filter(Boolean).join('\n\n')
+
+  return { systemPrompt, userPrompt }
+}
+
+export function buildStage4SingleStoryboardPrompts(params: {
+  skill: Pick<WorkflowSkillDTO, 'systemPrompt' | 'fewShotExamples'> & { qcRules?: WorkflowSkillDTO['qcRules'] }
+  maxShotDuration: number
+  videoModelKey: string
+  videoCaps: Pick<VideoCapabilitiesSummary, 'durationRange' | 'supportsFirstLastFrame'>
+  aspectRatio: string
+  visualStyle: { name?: string | null; prompt?: string | null }
+  stageParams: Pick<StoryboardStageParams, 'pacingStyle' | 'customInstruction'>
+  upstreamUnitCount: number
+  upstreamDurationSec: number
+  expectedShots: number
+  effectiveRequestedShotCount: number
+  assetContextJson: string
+  compactUpstreamJson: string
+}): {
+  systemPrompt: string
+  userPrompt: string
+} {
+  const durationGuide = describeSceneDurationGuidance(params.maxShotDuration)
+  const compactRange = formatCompactClipDurationRange(params.maxShotDuration)
+  const allowedDurations = params.videoCaps.durationRange.allowed.filter((d) => d <= params.maxShotDuration)
+  const allowedLabel = (allowedDurations.length > 0 ? allowedDurations : [params.maxShotDuration]).join(', ')
+  const budget = formatStage4DurationBudgetRange(params.upstreamDurationSec)
+  const hasBudget = budget.targetSec > 0
+
+  const systemPrompt = [
+    buildSystemPromptWithExamples(params.skill),
+    ...(hasBudget
+      ? [
+          '---',
+          `【分镜总时长守恒硬要求】所有 shot 的 durationSec 累加总和必须贴近目标总时长 ${budget.targetSec} 秒（严格控制在 ±15%，即 ${budget.minTotalSec}–${budget.maxTotalSec} 秒内）；需要较多镜头时请灵活选用 ${compactRange} 紧凑片段搭配组合，严禁每条都顶满单镜上限 ${params.maxShotDuration} 秒导致成片膨胀。`,
+        ]
+      : []),
+  ].join('\n\n')
+
+  const budgetInstruction = hasBudget
+    ? `且所有镜头 durationSec 累加总和必须守恒在 ${budget.targetSec} 秒左右（±15%，即 ${budget.minTotalSec}–${budget.maxTotalSec} 秒）`
+    : ''
+
+  const userPrompt = [
+    '请基于以下上游剧本、【S3 资产清单】与【目标视频模型能力】，按场景与景别切镜输出紧凑合法 JSON 格式的 S4【分镜提示词脚本】（台词直接写在 videoPrompt 中，不输出花字）：',
+    `目标视频模型：${params.videoModelKey}（原生支持单镜时长 ${params.videoCaps.durationRange.min}–${params.videoCaps.durationRange.max} 秒）`,
+    `画幅比例：${params.aspectRatio}`,
+    `模型允许单镜时长：${params.videoCaps.durationRange.min}–${params.maxShotDuration} 秒（可选值：${allowedLabel}；不超过单镜上限 ${params.maxShotDuration} 秒，常规优先 ${durationGuide.preferredRange}，镜头较多时选用 ${compactRange}${budgetInstruction ? `，${budgetInstruction}` : ''}，由你根据 Skill 与场景台词节奏自主设定 durationSec）`,
+    `是否支持首尾帧模式（firstlastframe）：${params.videoCaps.supportsFirstLastFrame ? '支持（多资产引用优先用 text 全能参考）' : '不支持（全部使用 inputMode="text"）'}`,
+    params.visualStyle.prompt
+      ? `项目锁定画面风格（${params.visualStyle.name || '指定画风'}）：${params.visualStyle.prompt}`
+      : '',
+    params.effectiveRequestedShotCount
+      ? hasBudget
+        ? `期望镜头总数与总时长预算：约 ${params.effectiveRequestedShotCount} 条，所有镜头 durationSec 累加总和必须控制在约 ${budget.targetSec} 秒（±15%，即 ${budget.minTotalSec}–${budget.maxTotalSec} 秒）；需要更多镜头时请选用 ${compactRange} 紧凑片段，切勿每条都顶满 ${params.maxShotDuration} 秒。`
+        : `期望镜头总数：约 ${params.effectiveRequestedShotCount} 条`
+      : hasBudget
+        ? `场景编排与总时长预算要求：上游共 ${params.upstreamUnitCount} 场、目标总时长约 ${budget.targetSec} 秒（±15%，即 ${budget.minTotalSec}–${budget.maxTotalSec} 秒），请结合单镜时长上限 ${params.maxShotDuration} 秒按剧情场景一个场景接一个场景推进（建议约 ${Math.min(WORKFLOW_MAX_SHOTS, params.expectedShots)} 条连贯多切镜片段；所有镜头 durationSec 累加总和必须控制在 ${budget.minTotalSec}–${budget.maxTotalSec} 秒内，镜头较多时请优先选用 ${compactRange} 片段而非每条都顶满 ${params.maxShotDuration} 秒，不要细碎拆成大量短镜，确保完整覆盖全剧）。`
+        : `场景编排要求：上游共 ${params.upstreamUnitCount} 场、约 ${params.upstreamDurationSec} 秒，请结合单镜时长上限 ${params.maxShotDuration} 秒按剧情场景一个场景接一个场景推进（建议约 ${Math.min(WORKFLOW_MAX_SHOTS, params.expectedShots)} 条 ${durationGuide.preferredRange} 连贯多切镜片段，不要细碎拆成大量短镜，确保完整覆盖全剧）。`,
+    params.stageParams.pacingStyle ? `期望剪辑节奏：${params.stageParams.pacingStyle}` : '',
+    params.stageParams.customInstruction ? `导演分镜特别指示：${params.stageParams.customInstruction}` : '',
+    `S3 资产清单（仅可用以下精确 @name 并在 referencedAssetIds 填对应 id，无引用填 []）：\n${params.assetContextJson}`,
+    `上游剧本（已锁定）：\n${params.compactUpstreamJson}`,
+  ].filter(Boolean).join('\n\n')
+
+  return { systemPrompt, userPrompt }
+}
+
+async function executeStage4LongFormParallelCore(params: {
+  workspaceOwnerId: string
+  actorId: string
+  projectId: string
+  modelConfig: WorkflowModelConfig
+  item: BatchItemDTO
+  skill: WorkflowSkillDTO
+  effectiveSkillForQc: WorkflowSkillDTO
+  stageParams: StoryboardStageParams
+  stageModelOverride?: string | null
+  videoModelKey: string
+  videoCaps: VideoCapabilitiesSummary
+  maxShotDuration: number
+  aspectRatio: string
+  visualStyle: ReturnType<typeof resolveEffectiveWorkflowVisualStyle>
+  s3: AssetsArtifact | undefined
+  assetSummaryForPrompt: Array<Record<string, unknown>>
+  upstreamTitle: string
+  upstreamSourceKind: 'scenes' | 'beats'
+  upstreamUnits: Stage4UpstreamUnit[]
+  requestedTotalShots: number
+  executionMeta?: WorkflowStageExecutionMeta
+}): Promise<StoryboardArtifact> {
+  const chunks = partitionUpstreamUnitsForParallelStoryboard({
+    sourceKind: params.upstreamSourceKind,
+    units: params.upstreamUnits,
+    maxShotDuration: params.maxShotDuration,
+    requestedTotalShots: params.requestedTotalShots || undefined,
+  })
+  const availableAssetIds = params.s3?.items.map((asset) => asset.id)
+  const storyboardLlmPriority = resolveStageLlmModelPriority({
+    stageModelOverride: params.stageModelOverride,
+    userSelectedTextModelKey: params.modelConfig.textModelKey,
+    platformDefaultLlmModelKey: resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(), 'llm', {
+      userId: params.actorId,
+      actorId: params.actorId,
+      workspaceOwnerId: params.workspaceOwnerId,
+    }),
+    skillLlmModelKey: params.skill.modelPreferences?.llmModelKey,
+  })
+  const modelKey = storyboardLlmPriority.requestedModelKey
+  const temperature = params.skill.modelPreferences?.temperature ?? Math.min(0.55, params.modelConfig.textCreativity ?? 0.4)
+  const durationGuide = describeSceneDurationGuidance(params.maxShotDuration)
+  const unitNoun = params.upstreamSourceKind === 'scenes' ? '场次' : '节拍'
+
+  const assetContextJson = JSON.stringify({
+    ...(params.s3?.styleBible ? { styleBible: params.s3.styleBible } : {}),
+    assets: params.assetSummaryForPrompt,
+  })
+
+  const recordUsage = (res: { modelKey: string; usage?: { inputTokens: number; outputTokens: number }; chargedCostCny?: number }) => {
+    if (!params.executionMeta) return
+    params.executionMeta.modelKey = res.modelKey
+    if (res.usage) {
+      params.executionMeta.usage = addUsage(params.executionMeta.usage, res.usage)
+    }
+    addChargedCost(params.executionMeta, res.chargedCostCny)
+  }
+
+  let capturedPacingStyle = ''
+
+  const summarizeNeighborUnit = (unit: Stage4UpstreamUnit | undefined): string => {
+    if (!unit) return ''
+    const rec = asRecord(unit.payload)
+    const heading = cleanText(rec.location || rec.sceneHeading, unit.label)
+    const snippet = cleanText(rec.dialogue || rec.visualAction).slice(0, 110)
+    return `${unitNoun}#${unit.unitIndex} ${heading}${snippet ? ` — ${snippet}` : ''}`
+  }
+
+  const runChunk = async (
+    chunk: Stage4StoryboardChunk,
+    prevUnit: Stage4UpstreamUnit | undefined,
+    nextUnit: Stage4UpstreamUnit | undefined,
+    totalChunkLabel: string,
+    depth: number,
+  ): Promise<Array<Record<string, unknown>>> => {
+    const expectedUnitIndices = chunk.units.map((u) => u.unitIndex)
+    const { systemPrompt: chunkSystemPrompt, userPrompt: baseUserPrompt } = buildStage4ParallelChunkPrompts({
+      skill: params.skill,
+      maxShotDuration: params.maxShotDuration,
+      videoModelKey: params.videoModelKey,
+      videoCaps: params.videoCaps,
+      aspectRatio: params.aspectRatio,
+      visualStyle: params.visualStyle,
+      stageParams: params.stageParams,
+      upstreamTitle: params.upstreamTitle,
+      upstreamSourceKind: params.upstreamSourceKind,
+      chunk,
+      totalChunkLabel,
+      assetContextJson,
+      prevUnitSummary: summarizeNeighborUnit(prevUnit) || undefined,
+      nextUnitSummary: summarizeNeighborUnit(nextUnit) || undefined,
+    })
+
+    const chunkMaxTokens = Math.min(20000, Math.max(8000, 2500 + chunk.recommendedMaxShots * 900))
+    let currentPrompt = baseUserPrompt
+    let lastError: unknown = null
+
+    for (let attempt = 0; attempt <= 1; attempt += 1) {
+      try {
+        const res = await callWorkflowLlmJson({
+          workspaceOwnerId: params.workspaceOwnerId,
+          actorId: params.actorId,
+          projectId: params.projectId,
+          action: `batch-workflow.storyboard.chunk_${chunk.chunkIndex + 1}`,
+          modelKey,
+          temperature,
+          systemPrompt: chunkSystemPrompt,
+          userPrompt: currentPrompt,
+          maxTokens: chunkMaxTokens,
+        })
+        recordUsage(res)
+        if (!capturedPacingStyle && cleanText(res.json.pacingStyle)) {
+          capturedPacingStyle = cleanText(res.json.pacingStyle)
+        }
+        const rawShots = Array.isArray(res.json.shots) ? res.json.shots : []
+        const remappedShots = remapChunkStoryboardShots(rawShots, chunk)
+        assertStrictWorkflowArtifact('storyboard', { ...res.json, shots: remappedShots }, availableAssetIds)
+        assertStoryboardCoverage({
+          shots: remappedShots,
+          expectedUnitIndices,
+          truncated: res.truncated,
+          contextLabel: chunk.label,
+        })
+        const fragmentationRetryCap = Math.max(
+          chunk.recommendedMaxShots + 4,
+          Math.ceil(chunk.recommendedMaxShots * 1.6),
+        )
+        if (attempt === 0 && remappedShots.length > fragmentationRetryCap) {
+          const retryBudget = formatStage4DurationBudgetRange(chunk.targetSec)
+          throw new Error(
+            `本段产出 ${remappedShots.length} 条分镜过于细碎（超过建议上限 ${chunk.recommendedMaxShots} 条），请结合模型时长上限 ${params.maxShotDuration} 秒把相邻短拍合并为 ${durationGuide.preferredRange} 连贯多切镜片段，严格控制在 ${chunk.recommendedMinShots}–${chunk.recommendedMaxShots} 条内，且本段总时长守恒在 ${retryBudget.minTotalSec}–${retryBudget.maxTotalSec} 秒（目标约 ${retryBudget.targetSec} 秒，±15%）内。`,
+          )
+        }
+        return remappedShots
+      } catch (err) {
+        lastError = err
+        const msg = err instanceof Error ? err.message : String(err)
+        const isTruncationOrCoverage =
+          msg.includes('截断') || msg.includes('未覆盖') || msg.includes('覆盖率过低')
+        if (depth === 0 && isTruncationOrCoverage && chunk.units.length >= 4) {
+          const [leftChunk, rightChunk] = splitStoryboardChunkInHalf(chunk)
+          const leftLast = leftChunk.units[leftChunk.units.length - 1]
+          const rightFirst = rightChunk.units[0]
+          const [leftShots, rightShots] = await Promise.all([
+            runChunk(leftChunk, prevUnit, rightFirst, `${totalChunkLabel}-前半段`, 1),
+            runChunk(rightChunk, leftLast, nextUnit, `${totalChunkLabel}-后半段`, 1),
+          ])
+          return [...leftShots, ...rightShots]
+        }
+        if (attempt === 0) {
+          currentPrompt = `${baseUserPrompt}\n\n【上一次分段输出校验未通过，请严格修正后重新输出完整 JSON】：\n- 失败原因：${msg}\n- 要求：只输出合法 JSON { "shots": [...] }，必须完整覆盖第 ${chunk.startUnitIndex}–${chunk.endUnitIndex} ${unitNoun}（每条 shot 填写对应 sceneIndex），语言精炼避免冗长超限。`
+          continue
+        }
+      }
+    }
+
+    const detail = lastError instanceof Error && lastError.message.trim()
+      ? lastError.message.trim()
+      : '输出校验未通过'
+    const chunkMessage = `S4 并行分镜分段（${chunk.label}）失败：${detail}`
+    throw new ApiError('QC_FAILED', {
+      message: chunkMessage,
+      qc: {
+        status: 'failed',
+        retryCount: 1,
+        checkedAt: new Date().toISOString(),
+        violations: [
+          {
+            rule: 'storyboard_chunk_generation',
+            path: chunk.label,
+            message: detail,
+          },
+        ],
+      } as unknown as Record<string, unknown>,
+    })
+  }
+
+  const chunkShotLists = await mapWithConcurrency(chunks, async (chunk) => {
+    const prevChunk = chunks[chunk.chunkIndex - 1]
+    const nextChunk = chunks[chunk.chunkIndex + 1]
+    const prevUnit = prevChunk?.units[prevChunk.units.length - 1]
+    const nextUnit = nextChunk?.units[0]
+    return await runChunk(
+      chunk,
+      prevUnit,
+      nextUnit,
+      `第 ${chunk.chunkIndex + 1}/${chunks.length} 段`,
+      0,
+    )
+  }, STAGE4_PARALLEL_CHUNK_CONCURRENCY)
+
+  const stitchedRawShots = stitchParallelStoryboardShots(chunkShotLists)
+  const combinedRaw: Record<string, unknown> = {
+    aspectRatio: params.aspectRatio,
+    pacingStyle: capturedPacingStyle || params.stageParams.pacingStyle || '按场景景别连贯切镜',
+    shots: stitchedRawShots,
+  }
+
+  const requireNoSubtitles = Boolean(
+    params.effectiveSkillForQc.qcRules?.requiredKeywords?.some((kw) => kw.toLowerCase().includes('no subtitles')),
+  )
+
+  assertStrictWorkflowArtifact('storyboard', combinedRaw, availableAssetIds)
+  const artifact = normalizeStage4Storyboard({
+    raw: combinedRaw,
+    item: params.item,
+    modelConfig: params.modelConfig,
+    videoModelKey: params.videoModelKey,
+    videoCaps: params.videoCaps,
+    maxShotDuration: params.maxShotDuration,
+    requireNoSubtitles,
+  })
+  assertNormalizedWorkflowArtifact('storyboard', artifact, availableAssetIds)
+  assertStoryboardCoverage({
+    shots: artifact.shots,
+    expectedUnitIndices: params.upstreamUnits.map((u) => u.unitIndex),
+    contextLabel: '全剧并行分镜',
+  })
+
+  const report = evaluateWorkflowQuality({
+    stage: 'storyboard',
+    artifact,
+    qcRules: params.effectiveSkillForQc.qcRules,
+    retryCount: 0,
+  })
+  if (params.executionMeta) params.executionMeta.qcReport = report
+  if (report.status === 'failed') {
+    throw new ApiError('QC_FAILED', {
+      message: `质量检查未通过：${report.violations.map((v) => v.message).join('；')}`,
+      qc: report as unknown as Record<string, unknown>,
+    })
+  }
+  return { ...artifact, qc: report }
 }
 
 async function executeStage4StoryboardCore(params: {
@@ -1902,167 +4276,653 @@ async function executeStage4StoryboardCore(params: {
   }).catch((error) => {
     throw modelUnavailableError(params.modelConfig.videoModelKey, error)
   })
-  const videoCaps = resolveVideoCapabilitiesSummary(videoResolved.actualModelKey)
+  const effectiveRuntimeVideoKey = resolveEffectiveRuntimeVideoModelKey(videoResolved, {
+    userId: params.actorId,
+    actorId: params.actorId,
+    workspaceOwnerId: params.workspaceOwnerId,
+  })
+  const videoCaps = resolveVideoCapabilitiesSummary(effectiveRuntimeVideoKey)
 
   const s3 = params.item.stageOutputs.asset_extraction
   const assetSummaryForPrompt = (s3?.items || []).map((a) => ({
     id: a.id,
     kind: a.kind,
     name: a.name,
-    aliases: a.aliases,
-    roleOrUsage: a.roleOrUsage,
-    description: a.description,
-    hasBoundImage: Boolean(a.materialId || a.imageUrl),
-    hasBoundVoice: Boolean(a.voiceMaterialId),
+    ...(a.aliases && a.aliases.length > 0 ? { aliases: a.aliases } : {}),
+    ...(a.roleOrUsage ? { roleOrUsage: a.roleOrUsage } : {}),
+    ...(a.sourceAssetId ? { sourceAssetId: a.sourceAssetId } : {}),
+    ...(a.kind === 'character' && a.voiceProfile ? { voiceProfile: a.voiceProfile } : {}),
   }))
 
-  const maxShotDuration = Math.min(
-    videoCaps.durationRange.max,
-    toNumber(params.stageParams.maxShotDurationSec, 10, videoCaps.durationRange.min, videoCaps.durationRange.max),
+  // Resolve effective single-shot ceiling (单镜上限): explicit stageParams > Skill guardrail > 15s default.
+  const maxShotDuration = resolveSkillAwareStage4MaxShotDuration(videoCaps, params.stageParams, params.skill)
+
+  const { upstreamSourceKind, upstreamUnits, upstreamDurationSec } = buildStage4UpstreamUnits({ s2, s1 })
+  const upstreamUnitCount = upstreamUnits.length
+
+  const isLongFormStoryboard = upstreamDurationSec > 90 || upstreamUnitCount > 10
+  const requestedShotCount = typeof params.stageParams.targetShotCount === 'number' && params.stageParams.targetShotCount > 0
+    ? Math.round(params.stageParams.targetShotCount)
+    : 0
+  // Avoid letting a legacy 5/6-shot template default crush a long-form (>90s / >10 scenes) storyboard
+  const effectiveRequestedShotCount = isLongFormStoryboard && requestedShotCount <= 6 ? 0 : requestedShotCount
+  const idealClipDuration = Math.max(7, Math.min(maxShotDuration, Math.round(maxShotDuration * 0.85)))
+  const autoShotEstimate = upstreamDurationSec > 0
+    ? Math.max(
+        1,
+        Math.ceil((upstreamDurationSec * 0.85) / maxShotDuration),
+        Math.round(upstreamDurationSec / idealClipDuration),
+      )
+    : Math.max(1, Math.ceil((upstreamUnitCount || 4) / 2))
+  const expectedShots = toNumber(
+    effectiveRequestedShotCount || autoShotEstimate,
+    Math.max(1, autoShotEstimate),
+    1,
+    WORKFLOW_MAX_SHOTS,
   )
 
-  const upstreamForPrompt = s2
+  const visualStyle = resolveEffectiveWorkflowVisualStyle(params.modelConfig)
+  const effectiveSkillForQc: WorkflowSkillDTO =
+    params.skill.qcRules
+      ? {
+          ...params.skill,
+          qcRules: {
+            ...params.skill.qcRules,
+            maxShotDurationSec: undefined,
+            ...((upstreamDurationSec > 60 || upstreamUnitCount > 8 || expectedShots > 10) ? { maxShots: undefined } : {}),
+          },
+        }
+      : params.skill
+
+  // Parallel chunked storyboard generation for mid/long-form scripts (>= 10 scenes/beats or >= 8 units & >= 100s)
+  // Runs up to STAGE4_PARALLEL_CHUNK_CONCURRENCY chunks concurrently for fast full-story coverage.
+  if (upstreamUnits.length >= 10 || (upstreamUnits.length >= 8 && upstreamDurationSec >= 100)) {
+    return await executeStage4LongFormParallelCore({
+      workspaceOwnerId: params.workspaceOwnerId,
+      actorId: params.actorId,
+      projectId: params.projectId,
+      modelConfig: params.modelConfig,
+      item: params.item,
+      skill: params.skill,
+      effectiveSkillForQc,
+      stageParams: params.stageParams,
+      stageModelOverride: params.stageModelOverride,
+      videoModelKey: videoResolved.modelKey,
+      videoCaps,
+      maxShotDuration,
+      aspectRatio: params.modelConfig.videoAspectRatio || params.item.inputPayload.aspectRatio || '9:16',
+      visualStyle,
+      s3,
+      assetSummaryForPrompt,
+      upstreamTitle: s2?.title || s1?.title || params.item.title || '未命名剧本',
+      upstreamSourceKind,
+      upstreamUnits,
+      requestedTotalShots: effectiveRequestedShotCount,
+      executionMeta: params.executionMeta,
+    })
+  }
+
+  const expectedUnitIndices = upstreamUnits.map((u) => u.unitIndex)
+  const compactUpstreamForPrompt = s2
     ? {
         title: s2.title,
-        estimatedDurationSec: s2.estimatedDurationSec,
-        hookLine3s: s2.hookLine3s,
-        scenes: s2.scenes,
+        estimatedDurationSec: upstreamDurationSec,
+        scenes: upstreamUnits.map((u) => compactStage4UnitPayload(u)),
       }
     : s1
       ? {
           title: s1.title,
-          estimatedDurationSec: s1.estimatedDurationSec,
+          estimatedDurationSec: upstreamDurationSec,
+          beats: upstreamUnits.map((u) => compactStage4UnitPayload(u)),
           scriptText: s1.editedScriptText ?? s1.fullScriptText,
         }
       : null
-  const userPrompt = [
-    '请基于以下上游【S2 洗稿剧本】、【S3 视觉资产清单】与【S5 目标视频模型能力约束】，输出严格 JSON 格式的 S4【分镜提示词脚本】：',
-    `目标视频模型：${videoResolved.modelKey}`,
-    `画幅比例：${params.modelConfig.videoAspectRatio || params.item.inputPayload.aspectRatio || '9:16'}`,
-    `允许单镜时长范围：${videoCaps.durationRange.min}-${maxShotDuration} 秒（允许值：${videoCaps.durationRange.allowed.filter((d) => d <= maxShotDuration).join(', ')}）`,
-    `是否支持首尾帧模式（firstlastframe）：${videoCaps.supportsFirstLastFrame ? '支持（但多资产引用优先用 text 全能参考）' : '不支持（严禁输出 inputMode="firstlastframe"，全部使用 inputMode="text"）'}`,
-    params.stageParams.targetShotCount ? `期望镜头总数：约 ${params.stageParams.targetShotCount} 镜` : '',
-    params.stageParams.pacingStyle ? `期望剪辑节奏：${params.stageParams.pacingStyle}` : '',
-    params.stageParams.customInstruction ? `导演分镜特别指示：${params.stageParams.customInstruction}` : '',
-    `S3 视觉资产清单（videoPrompt 中必须使用精确 @name 提及以下资产，并在 referencedAssetIds 中列出对应 id）：\n${JSON.stringify({
-      styleBible: s3?.styleBible || '',
-      colorPalette: s3?.colorPalette || '',
-      lightingDirection: s3?.lightingDirection || '',
+  const requireNoSubtitles = Boolean(
+    effectiveSkillForQc.qcRules?.requiredKeywords?.some((kw) => kw.toLowerCase().includes('no subtitles')),
+  )
+  const { systemPrompt: singleSystemPrompt, userPrompt } = buildStage4SingleStoryboardPrompts({
+    skill: params.skill,
+    maxShotDuration,
+    videoModelKey: videoResolved.modelKey,
+    videoCaps,
+    aspectRatio: params.modelConfig.videoAspectRatio || params.item.inputPayload.aspectRatio || '9:16',
+    visualStyle,
+    stageParams: params.stageParams,
+    upstreamUnitCount,
+    upstreamDurationSec,
+    expectedShots,
+    effectiveRequestedShotCount,
+    assetContextJson: JSON.stringify({
+      ...(s3?.styleBible ? { styleBible: s3.styleBible } : {}),
       assets: assetSummaryForPrompt,
-    }, null, 2)}`,
-    `上游剧本（已锁定，仅包含分镜所需字段）：\n${JSON.stringify(upstreamForPrompt, null, 2)}`,
-  ].filter(Boolean).join('\n\n')
+    }),
+    compactUpstreamJson: JSON.stringify(compactUpstreamForPrompt),
+  })
 
-  const expectedShots = toNumber(params.stageParams.targetShotCount, Math.max(1, s2?.scenes.length || 6), 1, WORKFLOW_MAX_SHOTS)
-  const maxTokens = Math.min(32000, Math.max(6000, 2000 + expectedShots * 900))
+  const maxTokens = Math.min(24000, Math.max(6000, 2000 + expectedShots * 850))
+
   return await generateStageLlmArtifactWithQc({
     stage: 'storyboard',
-    skill: params.skill,
-    systemPrompt: buildSystemPromptWithExamples(params.skill),
+    skill: effectiveSkillForQc,
+    systemPrompt: singleSystemPrompt,
     userPrompt,
     maxTokens,
-    invoke: async (prompt, tokenBudget) => await callWorkflowLlmJson({
-      workspaceOwnerId: params.workspaceOwnerId,
-      actorId: params.actorId,
-      projectId: params.projectId,
-      action: 'batch-workflow.storyboard',
-      modelKey: cleanText(params.stageModelOverride) || params.skill.modelPreferences?.llmModelKey || params.modelConfig.textModelKey,
-      temperature: Math.min(0.55, params.modelConfig.textCreativity ?? 0.4),
-      systemPrompt: buildSystemPromptWithExamples(params.skill),
-      userPrompt: prompt,
-      ...(tokenBudget !== undefined ? { maxTokens: tokenBudget } : {}),
-    }),
-    validateRaw: (json) => assertStrictWorkflowArtifact('storyboard', json, s3?.items.map((asset) => asset.id)),
+    invoke: async (prompt, tokenBudget) => {
+      const llmPriority = resolveStageLlmModelPriority({
+        stageModelOverride: params.stageModelOverride,
+        userSelectedTextModelKey: params.modelConfig.textModelKey,
+        platformDefaultLlmModelKey: resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(), 'llm', {
+          userId: params.actorId,
+          actorId: params.actorId,
+          workspaceOwnerId: params.workspaceOwnerId,
+        }),
+        skillLlmModelKey: params.skill.modelPreferences?.llmModelKey,
+      })
+      return await callWorkflowLlmJson({
+        workspaceOwnerId: params.workspaceOwnerId,
+        actorId: params.actorId,
+        projectId: params.projectId,
+        action: 'batch-workflow.storyboard',
+        modelKey: llmPriority.requestedModelKey,
+        explicitModel: llmPriority.explicitRequested,
+        temperature: params.skill.modelPreferences?.temperature ?? Math.min(0.55, params.modelConfig.textCreativity ?? 0.4),
+        systemPrompt: singleSystemPrompt,
+        userPrompt: prompt,
+        ...(tokenBudget !== undefined ? { maxTokens: tokenBudget } : {}),
+      })
+    },
+    validateRaw: (json, meta) => {
+      assertStrictWorkflowArtifact('storyboard', json, s3?.items.map((asset) => asset.id))
+      if (expectedUnitIndices.length > 0 && Array.isArray(json.shots)) {
+        assertStoryboardCoverage({
+          shots: json.shots as Array<{ sceneIndex?: unknown; sceneEndIndex?: unknown; durationSec?: unknown }>,
+          expectedUnitIndices,
+          truncated: meta?.truncated,
+        })
+      }
+    },
     normalize: (json) => normalizeStage4Storyboard({
       raw: json,
       item: params.item,
       modelConfig: params.modelConfig,
       videoModelKey: videoResolved.modelKey,
       videoCaps,
+      maxShotDuration,
+      requireNoSubtitles,
     }),
     validateNormalized: (artifact) => assertNormalizedWorkflowArtifact('storyboard', artifact, s3?.items.map((asset) => asset.id)),
     executionMeta: params.executionMeta,
   })
 }
 
-async function executeStage5VideoGenCore(params: {
-  workspaceOwnerId: string
-  actorId: string
-  projectId: string
-  item: BatchItemDTO
-  skill: WorkflowSkillDTO
-  stageConfig?: WorkflowTemplateStageConfig
-  modelConfig: WorkflowModelConfig
-  stageParams: VideoGenStageParams
-  shotOverrides?: Record<string, VideoGenShotOverride>
-  regenerateAll?: boolean
-  shotIds?: string[]
-  forceRerun?: boolean
-  locale: 'zh' | 'en'
-}): Promise<{
-  output: VideoGenArtifact
-  taskIds: string[]
-  asyncPending: boolean
-}> {
-  const s4 = params.item.stageOutputs.storyboard
-  if (!s4 || !Array.isArray(s4.shots) || s4.shots.length === 0) {
-    throw new ApiError('INVALID_PARAMS', { message: '请先完成 S4 处理分镜，再执行 S5 批量生视频。' })
+/**
+ * Resolves a shot's S5 video submission references and prompt in full alignment
+ * with Canvas strong-matching (`compileWorkflowVideoPrompt` in `toolbox-video-task-handler`):
+ * 1. Shields spoken dialogue quotes (`“...”`, `{...}`, `「...」`, etc.) from asset binding;
+ * 2. Reconciles explicit `@mentions` AND unambiguous bare S3 asset names in prompt appearance order;
+ * 3. Preserves exact `mentionNames`, fallback titles, `aliases`, and `kind` (角色/场景/道具);
+ * 4. Keeps character voice audio `mentionNames` distinct from character names so `@角色` never binds to audio;
+ * 5. Strips dangling `@` markers on S3 assets whose reference image is missing or exceeds model caps;
+ * 6. Forwards item-level `referenceMaterialIds` (image/video/audio) within model caps without evicting S3 assets;
+ * 7. Appends `negativeConstraints` cleanly after `画面风格` when non-empty and not already present.
+ */
+export function prepareStage5ShotStrongMatchReferences<
+  TMat extends { id: string; type: string; title?: string | null; metadata?: unknown; storageKey?: string | null; resultUrl?: string | null },
+>(params: {
+  rawPrompt: string
+  shotReferencedAssetIds?: readonly string[]
+  s3Items: readonly WorkflowAssetItem[]
+  matById: ReadonlyMap<string, TMat>
+  maxImages: number
+  maxAudios: number
+  maxVideos: number
+  generateAudio: boolean
+  itemReferenceMaterialIds?: readonly string[]
+  visualStylePrompt?: string | null
+  negativeConstraints?: string | null
+}): {
+  prompt: string
+  effectiveReferencedAssetIds: string[]
+  refImageEntries: Array<{
+    material: TMat
+    asset: WorkflowAssetItem
+    kind: SeedancePromptAssetKind | undefined
+    mentionNames: string[]
+    fallbackName: string
+    aliases: string[]
+  }>
+  refAudioEntries: Array<{
+    material: TMat
+    mentionNames: string[]
+    fallbackName: string
+  }>
+  refVideoEntries: Array<{
+    material: TMat
+    mentionNames: string[]
+    fallbackName: string
+  }>
+} {
+  const s3ById = new Map(params.s3Items.map((a) => [a.id, a]))
+  const materialSource = (m: TMat) => m.storageKey || m.resultUrl || ''
+
+  const dialogueSanitized = stripAssetMentionsInDialogue(params.rawPrompt, params.s3Items)
+  const basePrompt = !params.generateAudio
+    ? dialogueSanitized.videoPrompt
+        .replace(/（音色参考[：:][^）\n]*）/gu, '')
+        .replace(/\(音色参考[：:][^)\n]*\)/gu, '')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim()
+    : dialogueSanitized.videoPrompt
+  const stylePrompt = cleanText(params.visualStylePrompt)
+  const styledPrompt =
+    stylePrompt && !basePrompt.includes(stylePrompt.slice(0, 18))
+      ? (basePrompt.includes('\n') ? `${basePrompt}\n画面风格：${stylePrompt}` : `${basePrompt}；画面风格：${stylePrompt}`)
+      : basePrompt
+
+  // 1. Explicit @mentions in prompt appearance order (highest priority)
+  const mentionedAssets = reconcileShotAssetMentions(styledPrompt, params.s3Items)
+  const dialogueOnlyIds = new Set(
+    dialogueSanitized.strippedAssetIds.filter((id) => !mentionedAssets.referencedAssetIds.includes(id)),
+  )
+
+  // 2. Unambiguous bare S3 asset names outside spoken dialogue (aligned with Canvas pass-2 bare matcher)
+  const bareOwnerByName = new Map<string, string | null>()
+  for (const asset of params.s3Items) {
+    if (!asset.materialId) continue
+    const mat = params.matById.get(asset.materialId)
+    if (!mat || mat.type !== 'image' || !materialSource(mat)) continue
+    for (const candidate of [asset.name, ...(asset.aliases || [])]) {
+      const normalized = cleanText(candidate).toLowerCase()
+      if (!normalized) continue
+      const prev = bareOwnerByName.get(normalized)
+      bareOwnerByName.set(normalized, prev === undefined || prev === asset.id ? asset.id : null)
+    }
+  }
+  const bareMatcher = createBarePromptNameMatcher(styledPrompt)
+  const bareHits: Array<{ start: number; assetId: string }> = []
+  for (const [name, assetId] of bareOwnerByName) {
+    if (!assetId || dialogueOnlyIds.has(assetId)) continue
+    for (const hit of bareMatcher(name)) {
+      bareHits.push({ start: hit.start, assetId })
+    }
+  }
+  bareHits.sort((a, b) => a.start - b.start)
+  const bareMentionedIds = Array.from(new Set(bareHits.map((h) => h.assetId)))
+
+  // 3. Final ordered asset IDs: explicit @mentions -> bare prose matches -> explicit shot chip bindings
+  const effectiveReferencedAssetIds = Array.from(new Set([
+    ...mentionedAssets.referencedAssetIds,
+    ...bareMentionedIds,
+    ...(params.shotReferencedAssetIds || []).filter((id) => s3ById.has(id) && !dialogueOnlyIds.has(id)),
+  ]))
+
+  const shotAssets = effectiveReferencedAssetIds
+    .map((id) => s3ById.get(id))
+    .filter((a): a is WorkflowAssetItem => Boolean(a))
+
+  // Compute alias ownership within this shot so ambiguous aliases never hijack another asset
+  const primaryNameSet = new Set(shotAssets.map((a) => cleanText(a.name).toLowerCase()).filter(Boolean))
+  const aliasOwnerInShot = new Map<string, string | null>()
+  for (const asset of shotAssets) {
+    for (const rawAlias of asset.aliases || []) {
+      const key = cleanText(rawAlias).toLowerCase()
+      if (!key || primaryNameSet.has(key)) continue
+      const prev = aliasOwnerInShot.get(key)
+      aliasOwnerInShot.set(key, prev === undefined || prev === asset.id ? asset.id : null)
+    }
   }
 
-  if ((params.forceRerun || params.regenerateAll) && params.regenerateAll !== true && !(params.shotIds && params.shotIds.length > 0)) {
-    throw new ApiError('INVALID_PARAMS', { message: '已有视频的全量重抽会消耗视频额度，请显式设置 regenerateAll: true，或使用 shotIds 仅重抽指定镜头。' })
-  }
-  if (params.shotIds && params.shotIds.length > 0) {
-    const shotIdSet = new Set(s4.shots.map((shot) => shot.shotId))
-    const unknown = params.shotIds.find((shotId) => !shotIdSet.has(shotId))
-    if (unknown) throw new ApiError('NOT_FOUND', { message: `未找到指定镜头：${unknown}` })
-  }
-  if (params.shotOverrides) {
-    const unknown = Object.keys(params.shotOverrides).find((shotId) => !(params.shotIds || []).includes(shotId))
-    if (unknown) throw new ApiError('INVALID_PARAMS', { message: `shotOverrides 的镜头必须同时列入 shotIds：${unknown}` })
+  const refImageEntries: Array<{
+    material: TMat
+    asset: WorkflowAssetItem
+    kind: SeedancePromptAssetKind | undefined
+    mentionNames: string[]
+    fallbackName: string
+    aliases: string[]
+  }> = []
+  const seenImageMatIds = new Set<string>()
+  const refAudioEntries: Array<{
+    material: TMat
+    mentionNames: string[]
+    fallbackName: string
+  }> = []
+  const seenAudioMatIds = new Set<string>()
+  const refVideoEntries: Array<{
+    material: TMat
+    mentionNames: string[]
+    fallbackName: string
+  }> = []
+  const seenVideoMatIds = new Set<string>()
+
+  for (const asset of shotAssets) {
+    if (asset.materialId && !seenImageMatIds.has(asset.materialId)) {
+      const mat = params.matById.get(asset.materialId)
+      if (mat && mat.type === 'image' && materialSource(mat) && refImageEntries.length < params.maxImages) {
+        seenImageMatIds.add(mat.id)
+        const uniqueAliases = (asset.aliases || []).filter((rawAlias) => {
+          const key = cleanText(rawAlias).toLowerCase()
+          return Boolean(key && aliasOwnerInShot.get(key) === asset.id)
+        })
+        const mentionNames = Array.from(new Set([
+          cleanText(asset.name),
+          ...uniqueAliases.map((a) => cleanText(a)),
+        ].filter(Boolean)))
+        const fallbackName = cleanText(mat.title) || cleanText(asset.name) || '参考图片'
+        const aliases = Array.from(new Set([
+          ...(asset.aliases || []),
+          ...frameosAssetAliasesFromMetadata(mat.metadata),
+        ].map((a) => cleanText(a)).filter((a) => a && a !== cleanText(asset.name))))
+        refImageEntries.push({
+          material: mat,
+          asset,
+          kind: asset.kind,
+          mentionNames,
+          fallbackName,
+          aliases,
+        })
+      }
+    }
+
+    // Auto-attach character voiceMaterialId (or image metadata bound voice) when audio is enabled.
+    // Keep audio `mentionNames` distinct from character asset.name so `@角色名` always binds to the
+    // character image while `fallbackName = asset.name` declares `音频N是角色名的声音`.
+    if (asset.kind === 'character' && params.generateAudio && params.maxAudios > 0) {
+      const imageMat = asset.materialId ? params.matById.get(asset.materialId) : null
+      const voiceId = asset.voiceMaterialId || (imageMat ? characterVoiceMaterialId(imageMat.metadata) : null)
+      if (voiceId && !seenAudioMatIds.has(voiceId) && refAudioEntries.length < params.maxAudios) {
+        const voiceMat = params.matById.get(voiceId)
+        if (voiceMat && voiceMat.type === 'audio' && materialSource(voiceMat)) {
+          seenAudioMatIds.add(voiceMat.id)
+          const voiceTitle = cleanText(voiceMat.title)
+          const distinctVoiceMentionNames =
+            voiceTitle && voiceTitle.toLowerCase() !== cleanText(asset.name).toLowerCase()
+              ? [voiceTitle]
+              : []
+          refAudioEntries.push({
+            material: voiceMat,
+            mentionNames: distinctVoiceMentionNames,
+            fallbackName: cleanText(asset.name) || voiceTitle || '参考音频',
+          })
+        }
+      }
+    }
   }
 
-  const requestedVideoModel = cleanText(params.stageConfig?.modelKey)
-    || cleanText(params.skill?.modelPreferences?.videoModelKey)
-    || params.modelConfig.videoModelKey
-  const videoResolved = await resolveValidatedModelForStage({
-    workspaceOwnerId: params.workspaceOwnerId,
-    actorId: params.actorId,
-    requestedModelKey: requestedVideoModel,
-    explicitRequested: Boolean(params.stageConfig?.modelKey || params.skill?.modelPreferences?.videoModelKey),
-    type: 'video',
+  // Forward item-level uploaded/linked reference materials (image/video/audio) into remaining cap
+  // slots AFTER prompt-referenced S3 characters/locations/props so S3 refs are never evicted.
+  const s3ByMaterialId = new Map<string, WorkflowAssetItem>()
+  for (const asset of params.s3Items) {
+    if (asset.materialId && !s3ByMaterialId.has(asset.materialId)) {
+      s3ByMaterialId.set(asset.materialId, asset)
+    }
+  }
+  for (const refId of params.itemReferenceMaterialIds || []) {
+    const mat = params.matById.get(refId)
+    if (!mat || !materialSource(mat)) continue
+    if (mat.type === 'image' && !seenImageMatIds.has(mat.id) && refImageEntries.length < params.maxImages) {
+      seenImageMatIds.add(mat.id)
+      const matchedS3 = s3ByMaterialId.get(mat.id)
+      const metadataCategory = frameosAssetCategoryFromMetadata(mat.metadata)
+      const resolvedKind: SeedancePromptAssetKind | undefined = matchedS3
+        ? matchedS3.kind
+        : (metadataCategory === 'character' || metadataCategory === 'location' || metadataCategory === 'prop'
+            ? metadataCategory
+            : undefined)
+      const imageTitle = cleanText(mat.title)
+      const fallbackName = imageTitle || cleanText(matchedS3?.name) || '参考图片'
+      const mentionNames = Array.from(new Set([
+        ...(matchedS3 ? [cleanText(matchedS3.name)] : []),
+        ...(imageTitle ? [imageTitle] : []),
+      ].filter(Boolean)))
+      const aliases = Array.from(new Set([
+        ...(matchedS3?.aliases || []),
+        ...frameosAssetAliasesFromMetadata(mat.metadata),
+      ].map((a) => cleanText(a)).filter((a) => a && !mentionNames.includes(a))))
+      const placeholderAsset: WorkflowAssetItem = matchedS3 || {
+        id: `ref_mat_${mat.id}`,
+        kind: resolvedKind ?? 'prop',
+        name: fallbackName,
+        aliases,
+        roleOrUsage: '条目参考图',
+        description: fallbackName,
+        imagePrompt: '',
+        aspectRatio: '9:16',
+        status: 'ready',
+        materialId: mat.id,
+        imageUrl: materialSource(mat),
+        storageKey: mat.storageKey ?? null,
+        versions: [],
+        selectedVersionIndex: -1,
+      }
+      refImageEntries.push({
+        material: mat,
+        asset: placeholderAsset,
+        kind: resolvedKind,
+        mentionNames,
+        fallbackName,
+        aliases,
+      })
+    } else if (mat.type === 'video' && !seenVideoMatIds.has(mat.id) && refVideoEntries.length < params.maxVideos) {
+      seenVideoMatIds.add(mat.id)
+      const videoTitle = cleanText(mat.title)
+      refVideoEntries.push({
+        material: mat,
+        mentionNames: videoTitle ? [videoTitle] : [],
+        fallbackName: videoTitle || '参考视频',
+      })
+    } else if (mat.type === 'audio' && !seenAudioMatIds.has(mat.id) && refAudioEntries.length < params.maxAudios) {
+      seenAudioMatIds.add(mat.id)
+      const audioTitle = cleanText(mat.title)
+      refAudioEntries.push({
+        material: mat,
+        mentionNames: audioTitle ? [audioTitle] : [],
+        fallbackName: audioTitle || '参考音频',
+      })
+    }
+  }
+
+  // Strip leading `@` ONLY for unbound S3 assets (un-generated or over maxImages) so dangling
+  // `@未出图资产` tokens never leak raw into upstream video prompts while bound assets stay `@资产名`.
+  // Preserve positional `@Image1` / `@图片1` / `@图1` tokens within bound image range so
+  // `compileWorkflowVideoPrompt` resolves them cleanly to the asset's name.
+  const boundKnownNames = [
+    ...refImageEntries.flatMap((e) => [...e.mentionNames, e.fallbackName]),
+    ...refVideoEntries.flatMap((e) => [...e.mentionNames, e.fallbackName]),
+    ...refAudioEntries.flatMap((e) => e.mentionNames),
+  ].filter(Boolean)
+  let cleanPrompt = styledPrompt
+  if (cleanPrompt.includes('@')) {
+    const dialogueRanges = findQuotedDialogueRanges(cleanPrompt)
+    const boundMatches = scanPromptMentions(cleanPrompt, boundKnownNames)
+    const unboundMatches = boundMatches.filter((m) => {
+      if (m.name !== null || isInsideQuotedDialogue(dialogueRanges, m.start)) return false
+      const posMatch = m.text.match(/^(?:Image|图片|图)\s*(\d+)$/iu)
+      if (posMatch) {
+        const idx = Number.parseInt(posMatch[1], 10)
+        if (idx >= 1 && idx <= refImageEntries.length) return false
+      }
+      return true
+    })
+    if (unboundMatches.length > 0) {
+      let out = ''
+      let cursor = 0
+      for (const m of unboundMatches) {
+        out += cleanPrompt.slice(cursor, m.start) + cleanPrompt.slice(m.start + 1, m.end)
+        cursor = m.end
+      }
+      out += cleanPrompt.slice(cursor)
+      cleanPrompt = out
+    }
+  }
+
+  const negativeText = cleanText(params.negativeConstraints)
+  const hasNegativeAlready = !negativeText
+    || cleanPrompt.includes(negativeText.slice(0, 18))
+    || /(?:【负向约束】|【本分镜负面要求】)\s*[：:]/u.test(cleanPrompt)
+  const promptWithNegative = !hasNegativeAlready
+    ? (cleanPrompt ? `${cleanPrompt}\n【负向约束】：${negativeText}` : `【负向约束】：${negativeText}`)
+    : cleanPrompt
+
+  return {
+    prompt: promptWithNegative,
+    effectiveReferencedAssetIds,
+    refImageEntries,
+    refAudioEntries,
+    refVideoEntries,
+  }
+}
+
+export function buildStage5MentionReferences(params: {
+  refImageEntries: ReadonlyArray<{
+    kind?: SeedancePromptAssetKind
+    mentionNames: readonly string[]
+    fallbackName: string
+    aliases: readonly string[]
+  }>
+  refVideoEntries?: ReadonlyArray<{
+    mentionNames: readonly string[]
+    fallbackName: string
+  }>
+  refAudioEntries?: ReadonlyArray<{
+    mentionNames: readonly string[]
+    fallbackName: string
+  }>
+}): SeedanceMentionReference[] {
+  return [
+    ...params.refImageEntries.map((entry, idx) => ({
+      type: 'image' as const,
+      index: idx + 1,
+      names: [...entry.mentionNames],
+      fallbackNames: [entry.fallbackName],
+      aliases: [...entry.aliases],
+      ...(entry.kind ? { kind: entry.kind } : {}),
+    })),
+    ...(params.refVideoEntries || []).map((entry, idx) => ({
+      type: 'video' as const,
+      index: idx + 1,
+      names: [...entry.mentionNames],
+      fallbackNames: [entry.fallbackName],
+    })),
+    ...(params.refAudioEntries || []).map((entry, idx) => ({
+      type: 'audio' as const,
+      index: idx + 1,
+      names: [...entry.mentionNames],
+      fallbackNames: [entry.fallbackName],
+    })),
+  ]
+}
+
+export function buildStage5ShotSubmissionPlan<
+  TMat extends { id: string; type: string; title?: string | null; metadata?: unknown; storageKey?: string | null; resultUrl?: string | null },
+>(params: {
+  shot: StoryboardShotItem
+  override?: VideoGenShotOverride
+  s3Items: readonly WorkflowAssetItem[]
+  matById: ReadonlyMap<string, TMat>
+  videoCaps: VideoCapabilitiesSummary
+  defaultInputMode: VideoInputMode
+  generateAudio: boolean
+  defaultDurationSeconds?: number
+  itemReferenceMaterialIds?: readonly string[]
+  visualStylePrompt?: string | null
+  videoModelKey?: string | null
+  referenceSyntax?: 'auto' | 'seedance' | 'wan' | null
+  aspectRatio?: VideoAspectRatio
+  resolution?: string | null
+  promptExtend?: boolean
+}) {
+  const prepared = prepareStage5ShotStrongMatchReferences({
+    rawPrompt: cleanText(params.override?.prompt, params.shot.videoPrompt),
+    shotReferencedAssetIds: params.shot.referencedAssetIds,
+    s3Items: params.s3Items,
+    matById: params.matById,
+    maxImages: params.videoCaps.maxImages,
+    maxAudios: params.videoCaps.maxAudios,
+    maxVideos: params.videoCaps.maxVideos,
+    generateAudio: params.generateAudio,
+    itemReferenceMaterialIds: params.itemReferenceMaterialIds,
+    visualStylePrompt: params.visualStylePrompt,
+    negativeConstraints: params.shot.negativeConstraints,
   })
-  const videoCaps = resolveVideoCapabilitiesSummary(videoResolved.actualModelKey)
-
-  const aspectRatio = normalizeVideoAspectRatio(
-    params.stageParams.aspectRatio || params.modelConfig.videoAspectRatio || s4.aspectRatio || params.item.inputPayload.aspectRatio,
-    '9:16',
+  const effectiveInputMode = resolveShotVideoInputMode({
+    requested: params.override?.inputMode || params.shot.inputMode || params.defaultInputMode,
+    supportsFirstLastFrame: params.videoCaps.supportsFirstLastFrame,
+    supportsFirstFrame: params.videoCaps.supportsFirstFrame,
+    imageCount: prepared.refImageEntries.length,
+    videoCount: prepared.refVideoEntries.length,
+    audioCount: prepared.refAudioEntries.length,
+  })
+  // First/last frame & single-image I2V must not attach videos or audios
+  const finalAudioEntries = effectiveInputMode === 'text' ? prepared.refAudioEntries : []
+  const finalVideoEntries = effectiveInputMode === 'text' ? prepared.refVideoEntries : []
+  const mentionReferences = buildStage5MentionReferences({
+    refImageEntries: prepared.refImageEntries,
+    refVideoEntries: finalVideoEntries,
+    refAudioEntries: finalAudioEntries,
+  })
+  const referenceSyntax = resolveVideoReferenceSyntax(params.videoModelKey, params.referenceSyntax)
+  const compiled = compileWorkflowVideoPrompt(prepared.prompt, mentionReferences, {
+    mediaReferences: effectiveInputMode === 'text',
+    referenceSyntax,
+  })
+  const shotDuration = pickClosestAllowedDuration(
+    params.override?.durationSeconds
+      || params.shot.durationSec
+      || params.defaultDurationSeconds
+      || 5,
+    params.videoCaps.durationRange.allowed,
   )
-  const preferredRes = cleanText(params.stageParams.resolution) || params.modelConfig.videoResolution || '720p'
-  const resolution = videoCaps.resolutionOptions.find((r) => r.toLowerCase() === preferredRes.toLowerCase())
-    || videoCaps.resolutionOptions[0]
-    || '720p'
-  const generateAudio = videoCaps.supportsGenerateAudio
-    ? (typeof params.stageParams.generateAudio === 'boolean'
-        ? params.stageParams.generateAudio
-        : params.modelConfig.videoGenerateAudio)
+  const shotGenerateAudio = params.videoCaps.supportsGenerateAudio
+    ? (typeof params.override?.generateAudio === 'boolean'
+        ? params.override.generateAudio
+        : (params.generateAudio || finalAudioEntries.length > 0))
     : false
-  const defaultInputMode = normalizeVideoInputMode(
-    params.stageParams.inputMode || params.modelConfig.videoInputMode,
-    'text',
-  )
+  const isBopbopSeedance = isBopbopSeedanceVideoModelKey(params.videoModelKey)
+  const baseResolution =
+    cleanText(params.resolution)
+    || params.videoCaps.resolutionOptions.find((r) => r.toLowerCase() === '480p')
+    || params.videoCaps.resolutionOptions[0]
+    || '480p'
+  const shotResolution =
+    isBopbopSeedance
+    && finalVideoEntries.length > 0
+    && (baseResolution.toLowerCase() === '1080p' || baseResolution.toLowerCase() === '4k')
+      ? (params.videoCaps.resolutionOptions.find((r) => r.toLowerCase() === '720p')
+          || params.videoCaps.resolutionOptions.find((r) => r.toLowerCase() === '480p')
+          || '720p')
+      : baseResolution
+  return {
+    prepared,
+    effectiveInputMode,
+    finalAudioEntries,
+    finalVideoEntries,
+    mentionReferences,
+    compiledPrompt: compiled.prompt,
+    unresolvedMentions: compiled.unresolved,
+    shotDuration,
+    shotGenerateAudio,
+    referenceSyntax,
+    promptExtend: params.promptExtend,
+    aspectRatio: params.aspectRatio,
+    shotResolution,
+  }
+}
 
-  // Gather all referenced S3 asset materialIds AND character voiceMaterialIds + any item-level referenceMaterialIds
-  const s3Items = params.item.stageOutputs.asset_extraction?.items || []
-  const s3ById = new Map(s3Items.map((a) => [a.id, a]))
-
+async function loadStage5ReferenceMaterials(params: {
+  workspaceOwnerId: string
+  s3Items: readonly WorkflowAssetItem[]
+  itemReferenceMaterialIds?: readonly string[]
+}) {
   const wantedMaterialIds = new Set<string>()
-  for (const asset of s3Items) {
+  for (const asset of params.s3Items) {
     if (asset.materialId) wantedMaterialIds.add(asset.materialId)
     if (asset.voiceMaterialId) wantedMaterialIds.add(asset.voiceMaterialId)
   }
-  for (const refId of params.item.inputPayload.referenceMaterialIds || []) {
+  for (const refId of params.itemReferenceMaterialIds || []) {
     if (refId) wantedMaterialIds.add(refId)
+  }
+  if (wantedMaterialIds.size === 0) {
+    return new Map<string, Awaited<ReturnType<typeof prisma.frameosMaterial.findMany>>[number]>()
   }
 
   const workspaceUsers = await prisma.user.findMany({
@@ -2071,17 +4931,15 @@ async function executeStage5VideoGenCore(params: {
   })
   const workspaceUserIds = workspaceUsers.map((u) => u.id)
 
-  const initialMaterials = wantedMaterialIds.size > 0
-    ? await prisma.frameosMaterial.findMany({
-        where: {
-          id: { in: Array.from(wantedMaterialIds) },
-          userId: { in: workspaceUserIds },
-          type: { in: ['image', 'video', 'audio'] },
-          status: 'ready',
-          deletedAt: null,
-        },
-      })
-    : []
+  const initialMaterials = await prisma.frameosMaterial.findMany({
+    where: {
+      id: { in: Array.from(wantedMaterialIds) },
+      userId: { in: workspaceUserIds },
+      type: { in: ['image', 'video', 'audio'] },
+      status: 'ready',
+      deletedAt: null,
+    },
+  })
 
   // Also load any character voice materials linked on FrameosMaterial.metadata (not just asset.voiceMaterialId)
   const metadataVoiceIds = Array.from(new Set(
@@ -2106,41 +4964,451 @@ async function executeStage5VideoGenCore(params: {
     ...initialMaterials,
     ...extraVoiceMaterials,
   ])
-  const matById = new Map(allResolvedMaterials.map((m) => [m.id, m]))
-  const materialSource = (m: (typeof allResolvedMaterials)[number]) => m.storageKey || m.resultUrl || ''
+  return new Map(allResolvedMaterials.map((m) => [m.id, m]))
+}
+
+type Stage5ModelSettings = {
+  videoResolved: Awaited<ReturnType<typeof resolveValidatedModelForStage>>
+  effectiveRuntimeVideoKey: string
+  videoCaps: ReturnType<typeof resolveVideoCapabilitiesSummary>
+  aspectRatio: VideoAspectRatio
+  resolution: string
+  generateAudio: boolean
+  defaultInputMode: VideoInputMode
+  resolvedVideoModelKey: string
+  resolvedReferenceSyntax: ReturnType<typeof resolveVideoReferenceSyntax>
+  requestedPromptExtend: boolean | undefined
+  defaultDurationSeconds: number
+}
+
+type ResolvedStage5VideoContext = Stage5ModelSettings & {
+  visualStyle: ReturnType<typeof resolveEffectiveWorkflowVisualStyle>
+  rawAspectRatio: VideoAspectRatio
+  fallbackAspectRatio: VideoAspectRatio
+  preferredRes: string
+  requestedGenerateAudio: boolean
+  rawDurationSeconds: number
+  explicitReferenceSyntax: VideoGenStageParams['referenceSyntax']
+  promptExtendSources: Array<Partial<VideoGenStageParams> | undefined>
+}
+
+type VideoArtifactHeaderSnapshot = Pick<
+  VideoGenArtifact,
+  'modelKey' | 'aspectRatio' | 'resolution' | 'generateAudio' | 'inputMode'
+>
+
+function deriveStage5ModelSettings(params: {
+  videoResolved: Awaited<ReturnType<typeof resolveValidatedModelForStage>>
+  effectiveRuntimeVideoKey: string
+  rawAspectRatio: VideoAspectRatio
+  fallbackAspectRatio: VideoAspectRatio
+  preferredRes: string
+  requestedGenerateAudio: boolean
+  defaultInputMode: VideoInputMode
+  rawDurationSeconds: number
+  explicitReferenceSyntax: VideoGenStageParams['referenceSyntax']
+  promptExtendSources: Array<Partial<VideoGenStageParams> | undefined>
+}): Stage5ModelSettings {
+  const videoCaps = resolveVideoCapabilitiesSummary(params.effectiveRuntimeVideoKey)
+  let aspectRatio: VideoAspectRatio =
+    !videoCaps.supportsAdaptiveAspectRatio && params.rawAspectRatio === 'adaptive'
+      ? params.fallbackAspectRatio
+      : params.rawAspectRatio
+  if (videoCaps.aspectRatioOptions.length > 0 && !videoCaps.aspectRatioOptions.includes(aspectRatio)) {
+    aspectRatio = videoCaps.aspectRatioOptions.includes(params.fallbackAspectRatio)
+      ? params.fallbackAspectRatio
+      : videoCaps.aspectRatioOptions.includes('9:16')
+        ? '9:16'
+        : normalizeVideoAspectRatio(videoCaps.aspectRatioOptions[0], params.fallbackAspectRatio)
+  }
+  const resolution =
+    videoCaps.resolutionOptions.find((r) => r.toLowerCase() === params.preferredRes.toLowerCase())
+    || videoCaps.resolutionOptions.find((r) => r.toLowerCase() === '480p')
+    || videoCaps.resolutionOptions[0]
+    || '480p'
+  const generateAudio = videoCaps.supportsGenerateAudio ? params.requestedGenerateAudio : false
+  const resolvedVideoModelKey = params.effectiveRuntimeVideoKey || params.videoResolved.actualModelKey || params.videoResolved.modelKey
+  const resolvedReferenceSyntax = resolveVideoReferenceSyntax(
+    resolvedVideoModelKey,
+    params.explicitReferenceSyntax,
+  )
+  const requestedPromptExtend = resolveWanPromptExtend({
+    modelKey: resolvedVideoModelKey,
+    sources: params.promptExtendSources,
+  })
+  return {
+    videoResolved: params.videoResolved,
+    effectiveRuntimeVideoKey: params.effectiveRuntimeVideoKey,
+    videoCaps,
+    aspectRatio,
+    resolution,
+    generateAudio,
+    defaultInputMode: params.defaultInputMode,
+    resolvedVideoModelKey,
+    resolvedReferenceSyntax,
+    requestedPromptExtend,
+    defaultDurationSeconds: params.rawDurationSeconds,
+  }
+}
+
+function shouldUpdateVideoGenArtifactHeader(params: {
+  existingVideo?: VideoGenArtifact | null
+  targetModelKey: string
+  regenerateAll?: boolean
+  targetShotIds?: readonly string[]
+  totalShotCount: number
+}): boolean {
+  const existing = params.existingVideo
+  if (!existing) return true
+  const hasReadyTake = existing.shots.some((s) => s.takes.some((t) => t.status === 'ready'))
+  if (!hasReadyTake) return true
+  if (params.regenerateAll === true) return true
+  const uniqueTargets = new Set((params.targetShotIds || []).filter(Boolean))
+  if (uniqueTargets.size === 0 || (params.totalShotCount > 0 && uniqueTargets.size >= params.totalShotCount)) {
+    return true
+  }
+  if (cleanText(existing.modelKey) !== cleanText(params.targetModelKey)) {
+    return true
+  }
+  return false
+}
+
+function collectStage5ReferencedMaterialIds(
+  s3Items: readonly WorkflowAssetItem[],
+  itemReferenceMaterialIds?: readonly string[],
+): string[] {
+  const materialIds = new Set<string>()
+  for (const itemAsset of s3Items) {
+    if (itemAsset.materialId) materialIds.add(itemAsset.materialId)
+    if (itemAsset.voiceMaterialId) materialIds.add(itemAsset.voiceMaterialId)
+  }
+  for (const refId of itemReferenceMaterialIds || []) {
+    if (refId) materialIds.add(refId)
+  }
+  return Array.from(materialIds)
+}
+
+async function resolveStage5VideoExecutionContext(params: {
+  workspaceOwnerId: string
+  actorId: string
+  item: BatchItemDTO
+  stageConfig?: WorkflowTemplateStageConfig
+  modelConfig: WorkflowModelConfig
+  stageParams: VideoGenStageParams
+  stageParamsOverride?: VideoGenStageParams | null
+  s4: StoryboardArtifact
+}): Promise<ResolvedStage5VideoContext> {
+  const explicitOverride = params.stageParamsOverride || {}
+  const viewer: ModelViewerContext = {
+    userId: params.actorId,
+    actorId: params.actorId,
+    workspaceOwnerId: params.workspaceOwnerId,
+  }
+  const videoPriority = resolveStageVideoModelPriority({
+    overrideModelKey: explicitOverride.videoModelKey,
+    stageModelKey: params.stageConfig?.modelKey,
+    userSelectedVideoModelKey: params.modelConfig.videoModelKey,
+    platformDefaultVideoModelKey: resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(), 'video', viewer),
+  })
+  const videoResolved = await resolveValidatedModelForStage({
+    workspaceOwnerId: params.workspaceOwnerId,
+    actorId: params.actorId,
+    requestedModelKey: videoPriority.requestedModelKey,
+    explicitRequested: videoPriority.explicitRequested,
+    type: 'video',
+  })
+  const effectiveRuntimeVideoKey = resolveEffectiveRuntimeVideoModelKey(videoResolved, viewer)
+
+  // Explicit per-call override > user's live modelConfig > template stageParams > clean defaults
+  const rawAspectRatio = normalizeVideoAspectRatio(
+    explicitOverride.aspectRatio
+      || params.modelConfig.videoAspectRatio
+      || params.stageParams.aspectRatio
+      || params.s4.aspectRatio
+      || params.item.inputPayload.aspectRatio,
+    '9:16',
+  )
+  const fallbackAspectRatio: VideoAspectRatio =
+    params.s4.aspectRatio && params.s4.aspectRatio !== 'adaptive'
+      ? params.s4.aspectRatio
+      : params.item.inputPayload.aspectRatio && params.item.inputPayload.aspectRatio !== 'adaptive'
+        ? params.item.inputPayload.aspectRatio
+        : '9:16'
+  const preferredRes = cleanText(explicitOverride.resolution)
+    || cleanText(params.modelConfig.videoResolution)
+    || cleanText(params.stageParams.resolution)
+    || '480p'
+  const stageVideoModelOverridden = Boolean(
+    cleanText(explicitOverride.videoModelKey)
+    && cleanText(explicitOverride.videoModelKey) !== cleanText(params.modelConfig.videoModelKey),
+  )
+  const requestedGenerateAudio = typeof explicitOverride.generateAudio === 'boolean'
+    ? explicitOverride.generateAudio
+    : stageVideoModelOverridden
+      ? true
+      : typeof params.modelConfig.videoGenerateAudio === 'boolean'
+        ? params.modelConfig.videoGenerateAudio
+        : typeof params.stageParams.generateAudio === 'boolean'
+          ? params.stageParams.generateAudio
+          : true
+  const defaultInputMode = normalizeVideoInputMode(
+    explicitOverride.inputMode || params.modelConfig.videoInputMode || params.stageParams.inputMode,
+    'text',
+  )
+  const visualStyle = resolveEffectiveWorkflowVisualStyle(params.modelConfig)
+  const explicitReferenceSyntax = explicitOverride.referenceSyntax || params.stageParams.referenceSyntax
+  const promptExtendSources = [explicitOverride, params.stageParams]
+  const rawDurationSeconds =
+    explicitOverride.durationSeconds
+    || params.modelConfig.videoDurationSeconds
+    || params.stageParams.durationSeconds
+    || 5
+  const settings = deriveStage5ModelSettings({
+    videoResolved,
+    effectiveRuntimeVideoKey,
+    rawAspectRatio,
+    fallbackAspectRatio,
+    preferredRes,
+    requestedGenerateAudio,
+    defaultInputMode,
+    rawDurationSeconds,
+    explicitReferenceSyntax,
+    promptExtendSources,
+  })
+
+  return {
+    ...settings,
+    visualStyle,
+    rawAspectRatio,
+    fallbackAspectRatio,
+    preferredRes,
+    requestedGenerateAudio,
+    rawDurationSeconds,
+    explicitReferenceSyntax,
+    promptExtendSources,
+  }
+}
+
+async function resolveStage5PerShotVideoContexts(params: {
+  workspaceOwnerId: string
+  actorId: string
+  shotOverrides?: Record<string, VideoGenShotOverride>
+  targetShotIds?: readonly string[]
+  baseCtx: ResolvedStage5VideoContext
+}): Promise<Map<string, Stage5ModelSettings>> {
+  const result = new Map<string, Stage5ModelSettings>()
+  if (!params.shotOverrides) return result
+  const targetSet = params.targetShotIds && params.targetShotIds.length > 0
+    ? new Set(params.targetShotIds)
+    : null
+  const viewer: ModelViewerContext = {
+    userId: params.actorId,
+    actorId: params.actorId,
+    workspaceOwnerId: params.workspaceOwnerId,
+  }
+  const resolvedModels = new Map<string, {
+    videoResolved: Awaited<ReturnType<typeof resolveValidatedModelForStage>>
+    effectiveRuntimeVideoKey: string
+  }>()
+  const settingsCache = new Map<string, Stage5ModelSettings>()
+
+  for (const [shotId, override] of Object.entries(params.shotOverrides)) {
+    if (targetSet && !targetSet.has(shotId)) continue
+    const requestedModelKey = cleanText(override?.videoModelKey)
+    const isModelOverride = Boolean(
+      requestedModelKey && requestedModelKey !== params.baseCtx.videoResolved.modelKey,
+    )
+    const shotRequestedGenerateAudio = typeof override?.generateAudio === 'boolean'
+      ? override.generateAudio
+      : isModelOverride
+        ? true
+        : params.baseCtx.requestedGenerateAudio
+
+    if (!isModelOverride) {
+      if (typeof override?.generateAudio === 'boolean') {
+        result.set(shotId, {
+          ...params.baseCtx,
+          generateAudio: params.baseCtx.videoCaps.supportsGenerateAudio ? override.generateAudio : false,
+        })
+      }
+      continue
+    }
+
+    const cacheKey = `${requestedModelKey}::${shotRequestedGenerateAudio ? '1' : '0'}`
+    let cached = settingsCache.get(cacheKey)
+    if (!cached) {
+      let modelMeta = resolvedModels.get(requestedModelKey)
+      if (!modelMeta) {
+        const shotVideoResolved = await resolveValidatedModelForStage({
+          workspaceOwnerId: params.workspaceOwnerId,
+          actorId: params.actorId,
+          requestedModelKey,
+          explicitRequested: true,
+          type: 'video',
+        })
+        const effectiveRuntimeVideoKey = resolveEffectiveRuntimeVideoModelKey(shotVideoResolved, viewer)
+        modelMeta = { videoResolved: shotVideoResolved, effectiveRuntimeVideoKey }
+        resolvedModels.set(requestedModelKey, modelMeta)
+      }
+      cached = deriveStage5ModelSettings({
+        videoResolved: modelMeta.videoResolved,
+        effectiveRuntimeVideoKey: modelMeta.effectiveRuntimeVideoKey,
+        rawAspectRatio: params.baseCtx.rawAspectRatio,
+        fallbackAspectRatio: params.baseCtx.fallbackAspectRatio,
+        preferredRes: params.baseCtx.preferredRes,
+        requestedGenerateAudio: shotRequestedGenerateAudio,
+        defaultInputMode: params.baseCtx.defaultInputMode,
+        rawDurationSeconds: params.baseCtx.rawDurationSeconds,
+        explicitReferenceSyntax: params.baseCtx.explicitReferenceSyntax,
+        promptExtendSources: params.baseCtx.promptExtendSources,
+      })
+      settingsCache.set(cacheKey, cached)
+    }
+    result.set(shotId, cached)
+  }
+
+  return result
+}
+
+async function executeStage5VideoGenCore(params: {
+  workspaceOwnerId: string
+  actorId: string
+  projectId: string
+  item: BatchItemDTO
+  stageConfig?: WorkflowTemplateStageConfig
+  modelConfig: WorkflowModelConfig
+  stageParams: VideoGenStageParams
+  stageParamsOverride?: VideoGenStageParams | null
+  shotOverrides?: Record<string, VideoGenShotOverride>
+  regenerateAll?: boolean
+  shotIds?: string[]
+  forceRerun?: boolean
+  locale: 'zh' | 'en'
+  claimedTakeIndexByShotId?: ReadonlyMap<string, number>
+  preResolvedContext?: ResolvedStage5VideoContext
+  preResolvedShotContexts?: ReadonlyMap<string, Stage5ModelSettings>
+  preloadedMatById?: Awaited<ReturnType<typeof loadStage5ReferenceMaterials>>
+}): Promise<{
+  output: VideoGenArtifact
+  taskIds: string[]
+  asyncPending: boolean
+  newlySubmitted: number
+  newlyFailed: number
+}> {
+  const s4 = params.item.stageOutputs.storyboard
+  if (!s4 || !Array.isArray(s4.shots) || s4.shots.length === 0) {
+    throw new ApiError('INVALID_PARAMS', { message: '请先完成 S4 处理分镜，再执行 S5 批量生视频。' })
+  }
+
+  const previousVideo = params.item.stageOutputs.video_gen
+  const hasReady = Boolean(previousVideo?.shots.some((shot) => shot.takes.some((take) => take.status === 'ready')))
+  if (hasReady && (params.forceRerun || params.regenerateAll) && params.regenerateAll !== true && !(params.shotIds && params.shotIds.length > 0)) {
+    throw new ApiError('INVALID_PARAMS', { message: '已有视频的全量重抽会消耗视频额度，请显式设置 regenerateAll: true，或使用 shotIds 仅重抽指定镜头。' })
+  }
+  if (params.shotIds && params.shotIds.length > 0) {
+    const shotIdSet = new Set(s4.shots.map((shot) => shot.shotId))
+    const unknown = params.shotIds.find((shotId) => !shotIdSet.has(shotId))
+    if (unknown) throw new ApiError('NOT_FOUND', { message: `未找到指定镜头：${unknown}` })
+  }
+  if (params.shotOverrides) {
+    const unknown = Object.keys(params.shotOverrides).find((shotId) => !(params.shotIds || []).includes(shotId))
+    if (unknown) throw new ApiError('INVALID_PARAMS', { message: `shotOverrides 的镜头必须同时列入 shotIds：${unknown}` })
+  }
+
+  const videoCtx = params.preResolvedContext ?? await resolveStage5VideoExecutionContext({
+    workspaceOwnerId: params.workspaceOwnerId,
+    actorId: params.actorId,
+    item: params.item,
+    stageConfig: params.stageConfig,
+    modelConfig: params.modelConfig,
+    stageParams: params.stageParams,
+    stageParamsOverride: params.stageParamsOverride,
+    s4,
+  })
+  const perShotVideoCtxByShotId = params.preResolvedShotContexts ?? await resolveStage5PerShotVideoContexts({
+    workspaceOwnerId: params.workspaceOwnerId,
+    actorId: params.actorId,
+    shotOverrides: params.shotOverrides,
+    targetShotIds: params.shotIds,
+    baseCtx: videoCtx,
+  })
+  const {
+    videoResolved,
+    aspectRatio,
+    resolution,
+    generateAudio,
+    defaultInputMode,
+    visualStyle,
+  } = videoCtx
+
+  // Gather all referenced S3 asset materialIds AND character voiceMaterialIds + any item-level referenceMaterialIds
+  const s3Items = params.item.stageOutputs.asset_extraction?.items || []
+  const neededMaterialIds = collectStage5ReferencedMaterialIds(s3Items, params.item.inputPayload.referenceMaterialIds)
+  const hasCompletePreloadedMats = Boolean(
+    params.preloadedMatById
+    && neededMaterialIds.every((id) => params.preloadedMatById!.has(id)),
+  )
+  const matById = hasCompletePreloadedMats
+    ? params.preloadedMatById!
+    : await loadStage5ReferenceMaterials({
+        workspaceOwnerId: params.workspaceOwnerId,
+        s3Items,
+        itemReferenceMaterialIds: params.item.inputPayload.referenceMaterialIds,
+      })
+  const materialSource = (m: { storageKey?: string | null; resultUrl?: string | null }) => m.storageKey || m.resultUrl || ''
 
   const existingS5 = params.item.stageOutputs.video_gen
   const existingByShotId = new Map<string, VideoGenShotEntry>(
     (existingS5?.shots || []).map((entry) => [entry.shotId, entry]),
   )
   const targetShotSet = params.shotIds && params.shotIds.length > 0 ? new Set(params.shotIds) : null
+  const claimedMap = params.claimedTakeIndexByShotId
+  const shotsToProcess = claimedMap && targetShotSet
+    ? s4.shots.filter((shot) => targetShotSet.has(shot.shotId))
+    : s4.shots
 
   const taskIds: string[] = []
   let newlySubmitted = 0
   let newlyFailed = 0
 
-  const submissionResults = await mapWithConcurrency(s4.shots, async (shot) => {
+  const submissionResults = await mapWithConcurrency(shotsToProcess, async (shot) => {
     const override = params.shotOverrides?.[shot.shotId]
+    const shotCtx = perShotVideoCtxByShotId.get(shot.shotId) ?? videoCtx
+    const plan = buildStage5ShotSubmissionPlan({
+      shot,
+      override,
+      s3Items,
+      matById,
+      videoCaps: shotCtx.videoCaps,
+      defaultInputMode: shotCtx.defaultInputMode,
+      generateAudio: shotCtx.generateAudio,
+      defaultDurationSeconds: shotCtx.defaultDurationSeconds,
+      itemReferenceMaterialIds: params.item.inputPayload.referenceMaterialIds,
+      visualStylePrompt: visualStyle.prompt,
+      videoModelKey: shotCtx.effectiveRuntimeVideoKey,
+      referenceSyntax: shotCtx.resolvedReferenceSyntax,
+      aspectRatio: shotCtx.aspectRatio,
+      resolution: shotCtx.resolution,
+      promptExtend: shotCtx.requestedPromptExtend,
+    })
+    const { prepared, effectiveInputMode, finalAudioEntries, finalVideoEntries, shotDuration, shotGenerateAudio, shotResolution } = plan
     const effectiveShot = {
       ...shot,
-      videoPrompt: cleanText(override?.prompt, shot.videoPrompt),
+      videoPrompt: prepared.prompt,
       inputMode: override?.inputMode || shot.inputMode,
-      durationSec: override?.durationSeconds ?? shot.durationSec,
+      durationSec: shotDuration,
     }
     const existingEntry = existingByShotId.get(shot.shotId)
-    const existingTakes = existingEntry?.takes ? [...existingEntry.takes] : []
+    const claimedTakeIndex = claimedMap?.get(shot.shotId)
+    const existingTakes = (existingEntry?.takes ? [...existingEntry.takes] : []).filter(
+      (take) => claimedTakeIndex === undefined || take.takeIndex !== claimedTakeIndex,
+    )
     const hasExplicitTarget = Boolean(targetShotSet?.has(shot.shotId))
     const hasActiveTake = existingTakes.some((take) => take.taskId && (take.status === 'queued' || take.status === 'processing'))
     const hasReadyOrActiveTake = existingTakes.some(
       (t) => t.status === 'ready' || t.status === 'queued' || t.status === 'processing',
     )
-
-    // Reconcile explicit referencedAssetIds with any @AssetName / @Alias typed directly in videoPrompt
-    const mentionedAssets = reconcileShotAssetMentions(cleanText(effectiveShot.videoPrompt), s3Items)
-    const effectiveReferencedAssetIds = Array.from(new Set([
-      ...(shot.referencedAssetIds || []).filter((id) => s3ById.has(id)),
-      ...mentionedAssets.referencedAssetIds,
-    ]))
+    const effectiveReferencedAssetIds = prepared.effectiveReferencedAssetIds
 
     if (hasActiveTake && !hasExplicitTarget) {
       return { submitted: false, entry: existingEntry!, taskIds: existingTakes.filter((take) => take.taskId && (take.status === 'queued' || take.status === 'processing')).map((take) => take.taskId!) }
@@ -2167,87 +5435,7 @@ async function executeStage5VideoGenCore(params: {
       }, taskIds: existingTakes.filter((take) => take.taskId && (take.status === 'queued' || take.status === 'processing')).map((take) => take.taskId!) }
     }
 
-    // Collect image refs & character voice audio refs aligned to this shot's reconciled S3 assets
-    const shotAssets = effectiveReferencedAssetIds
-      .map((id) => s3ById.get(id))
-      .filter((a): a is WorkflowAssetItem => Boolean(a))
-
-    const refImageEntries: Array<{
-      material: (typeof allResolvedMaterials)[number]
-      mentionNames: string[]
-      aliases: string[]
-    }> = []
-    const seenImageMatIds = new Set<string>()
-    const refAudioEntries: Array<{
-      material: (typeof allResolvedMaterials)[number]
-      mentionNames: string[]
-    }> = []
-    const seenAudioMatIds = new Set<string>()
-    const refVideoEntries: Array<{
-      material: (typeof allResolvedMaterials)[number]
-      mentionNames: string[]
-    }> = []
-    const seenVideoMatIds = new Set<string>()
-
-    for (const asset of shotAssets) {
-      if (asset.materialId && !seenImageMatIds.has(asset.materialId)) {
-        const mat = matById.get(asset.materialId)
-        if (mat && mat.type === 'image' && materialSource(mat) && refImageEntries.length < videoCaps.maxImages) {
-          seenImageMatIds.add(mat.id)
-          const mentionNames = Array.from(new Set([
-            asset.name,
-            ...(asset.aliases || []),
-            cleanText(mat.title),
-          ].filter(Boolean)))
-          const aliases = Array.from(new Set([
-            ...(asset.aliases || []),
-            ...frameosAssetAliasesFromMetadata(mat.metadata),
-          ].filter(Boolean)))
-          refImageEntries.push({ material: mat, mentionNames, aliases })
-        }
-      }
-
-      // Auto-attach character voiceMaterialId (or image metadata bound voice) when audio is enabled
-      if (asset.kind === 'character' && generateAudio && videoCaps.maxAudios > 0) {
-        const imageMat = asset.materialId ? matById.get(asset.materialId) : null
-        const voiceId = asset.voiceMaterialId || (imageMat ? characterVoiceMaterialId(imageMat.metadata) : null)
-        if (voiceId && !seenAudioMatIds.has(voiceId) && refAudioEntries.length < videoCaps.maxAudios) {
-          const voiceMat = matById.get(voiceId)
-          if (voiceMat && voiceMat.type === 'audio' && materialSource(voiceMat)) {
-            seenAudioMatIds.add(voiceMat.id)
-            refAudioEntries.push({
-              material: voiceMat,
-              mentionNames: Array.from(new Set([asset.name, cleanText(voiceMat.title)].filter(Boolean))),
-            })
-          }
-        }
-      }
-    }
-
-    // Include item-level reference videos if any (respecting model maxVideos)
-    for (const refId of params.item.inputPayload.referenceMaterialIds || []) {
-      const mat = matById.get(refId)
-      if (!mat || !materialSource(mat)) continue
-      if (mat.type === 'video' && !seenVideoMatIds.has(mat.id) && refVideoEntries.length < videoCaps.maxVideos) {
-        seenVideoMatIds.add(mat.id)
-        refVideoEntries.push({
-          material: mat,
-          mentionNames: cleanText(mat.title) ? [cleanText(mat.title)] : [],
-        })
-      }
-    }
-
-    const effectiveInputMode = resolveShotVideoInputMode({
-      requested: effectiveShot.inputMode || defaultInputMode,
-      supportsFirstLastFrame: videoCaps.supportsFirstLastFrame,
-      imageCount: refImageEntries.length,
-      videoCount: refVideoEntries.length,
-      audioCount: refAudioEntries.length,
-    })
-
-    // First/last frame & single-image I2V must not attach videos or audios
-    const finalAudioEntries = effectiveInputMode === 'text' ? refAudioEntries : []
-    const finalVideoEntries = effectiveInputMode === 'text' ? refVideoEntries : []
+    const { refImageEntries } = prepared
     const orderedRefs = [
       ...refImageEntries.map((e) => e.material),
       ...finalVideoEntries.map((e) => e.material),
@@ -2283,19 +5471,19 @@ async function executeStage5VideoGenCore(params: {
       0,
     )
 
-    const shotDuration = pickClosestAllowedDuration(
-      effectiveShot.durationSec || params.stageParams.durationSeconds || params.modelConfig.videoDurationSeconds || 5,
-      videoCaps.durationRange.allowed,
-    )
-    const nextTakeIndex = existingTakes.reduce((max, t) => Math.max(max, t.takeIndex), 0) + 1
+    const nextTakeIndex = claimedTakeIndex ?? (existingTakes.reduce((max, t) => Math.max(max, t.takeIndex), 0) + 1)
     const assetTitle = `${params.item.title} · 镜${shot.shotIndex} · Take ${nextTakeIndex}`.slice(0, 180)
     const nowIso = new Date().toISOString()
 
+    const isBopbopVideo = isBopbopModelKey(shotCtx.effectiveRuntimeVideoKey)
+
     const options = {
-      aspectRatio,
-      resolution,
+      ...(!(isBopbopVideo && shotCtx.aspectRatio === 'adaptive') ? { aspectRatio: shotCtx.aspectRatio } : {}),
+      resolution: shotResolution,
       duration: shotDuration,
-      generateAudio,
+      ...(!isBopbopVideo ? { generateAudio: shotGenerateAudio } : {}),
+      ...(typeof shotCtx.requestedPromptExtend === 'boolean' ? { promptExtend: shotCtx.requestedPromptExtend } : {}),
+      referenceSyntax: plan.referenceSyntax,
     }
 
     const toolboxAsset = await prisma.frameosToolboxAsset.create({
@@ -2305,13 +5493,13 @@ async function executeStage5VideoGenCore(params: {
         type: 'video',
         source: 'toolbox',
         bizType: 'video_generation',
-        modelId: videoResolved.actualModelKey,
+        modelId: shotCtx.videoResolved.actualModelKey,
         status: 'pending',
         params: toJsonInput({
           ...options,
           title: assetTitle,
-          prompt: effectiveShot.videoPrompt,
-          modelKey: videoResolved.modelKey,
+          prompt: plan.compiledPrompt,
+          modelKey: shotCtx.videoResolved.modelKey,
           inputMode: effectiveInputMode,
           referenceMaterialIds: orderedRefs.map((m) => m.id),
           referenceMaterials: referenceMaterialsPayload,
@@ -2326,50 +5514,55 @@ async function executeStage5VideoGenCore(params: {
     })
 
     try {
-      const submitted = await submitTask({
-        userId: params.workspaceOwnerId,
-        locale: params.locale,
-        projectId: params.projectId,
-        type: TASK_TYPE.TOOLBOX_VIDEO,
-        targetType: 'FrameosToolboxAsset',
-        targetId: toolboxAsset.id,
-        payload: {
-          ...options,
-          generationOptions: {
+      const submitted = await submitTaskForWorkflowActor({
+        workspaceOwnerId: params.workspaceOwnerId,
+        actorId: params.actorId,
+        submitParams: {
+          locale: params.locale,
+          projectId: params.projectId,
+          type: TASK_TYPE.TOOLBOX_VIDEO,
+          targetType: 'FrameosToolboxAsset',
+          targetId: toolboxAsset.id,
+          payload: {
             ...options,
-            generationMode: effectiveInputMode === 'firstlastframe' ? 'firstlastframe' : 'normal',
+            generationOptions: {
+              ...options,
+              generationMode: effectiveInputMode === 'firstlastframe' ? 'firstlastframe' : 'normal',
+            },
+            title: assetTitle,
+            personalOwnerId: params.actorId,
+            billingOrigin: 'batch-workflow',
+            workflowSource: 'batch_workflow',
+            batchRunId: params.item.batchRunId,
+            batchItemId: params.item.id,
+            prompt: plan.compiledPrompt,
+            inputMode: effectiveInputMode,
+            referenceImages: refImageEntries.map((e) => materialSource(e.material)),
+            referenceVideos: finalVideoEntries.map((e) => materialSource(e.material)),
+            ...(finalVideoEntries.length > 0 ? { inputVideoSeconds } : {}),
+            referenceAudios: finalAudioEntries.map((e) => materialSource(e.material)),
+            referenceNames: orderedRefs.map((m) => m.title?.trim() || '参考素材'),
+            referenceImageNames: refImageEntries.map((e) => e.fallbackName),
+            referenceVideoNames: finalVideoEntries.map((e) => e.fallbackName),
+            referenceAudioNames: finalAudioEntries.map((e) => e.fallbackName),
+            referenceImageMentionNames: refImageEntries.map((e) => e.mentionNames),
+            referenceImageKinds: refImageEntries.map((e) => e.kind ?? 'other'),
+            ...(refImageEntries.some((e) => e.aliases.length > 0)
+              ? { referenceImageAliases: refImageEntries.map((e) => e.aliases) }
+              : {}),
+            referenceVideoMentionNames: finalVideoEntries.map((e) => e.mentionNames),
+            referenceAudioMentionNames: finalAudioEntries.map((e) => e.mentionNames),
+            referenceImageRoles,
+            referenceMaterialIds: orderedRefs.map((m) => m.id),
+            referenceMaterials: referenceMaterialsPayload,
+            referenceSummary,
+            videoModel: shotCtx.videoResolved.modelKey,
+            modelId: shotCtx.videoResolved.modelKey,
+            count: 1,
           },
-          title: assetTitle,
-          personalOwnerId: params.actorId,
-          prompt: effectiveShot.videoPrompt,
-          inputMode: effectiveInputMode,
-          referenceImages: refImageEntries.map((e) => materialSource(e.material)),
-          referenceVideos: finalVideoEntries.map((e) => materialSource(e.material)),
-          ...(finalVideoEntries.length > 0 ? { inputVideoSeconds } : {}),
-          referenceAudios: finalAudioEntries.map((e) => materialSource(e.material)),
-          referenceNames: orderedRefs.map((m) => m.title?.trim() || '参考素材'),
-          referenceImageNames: refImageEntries.map((e) => e.mentionNames[0] || e.material.title?.trim() || '参考图片'),
-          referenceVideoNames: finalVideoEntries.map((e) => e.material.title?.trim() || '参考视频'),
-          referenceAudioNames: finalAudioEntries.map((e) => e.mentionNames[0] || e.material.title?.trim() || '参考音频'),
-          referenceImageMentionNames: refImageEntries.map((e) => e.mentionNames),
-          ...(refImageEntries.some((e) => e.aliases.length > 0)
-            ? { referenceImageAliases: refImageEntries.map((e) => e.aliases) }
-            : {}),
-          referenceVideoMentionNames: finalVideoEntries.map((e) => e.mentionNames),
-          referenceAudioMentionNames: finalAudioEntries.map((e) => e.mentionNames),
-          referenceImageRoles,
-          referenceMaterialIds: orderedRefs.map((m) => m.id),
-          referenceMaterials: referenceMaterialsPayload,
-          referenceSummary,
-          videoModel: videoResolved.modelKey,
-          modelId: videoResolved.modelKey,
-          count: 1,
+          dedupeKey: `${TASK_TYPE.TOOLBOX_VIDEO}:${toolboxAsset.id}`,
         },
-        dedupeKey: `${TASK_TYPE.TOOLBOX_VIDEO}:${toolboxAsset.id}`,
       })
-
-      taskIds.push(submitted.taskId)
-      newlySubmitted += 1
 
       const newTake: VideoShotTake = {
         takeIndex: nextTakeIndex,
@@ -2379,13 +5572,13 @@ async function executeStage5VideoGenCore(params: {
         videoUrl: null,
         storageKey: null,
         posterUrl: null,
-        prompt: effectiveShot.videoPrompt,
-        modelKey: videoResolved.modelKey,
+        prompt: plan.compiledPrompt,
+        modelKey: shotCtx.videoResolved.modelKey,
         inputMode: effectiveInputMode,
-        aspectRatio,
-        resolution,
+        aspectRatio: shotCtx.aspectRatio,
+        resolution: shotResolution,
         durationSec: shotDuration,
-        generateAudio,
+        generateAudio: shotGenerateAudio,
         // Keep status 'queued' until videoUrl/materialId are hydrated by syncBatchItemTaskStatuses
         status: 'queued',
         errorMessage: null,
@@ -2405,7 +5598,6 @@ async function executeStage5VideoGenCore(params: {
       } }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      newlyFailed += 1
       await prisma.frameosToolboxAsset.updateMany({
         where: { id: toolboxAsset.id, status: { not: 'ready' } },
         data: { status: 'failed', errorMessage: message },
@@ -2419,13 +5611,13 @@ async function executeStage5VideoGenCore(params: {
         videoUrl: null,
         storageKey: null,
         posterUrl: null,
-        prompt: effectiveShot.videoPrompt,
-        modelKey: videoResolved.modelKey,
+        prompt: plan.compiledPrompt,
+        modelKey: shotCtx.videoResolved.modelKey,
         inputMode: effectiveInputMode,
-        aspectRatio,
-        resolution,
+        aspectRatio: shotCtx.aspectRatio,
+        resolution: shotResolution,
         durationSec: shotDuration,
-        generateAudio,
+        generateAudio: shotGenerateAudio,
         status: 'failed',
         errorMessage: message,
         submittedAt: nowIso,
@@ -2447,37 +5639,715 @@ async function executeStage5VideoGenCore(params: {
     }
   })
   const nextShots = submissionResults.map((result) => result.entry)
+  const seenTaskIds = new Set<string>()
   for (const result of submissionResults) {
     if (result.submitted) newlySubmitted += 1
     if (result.error) newlyFailed += 1
-    if (result.taskId) taskIds.push(result.taskId)
-    for (const taskId of result.taskIds || []) taskIds.push(taskId)
+    if (result.taskId && !seenTaskIds.has(result.taskId)) {
+      seenTaskIds.add(result.taskId)
+      taskIds.push(result.taskId)
+    }
+    for (const taskId of result.taskIds || []) {
+      if (taskId && !seenTaskIds.has(taskId)) {
+        seenTaskIds.add(taskId)
+        taskIds.push(taskId)
+      }
+    }
   }
 
-  if (newlySubmitted === 0 && newlyFailed > 0 && nextShots.every((s) => s.takes.every((t) => t.status === 'failed'))) {
+  if (!claimedMap && newlySubmitted === 0 && newlyFailed > 0 && nextShots.every((s) => s.takes.every((t) => t.status === 'failed'))) {
     const firstErr = nextShots.flatMap((s) => s.takes).find((t) => t.errorMessage)?.errorMessage
     throw new ApiError('EXTERNAL_ERROR', {
       message: `S5 批量视频提交全部失败：${firstErr || '请检查视频模型路由与算力余额'}`,
     })
   }
 
+  const canUpdateHeader =
+    (!existingS5 || !hasReady || newlySubmitted > 0)
+    && shouldUpdateVideoGenArtifactHeader({
+      existingVideo: existingS5,
+      targetModelKey: videoResolved.modelKey,
+      regenerateAll: params.regenerateAll,
+      targetShotIds: params.shotIds,
+      totalShotCount: s4.shots.length,
+    })
+
   const output = recomputeVideoGenArtifactCounts({
-    modelKey: videoResolved.modelKey,
-    aspectRatio,
-    resolution,
-    generateAudio,
-    inputMode: defaultInputMode,
+    modelKey: canUpdateHeader || !existingS5 ? videoResolved.modelKey : existingS5.modelKey,
+    aspectRatio: canUpdateHeader || !existingS5 ? aspectRatio : existingS5.aspectRatio,
+    resolution: canUpdateHeader || !existingS5 ? resolution : existingS5.resolution,
+    generateAudio: canUpdateHeader || !existingS5 ? generateAudio : existingS5.generateAudio,
+    inputMode: canUpdateHeader || !existingS5 ? defaultInputMode : existingS5.inputMode,
     shots: nextShots,
     readyCount: 0,
     totalCount: nextShots.length,
     pendingCount: 0,
     failedCount: 0,
+    ...(existingS5?.exports ? { exports: existingS5.exports } : {}),
   })
 
   return {
     output,
     taskIds,
     asyncPending: output.pendingCount > 0,
+    newlySubmitted,
+    newlyFailed,
+  }
+}
+
+function buildBaselineVideoShotsFromStoryboard(
+  s4: StoryboardArtifact,
+  existingVideo: VideoGenArtifact | undefined,
+): VideoGenShotEntry[] {
+  const existingById = new Map((existingVideo?.shots || []).map((entry) => [entry.shotId, entry]))
+  const shots: VideoGenShotEntry[] = s4.shots.map((shot) => {
+    const existing = existingById.get(shot.shotId)
+    if (existing) return existing
+    return {
+      shotId: shot.shotId,
+      shotIndex: shot.shotIndex,
+      title: shot.title,
+      durationSec: shot.durationSec,
+      prompt: shot.videoPrompt,
+      referencedAssetIds: Array.isArray(shot.referencedAssetIds) ? [...shot.referencedAssetIds] : [],
+      takes: [],
+      selectedTakeIndex: -1,
+    }
+  })
+  return shots
+}
+
+function isTakeSubmissionTimedOut(take: VideoShotTake, nowMs = Date.now()): boolean {
+  if (!take.submittedAt) return false
+  const submittedMs = Date.parse(take.submittedAt)
+  return Number.isFinite(submittedMs) && nowMs - submittedMs > WORKFLOW_STAGE_TIMEOUT_MS
+}
+
+function pickShotSelectionAfterFailure(takes: VideoShotTake[], fallbackIndex: number): number {
+  if (fallbackIndex >= 0 && fallbackIndex < takes.length && takes[fallbackIndex]?.status === 'ready') {
+    return fallbackIndex
+  }
+  const latestReady = takes.reduce((best, take, idx) => (take.status === 'ready' ? idx : best), -1)
+  if (latestReady >= 0) return latestReady
+  return takes.length > 0 ? takes.length - 1 : -1
+}
+
+async function runTargetedStage5VideoGen(params: {
+  workspaceOwnerId: string
+  actorId: string
+  run: BatchRunDTO
+  item: BatchItemDTO
+  stageConfig: WorkflowTemplateStageConfig
+  mergedStageParams: VideoGenStageParams
+  stageParamsOverride?: VideoGenStageParams | null
+  regenerateAll?: boolean
+  shotIds: string[]
+  shotOverrides?: Record<string, VideoGenShotOverride>
+  expectedRevision?: number
+  locale: 'zh' | 'en'
+}): Promise<RunBatchItemStageResult> {
+  const requestedShotIds = Array.from(new Set(params.shotIds.map((id) => id.trim()).filter(Boolean)))
+  if (requestedShotIds.length === 0) {
+    throw new ApiError('INVALID_PARAMS', { message: 'shotIds 必须为非空字符串数组。' })
+  }
+  const targetShotSet = new Set(requestedShotIds)
+  if (params.shotOverrides) {
+    const unknownOverride = Object.keys(params.shotOverrides).find((shotId) => !targetShotSet.has(shotId))
+    if (unknownOverride) {
+      throw new ApiError('INVALID_PARAMS', { message: `shotOverrides 的镜头必须同时列入 shotIds：${unknownOverride}` })
+    }
+  }
+
+  const initialS4 = params.item.stageOutputs.storyboard
+  const hasRevisionMismatch = (candidate: BatchItemDTO) =>
+    typeof params.expectedRevision === 'number' && params.expectedRevision !== (candidate.revision ?? 0)
+
+  if (!initialS4 || !Array.isArray(initialS4.shots) || initialS4.shots.length === 0) {
+    if (hasRevisionMismatch(params.item)) {
+      throw new ApiError('STALE_REVISION', {
+        message: '工作流条目已被更新，请刷新后重试。',
+        itemId: params.item.id,
+        expectedRevision: params.expectedRevision,
+      })
+    }
+    throw new ApiError('INVALID_PARAMS', { message: '请先完成 S4 处理分镜，再执行 S5 批量生视频。' })
+  }
+  {
+    const shotIdSet = new Set(initialS4.shots.map((shot) => shot.shotId))
+    const unknown = requestedShotIds.find((shotId) => !shotIdSet.has(shotId))
+    if (unknown) {
+      if (hasRevisionMismatch(params.item)) {
+        throw new ApiError('STALE_REVISION', {
+          message: '工作流条目已被更新，目标镜头不存在或已变更，请刷新后重试。',
+          itemId: params.item.id,
+          expectedRevision: params.expectedRevision,
+        })
+      }
+      throw new ApiError('NOT_FOUND', { message: `未找到指定镜头：${unknown}` })
+    }
+  }
+  if (
+    hasRevisionMismatch(params.item)
+    && (['script_analysis', 'script_rewrite', 'storyboard'] as const).some((st) => params.item.stageStates[st]?.status === 'running')
+  ) {
+    throw new ApiError('STALE_REVISION', {
+      message: '工作流条目已被更新，请刷新后重试。',
+      itemId: params.item.id,
+      expectedRevision: params.expectedRevision,
+    })
+  }
+
+  const videoCtx = await resolveStage5VideoExecutionContext({
+    workspaceOwnerId: params.workspaceOwnerId,
+    actorId: params.actorId,
+    item: params.item,
+    stageConfig: params.stageConfig,
+    modelConfig: params.run.modelConfig,
+    stageParams: params.mergedStageParams,
+    stageParamsOverride: params.stageParamsOverride,
+    s4: initialS4,
+  })
+  const perShotVideoCtxByShotId = await resolveStage5PerShotVideoContexts({
+    workspaceOwnerId: params.workspaceOwnerId,
+    actorId: params.actorId,
+    shotOverrides: params.shotOverrides,
+    targetShotIds: requestedShotIds,
+    baseCtx: videoCtx,
+  })
+  const preloadedMatById = await loadStage5ReferenceMaterials({
+    workspaceOwnerId: params.workspaceOwnerId,
+    s3Items: params.item.stageOutputs.asset_extraction?.items || [],
+    itemReferenceMaterialIds: params.item.inputPayload.referenceMaterialIds,
+  })
+
+  const claimExecutionKey = createWorkflowExecutionKey()
+  const startedAtIso = new Date().toISOString()
+  const startedAtMs = Date.parse(startedAtIso)
+  const claimedTakeIndexByShotId = new Map<string, number>()
+  let didUpdateHeaderInPhase1 = false
+  let previousHeaderSnapshot: VideoArtifactHeaderSnapshot | null = null
+
+  // Phase 1: Atomically claim ONLY the target shot(s) with queued placeholder takes so
+  // concurrent requests for DIFFERENT shots merge safely while double-clicks on the SAME shot reject.
+  const claimedRow = await updateBatchItemWithRetry(params.item.id, async (latestRow) => {
+    claimedTakeIndexByShotId.clear()
+    const current = mapBatchItemRow(latestRow)
+    const s4 = current.stageOutputs.storyboard
+    if (!s4 || !Array.isArray(s4.shots) || s4.shots.length === 0) {
+      if (hasRevisionMismatch(current)) {
+        throw new ApiError('STALE_REVISION', {
+          message: '工作流条目已被更新，请刷新后重试。',
+          itemId: current.id,
+          expectedRevision: params.expectedRevision,
+        })
+      }
+      throw new ApiError('INVALID_PARAMS', { message: '请先完成 S4 处理分镜，再执行 S5 批量生视频。' })
+    }
+    const shotIdSet = new Set(s4.shots.map((shot) => shot.shotId))
+    const unknown = requestedShotIds.find((shotId) => !shotIdSet.has(shotId))
+    if (unknown) {
+      if (hasRevisionMismatch(current)) {
+        throw new ApiError('STALE_REVISION', {
+          message: '工作流条目已被更新，目标镜头不存在或已变更，请刷新后重试。',
+          itemId: current.id,
+          expectedRevision: params.expectedRevision,
+        })
+      }
+      throw new ApiError('NOT_FOUND', { message: `未找到指定镜头：${unknown}` })
+    }
+    if (
+      hasRevisionMismatch(current)
+      && (['script_analysis', 'script_rewrite', 'storyboard'] as const).some((st) => current.stageStates[st]?.status === 'running')
+    ) {
+      throw new ApiError('STALE_REVISION', {
+        message: '工作流条目已被更新，请刷新后重试。',
+        itemId: current.id,
+        expectedRevision: params.expectedRevision,
+      })
+    }
+
+    const currentVideo = current.stageOutputs.video_gen
+    const currentStageExecKey = getStageExecutionKey(current, 'video_gen')
+    const hasAnyVideoTakeInFlight = Boolean(
+      currentVideo?.shots.some((s) => s.takes.some((t) => t.status === 'queued' || t.status === 'processing')),
+    )
+    if (
+      current.stageStates.video_gen.status === 'running'
+      && currentStageExecKey
+      && (current.stageStates.video_gen.taskIds || []).length === 0
+      && !hasAnyVideoTakeInFlight
+      && !isTimedOutStageExecution(current, 'video_gen')
+    ) {
+      throw new ApiError('STAGE_ALREADY_RUNNING', { message: '该条目当前环节正在执行，请等待完成。', itemId: current.id })
+    }
+
+    const baseShots = buildBaselineVideoShotsFromStoryboard(s4, currentVideo)
+    const nowMs = Date.now()
+    const expiredTaskIdsToVerify = new Set<string>()
+    for (const shot of baseShots) {
+      if (!targetShotSet.has(shot.shotId)) continue
+      const activeTakes = shot.takes.filter((t) => t.status === 'queued' || t.status === 'processing')
+      if (activeTakes.length === 0) continue
+      const allTimedOut = activeTakes.every((t) => isTakeSubmissionTimedOut(t, nowMs))
+      if (!allTimedOut) {
+        throw new ApiError('STAGE_ALREADY_RUNNING', { message: '该镜头正在生成，请稍候。', itemId: current.id })
+      }
+      for (const take of activeTakes) {
+        if (take.taskId) expiredTaskIdsToVerify.add(take.taskId)
+      }
+    }
+
+    if (expiredTaskIdsToVerify.size > 0 && typeof prisma.task?.findMany === 'function') {
+      const dbTasks = await prisma.task.findMany({
+        where: { id: { in: Array.from(expiredTaskIdsToVerify) } },
+        select: { id: true, status: true },
+      })
+      if (dbTasks.some((t) => t.status === TASK_STATUS.QUEUED || t.status === TASK_STATUS.PROCESSING)) {
+        throw new ApiError('STAGE_ALREADY_RUNNING', { message: '该镜头正在生成，请稍候。', itemId: current.id })
+      }
+    }
+
+    const currentS3Items = current.stageOutputs.asset_extraction?.items || []
+    const neededMats = collectStage5ReferencedMaterialIds(currentS3Items, current.inputPayload.referenceMaterialIds)
+    const effectivePreloadedMats = neededMats.every((id) => preloadedMatById.has(id))
+      ? preloadedMatById
+      : await loadStage5ReferenceMaterials({
+          workspaceOwnerId: params.workspaceOwnerId,
+          s3Items: currentS3Items,
+          itemReferenceMaterialIds: current.inputPayload.referenceMaterialIds,
+        })
+
+    const claimedShots: VideoGenShotEntry[] = baseShots.map((shot) => {
+      if (!targetShotSet.has(shot.shotId)) return shot
+      const override = params.shotOverrides?.[shot.shotId]
+      const shotCtx = perShotVideoCtxByShotId.get(shot.shotId) ?? videoCtx
+      const s4Shot = s4.shots.find((s) => s.shotId === shot.shotId)
+      const planShotInput: StoryboardShotItem = s4Shot || {
+        shotId: shot.shotId,
+        shotIndex: shot.shotIndex,
+        sceneIndex: 1,
+        title: shot.title,
+        durationSec: shot.durationSec,
+        shotType: '',
+        cameraMovement: '',
+        visualDescription: shot.prompt,
+        videoPrompt: shot.prompt,
+        referencedAssetIds: shot.referencedAssetIds || [],
+        referencedAssetNames: [],
+        inputMode: shotCtx.defaultInputMode,
+        negativeConstraints: '',
+      }
+      const plan = buildStage5ShotSubmissionPlan({
+        shot: planShotInput,
+        override,
+        s3Items: currentS3Items,
+        matById: effectivePreloadedMats,
+        videoCaps: shotCtx.videoCaps,
+        defaultInputMode: shotCtx.defaultInputMode,
+        generateAudio: shotCtx.generateAudio,
+        defaultDurationSeconds: shotCtx.defaultDurationSeconds,
+        itemReferenceMaterialIds: current.inputPayload.referenceMaterialIds,
+        visualStylePrompt: videoCtx.visualStyle.prompt,
+        videoModelKey: shotCtx.effectiveRuntimeVideoKey,
+        referenceSyntax: shotCtx.resolvedReferenceSyntax,
+        aspectRatio: shotCtx.aspectRatio,
+        resolution: shotCtx.resolution,
+        promptExtend: shotCtx.requestedPromptExtend,
+      })
+      const cleanedTakes = shot.takes.map((take) => (
+        take.status === 'queued' || take.status === 'processing'
+          ? { ...take, status: 'failed' as const, errorMessage: take.errorMessage || '执行超时或中断，可重试。' }
+          : take
+      ))
+      const nextTakeIndex = cleanedTakes.reduce((max, t) => Math.max(max, t.takeIndex), 0) + 1
+      claimedTakeIndexByShotId.set(shot.shotId, nextTakeIndex)
+      const placeholderTake: VideoShotTake = {
+        takeIndex: nextTakeIndex,
+        taskId: null,
+        assetId: null,
+        materialId: null,
+        videoUrl: null,
+        storageKey: null,
+        posterUrl: null,
+        prompt: plan.compiledPrompt,
+        modelKey: shotCtx.videoResolved.modelKey,
+        inputMode: plan.effectiveInputMode,
+        aspectRatio: shotCtx.aspectRatio,
+        resolution: plan.shotResolution,
+        durationSec: plan.shotDuration,
+        generateAudio: plan.shotGenerateAudio,
+        status: 'queued',
+        errorMessage: null,
+        submittedAt: startedAtIso,
+        completedAt: null,
+      }
+      const nextTakes = [...cleanedTakes, placeholderTake]
+      return {
+        ...shot,
+        takes: nextTakes,
+        selectedTakeIndex: nextTakes.length - 1,
+      }
+    })
+
+    previousHeaderSnapshot = currentVideo
+      ? {
+          modelKey: currentVideo.modelKey,
+          aspectRatio: currentVideo.aspectRatio,
+          resolution: currentVideo.resolution,
+          generateAudio: currentVideo.generateAudio,
+          inputMode: currentVideo.inputMode,
+        }
+      : null
+    const updateHeader = shouldUpdateVideoGenArtifactHeader({
+      existingVideo: currentVideo,
+      targetModelKey: videoCtx.videoResolved.modelKey,
+      regenerateAll: params.regenerateAll,
+      targetShotIds: requestedShotIds,
+      totalShotCount: baseShots.length,
+    })
+    didUpdateHeaderInPhase1 = updateHeader
+
+    const claimedVideo = recomputeVideoGenArtifactCounts({
+      modelKey: updateHeader || !currentVideo ? videoCtx.videoResolved.modelKey : currentVideo.modelKey,
+      aspectRatio: updateHeader || !currentVideo ? videoCtx.aspectRatio : currentVideo.aspectRatio,
+      resolution: updateHeader || !currentVideo ? videoCtx.resolution : currentVideo.resolution,
+      generateAudio: updateHeader || !currentVideo ? videoCtx.generateAudio : currentVideo.generateAudio,
+      inputMode: updateHeader || !currentVideo ? videoCtx.defaultInputMode : currentVideo.inputMode,
+      shots: claimedShots,
+      readyCount: 0,
+      totalCount: claimedShots.length,
+      pendingCount: 0,
+      failedCount: 0,
+      ...(currentVideo?.exports ? { exports: currentVideo.exports } : {}),
+    })
+
+    const existingTaskIds = current.stageStates.video_gen.taskIds || []
+    const existingHistoricalIds = current.stageStates.video_gen.historicalTaskIds || []
+    const stageExecKey = current.stageStates.video_gen.executionKey || claimExecutionKey
+    const otherRunning = WORKFLOW_STAGES.some(
+      (entry) => entry !== 'video_gen' && current.stageStates[entry].status === 'running',
+    )
+
+    return {
+      status: 'running',
+      ...(otherRunning ? {} : { currentStage: 'video_gen', errorMessage: null }),
+      ...(!otherRunning && !current.executionKey ? { executionKey: stageExecKey } : {}),
+      stageStates: {
+        ...current.stageStates,
+        video_gen: {
+          ...current.stageStates.video_gen,
+          status: 'running',
+          executionKey: stageExecKey,
+          skillSlug: '',
+          skillId: null,
+          skillName: null,
+          skillVersion: 1,
+          startedAt: startedAtIso,
+          finishedAt: null,
+          attempt: 0,
+          qcStatus: undefined,
+          qcReport: undefined,
+          modelKey: undefined,
+          taskIds: existingTaskIds,
+          historicalTaskIds: Array.from(new Set([...existingHistoricalIds, ...existingTaskIds])),
+          error: null,
+          stale: false,
+          staleReason: null,
+        },
+      },
+      stageOutputs: {
+        ...current.stageOutputs,
+        video_gen: claimedVideo,
+      },
+    }
+  }, { workspaceOwnerId: params.workspaceOwnerId, maxAttempts: 12 })
+
+  const claimedItem = mapBatchItemRow(claimedRow)
+  const requiresReview = params.run.runMode === 'gated' && params.stageConfig.gateMode === 'manual_review'
+
+  // Phase 2: Create toolbox asset + submit task ONLY for claimed target shot(s).
+  let coreResult: Awaited<ReturnType<typeof executeStage5VideoGenCore>>
+  try {
+    coreResult = await executeStage5VideoGenCore({
+      workspaceOwnerId: params.workspaceOwnerId,
+      actorId: params.actorId,
+      projectId: params.run.projectId,
+      item: claimedItem,
+      stageConfig: params.stageConfig,
+      modelConfig: params.run.modelConfig,
+      stageParams: params.mergedStageParams,
+      stageParamsOverride: params.stageParamsOverride ?? null,
+      regenerateAll: params.regenerateAll,
+      shotIds: requestedShotIds,
+      forceRerun: true,
+      shotOverrides: params.shotOverrides,
+      locale: params.locale,
+      claimedTakeIndexByShotId,
+      preResolvedContext: videoCtx,
+      preResolvedShotContexts: perShotVideoCtxByShotId,
+      preloadedMatById,
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    await updateBatchItemWithRetry(params.item.id, (latestRow) => {
+      const current = mapBatchItemRow(latestRow)
+      const latestVideo = current.stageOutputs.video_gen
+      if (!latestVideo) return null
+      const rolledBackShots = latestVideo.shots.map((shot) => {
+        if (!targetShotSet.has(shot.shotId)) return shot
+        const claimedIndex = claimedTakeIndexByShotId.get(shot.shotId)
+        if (claimedIndex === undefined) return shot
+        let changed = false
+        const nextTakes = shot.takes.map((take) => {
+          if (take.takeIndex === claimedIndex && take.status === 'queued' && !take.taskId) {
+            changed = true
+            return { ...take, status: 'failed' as const, errorMessage: message }
+          }
+          return take
+        })
+        if (!changed) return shot
+        return {
+          ...shot,
+          takes: nextTakes,
+          selectedTakeIndex: pickShotSelectionAfterFailure(nextTakes, shot.selectedTakeIndex - 1),
+        }
+      })
+      const rollbackHeader =
+        didUpdateHeaderInPhase1 && previousHeaderSnapshot && latestVideo.modelKey === videoCtx.videoResolved.modelKey
+          ? previousHeaderSnapshot
+          : {}
+      const nextVideo = recomputeVideoGenArtifactCounts({ ...latestVideo, ...rollbackHeader, shots: rolledBackShots })
+      const anyStillActive = nextVideo.shots.some((s) => s.takes.some((t) => t.status === 'queued' || t.status === 'processing'))
+      const otherRunning = WORKFLOW_STAGES.some(
+        (entry) => entry !== 'video_gen' && current.stageStates[entry].status === 'running',
+      )
+      const finishedAtIso = new Date().toISOString()
+      const nextStageStatus: BatchStageState['status'] = anyStillActive
+        ? 'running'
+        : (nextVideo.failedCount > 0 && nextVideo.readyCount === 0)
+          ? 'failed'
+          : requiresReview
+            ? 'waiting_review'
+            : 'completed'
+      const stageErr = nextStageStatus === 'failed'
+        ? message
+        : nextVideo.failedCount > 0
+          ? `部分镜头失败（${nextVideo.readyCount}/${nextVideo.totalCount} 成功）`
+          : null
+      return {
+        ...(otherRunning
+          ? {}
+          : {
+              currentStage: 'video_gen',
+              status: anyStillActive ? 'running' : nextStageStatus === 'failed' ? 'failed' : requiresReview ? 'waiting_review' : 'completed',
+              errorMessage: stageErr,
+            }),
+        ...(!anyStillActive && !otherRunning && current.executionKey === current.stageStates.video_gen.executionKey ? { executionKey: null } : {}),
+        stageStates: {
+          ...current.stageStates,
+          video_gen: {
+            ...current.stageStates.video_gen,
+            status: nextStageStatus,
+            finishedAt: anyStillActive ? null : finishedAtIso,
+            error: stageErr,
+            ...(!anyStillActive ? { taskIds: [], executionKey: null } : {}),
+          },
+        },
+        stageOutputs: {
+          ...current.stageOutputs,
+          video_gen: nextVideo,
+        },
+      }
+    }, { workspaceOwnerId: params.workspaceOwnerId, maxAttempts: 12 }).catch(() => undefined)
+    await recomputeBatchRunSummary(params.run.id).catch(() => undefined)
+    throw error
+  }
+
+  // Phase 3: Atomically merge submitted take(s) & taskId(s) onto the LATEST row without
+  // overwriting any concurrently submitted or synced shots.
+  const finishedAtIso = new Date().toISOString()
+  const durationMs = Math.max(1, Date.now() - startedAtMs)
+  const resultShotById = new Map(coreResult.output.shots.map((shot) => [shot.shotId, shot]))
+  const savedRow = await updateBatchItemWithRetry(params.item.id, (latestRow) => {
+    const current = mapBatchItemRow(latestRow)
+    const latestVideo = current.stageOutputs.video_gen
+    const baseShots = latestVideo?.shots ? [...latestVideo.shots] : []
+    const seenIds = new Set(baseShots.map((s) => s.shotId))
+    for (const resShot of coreResult.output.shots) {
+      if (!seenIds.has(resShot.shotId)) {
+        baseShots.push(resShot)
+        seenIds.add(resShot.shotId)
+      }
+    }
+
+    const mergedShots = baseShots.map((shot) => {
+      if (!targetShotSet.has(shot.shotId)) return shot
+      const resultShot = resultShotById.get(shot.shotId)
+      if (!resultShot) return shot
+      const claimedIndex = claimedTakeIndexByShotId.get(shot.shotId)
+      const resultTake = (claimedIndex !== undefined
+        ? resultShot.takes.find((take) => take.takeIndex === claimedIndex)
+        : undefined) ?? resultShot.takes.at(-1)
+      if (!resultTake) return shot
+
+      let replaced = false
+      const nextTakes = shot.takes.map((take) => {
+        if (claimedIndex !== undefined && take.takeIndex === claimedIndex) {
+          replaced = true
+          return resultTake
+        }
+        return take
+      })
+      if (!replaced && !nextTakes.some((take) => take.takeIndex === resultTake.takeIndex || (resultTake.taskId && take.taskId === resultTake.taskId))) {
+        nextTakes.push(resultTake)
+      }
+      const resultTakeIdx = nextTakes.findIndex(
+        (take) => take.takeIndex === resultTake.takeIndex || (resultTake.taskId && take.taskId === resultTake.taskId),
+      )
+      const nextSelectedIndex = resultTake.status !== 'failed' && resultTakeIdx >= 0
+        ? resultTakeIdx
+        : pickShotSelectionAfterFailure(
+            nextTakes,
+            shot.selectedTakeIndex >= 0 && shot.takes[shot.selectedTakeIndex]?.takeIndex !== claimedIndex
+              ? shot.selectedTakeIndex
+              : shot.selectedTakeIndex - 1,
+          )
+      return {
+        ...shot,
+        title: resultShot.title,
+        durationSec: resultShot.durationSec,
+        prompt: resultShot.prompt,
+        referencedAssetIds: resultShot.referencedAssetIds,
+        takes: nextTakes,
+        selectedTakeIndex: nextSelectedIndex,
+      }
+    })
+
+    const restoreHeaderOnTotalFailure =
+      didUpdateHeaderInPhase1
+      && previousHeaderSnapshot
+      && coreResult.newlySubmitted === 0
+      && coreResult.newlyFailed > 0
+    const mergedHeader: VideoArtifactHeaderSnapshot = restoreHeaderOnTotalFailure
+      ? previousHeaderSnapshot!
+      : didUpdateHeaderInPhase1 || !latestVideo
+        ? {
+            modelKey: coreResult.output.modelKey,
+            aspectRatio: coreResult.output.aspectRatio,
+            resolution: coreResult.output.resolution,
+            generateAudio: coreResult.output.generateAudio,
+            inputMode: coreResult.output.inputMode,
+          }
+        : {
+            modelKey: latestVideo.modelKey,
+            aspectRatio: latestVideo.aspectRatio,
+            resolution: latestVideo.resolution,
+            generateAudio: latestVideo.generateAudio,
+            inputMode: latestVideo.inputMode,
+          }
+
+    const mergedVideo = recomputeVideoGenArtifactCounts({
+      modelKey: mergedHeader.modelKey,
+      aspectRatio: mergedHeader.aspectRatio,
+      resolution: mergedHeader.resolution,
+      generateAudio: mergedHeader.generateAudio,
+      inputMode: mergedHeader.inputMode,
+      shots: mergedShots,
+      readyCount: 0,
+      totalCount: mergedShots.length,
+      pendingCount: 0,
+      failedCount: 0,
+      ...(latestVideo?.exports ? { exports: latestVideo.exports } : {}),
+    })
+
+    const anyStillActive = mergedVideo.shots.some((shot) =>
+      shot.takes.some((take) => take.status === 'queued' || take.status === 'processing'),
+    )
+    const mergedTaskIds = Array.from(new Set([
+      ...(current.stageStates.video_gen.taskIds || []),
+      ...coreResult.taskIds,
+    ]))
+    const mergedHistoricalTaskIds = Array.from(new Set([
+      ...(current.stageStates.video_gen.historicalTaskIds || []),
+      ...(current.stageStates.video_gen.taskIds || []),
+      ...coreResult.taskIds,
+    ]))
+    const nextStageStatus: BatchStageState['status'] = anyStillActive
+      ? 'running'
+      : (mergedVideo.failedCount > 0 && mergedVideo.readyCount === 0)
+        ? 'failed'
+        : requiresReview
+          ? 'waiting_review'
+          : 'completed'
+    const firstFailedErr = mergedVideo.shots.flatMap((s) => s.takes).find((t) => t.status === 'failed' && t.errorMessage)?.errorMessage
+    const stageErr = nextStageStatus === 'failed'
+      ? (firstFailedErr || '视频生成失败')
+      : mergedVideo.failedCount > 0
+        ? `部分镜头失败（${mergedVideo.readyCount}/${mergedVideo.totalCount} 成功）`
+        : null
+    const otherRunning = WORKFLOW_STAGES.find(
+      (entry) => entry !== 'video_gen' && current.stageStates[entry].status === 'running',
+    )
+    const shouldClearItemExecutionKey = !anyStillActive && !otherRunning && current.executionKey === current.stageStates.video_gen.executionKey
+
+    return {
+      currentStage: otherRunning && current.currentStage !== 'video_gen' ? current.currentStage : 'video_gen',
+      status: otherRunning
+        ? 'running'
+        : anyStillActive
+          ? 'running'
+          : nextStageStatus === 'failed'
+            ? 'failed'
+            : requiresReview
+              ? 'waiting_review'
+              : 'completed',
+      errorMessage: otherRunning ? current.errorMessage : stageErr,
+      ...(shouldClearItemExecutionKey ? { executionKey: null } : {}),
+      stageStates: {
+        ...current.stageStates,
+        video_gen: {
+          ...current.stageStates.video_gen,
+          status: nextStageStatus,
+          finishedAt: anyStillActive ? null : finishedAtIso,
+          durationMs,
+          error: stageErr,
+          stale: false,
+          staleReason: null,
+          trialPending: false,
+          taskIds: anyStillActive ? mergedTaskIds : [],
+          historicalTaskIds: mergedHistoricalTaskIds,
+          ...(!anyStillActive ? { executionKey: null } : {}),
+        },
+      },
+      stageOutputs: {
+        ...current.stageOutputs,
+        video_gen: mergedVideo,
+      },
+    }
+  }, { workspaceOwnerId: params.workspaceOwnerId, maxAttempts: 12 })
+
+  const savedItem = mapBatchItemRow(savedRow)
+  const updatedRun = (await recomputeBatchRunSummary(params.run.id)) || params.run
+
+  if (coreResult.newlySubmitted === 0 && coreResult.newlyFailed > 0) {
+    const firstErr = coreResult.output.shots.flatMap((s) => s.takes).find((t) => t.errorMessage)?.errorMessage
+    throw new ApiError('EXTERNAL_ERROR', {
+      message: `视频提交失败：${firstErr || '请检查视频模型路由与算力余额'}`,
+    })
+  }
+
+  const outcome: RunBatchItemStageResult['outcome'] =
+    savedItem.stageStates.video_gen.status === 'running'
+      ? 'running'
+      : savedItem.stageStates.video_gen.status === 'waiting_review'
+        ? 'waiting_review'
+        : 'completed'
+
+  return {
+    item: savedItem,
+    run: updatedRun,
+    stage: 'video_gen',
+    outcome,
   }
 }
 
@@ -2485,11 +6355,53 @@ async function executeStage5VideoGenCore(params: {
 // Dual Async Task Status Sync (BOTH S3 TOOLBOX_IMAGE & S5 TOOLBOX_VIDEO)
 // ============================================================
 
+const ASYNC_MEDIA_STAGES = new Set<WorkflowStage>(['asset_extraction', 'video_gen'])
+
+function getStageExecutionKey(
+  item: Pick<BatchItemDTO, 'executionKey' | 'currentStage' | 'stageStates'>,
+  stage: WorkflowStage,
+): string | null {
+  const stageKey = item.stageStates[stage]?.executionKey
+  if (typeof stageKey === 'string' && stageKey.trim().length > 0) return stageKey
+  if (typeof item.executionKey === 'string' && item.executionKey.trim().length > 0) {
+    const claimedByOther = WORKFLOW_STAGES.some(
+      (entry) => entry !== stage && item.stageStates[entry]?.executionKey === item.executionKey,
+    )
+    if (!claimedByOther) return item.executionKey
+  }
+  return null
+}
+
+function matchesStageExecutionKey(
+  item: Pick<BatchItemDTO, 'executionKey' | 'currentStage' | 'stageStates'>,
+  stage: WorkflowStage,
+  executionKey: string | null | undefined,
+): boolean {
+  if (!executionKey) return false
+  const stageKey = item.stageStates[stage]?.executionKey
+  if (typeof stageKey === 'string' && stageKey.trim().length > 0) {
+    return stageKey === executionKey
+  }
+  return item.executionKey === executionKey
+}
+
+function isActiveTaskStatus(status: string | null | undefined): boolean {
+  return status === TASK_STATUS.QUEUED || status === TASK_STATUS.PROCESSING
+}
+
 export function isTimedOutStageExecution(item: BatchItemDTO, stage: WorkflowStage, nowMs = Date.now()): boolean {
   const state = item.stageStates[stage]
-  if (item.executionKey && state?.status === 'running') {
+  if (state?.status === 'running') {
+    const isLongVideoS1 = stage === 'script_analysis' && (
+      Boolean(state.longVideoProgress)
+      || (typeof item.inputPayload.sourceVideoDurationSec === 'number' && item.inputPayload.sourceVideoDurationSec > 300)
+    )
+    const timeoutMs = isLongVideoS1 ? WORKFLOW_LONG_VIDEO_STAGE_TIMEOUT_MS : WORKFLOW_STAGE_TIMEOUT_MS
+    // For actively progressing long-video segmented analysis, use latest checkpoint heartbeat.
+    const heartbeatMs = state.longVideoProgress?.updatedAt ? Date.parse(state.longVideoProgress.updatedAt) : Number.NaN
     const startedAtMs = state.startedAt ? Date.parse(state.startedAt) : Number.NaN
-    return !Number.isFinite(startedAtMs) || nowMs - startedAtMs > WORKFLOW_STAGE_TIMEOUT_MS
+    const referenceMs = Number.isFinite(heartbeatMs) ? heartbeatMs : startedAtMs
+    return !Number.isFinite(referenceMs) || nowMs - referenceMs > timeoutMs
   }
   return false
 }
@@ -2563,6 +6475,7 @@ export function buildTimeoutRecoveryPatch(item: BatchItemDTO, stage: WorkflowSta
         status: 'failed',
         finishedAt: finishedAt.toISOString(),
         error: errorMessage,
+        executionKey: null,
       },
     },
   }
@@ -2590,14 +6503,22 @@ export async function syncBatchItemTaskStatuses(params: {
   const items: BatchItemDTO[] = mappedRun.items || []
   const assetIds = new Set<string>()
   const taskIds = new Set<string>()
-  const timedOutStages = new Map<string, WorkflowStage>()
+  const timedOutStages = new Map<string, WorkflowStage[]>()
 
   for (const item of items) {
-    if (item.executionKey) {
-      const stage = item.stageStates[item.currentStage]?.status === 'running'
-        ? item.currentStage
-        : WORKFLOW_STAGES.find((entry) => item.stageStates[entry].status === 'running')
-      if (stage && isTimedOutStageExecution(item, stage)) timedOutStages.set(item.id, stage)
+    const itemTimedOut: WorkflowStage[] = []
+    for (const stage of WORKFLOW_STAGES) {
+      if (item.stageStates[stage]?.status === 'running') {
+        for (const tid of item.stageStates[stage].taskIds || []) {
+          if (tid) taskIds.add(tid)
+        }
+        if (isTimedOutStageExecution(item, stage)) {
+          itemTimedOut.push(stage)
+        }
+      }
+    }
+    if (itemTimedOut.length > 0) {
+      timedOutStages.set(item.id, itemTimedOut)
     }
     for (const asset of item.stageOutputs.asset_extraction?.items || []) {
       if (asset.toolboxAssetId) assetIds.add(asset.toolboxAssetId)
@@ -2618,13 +6539,13 @@ export async function syncBatchItemTaskStatuses(params: {
   const [dbAssets, dbTasks] = await Promise.all([
     assetIds.size > 0
       ? prisma.frameosToolboxAsset.findMany({
-          where: { id: { in: Array.from(assetIds) } },
+          where: { id: { in: Array.from(assetIds) }, userId: params.workspaceOwnerId },
           select: { id: true, status: true, resultUrl: true, materialId: true, errorMessage: true, params: true, updatedAt: true },
         })
       : Promise.resolve([]),
     taskIds.size > 0
       ? prisma.task.findMany({
-          where: { id: { in: Array.from(taskIds) } },
+          where: { id: { in: Array.from(taskIds) }, userId: params.workspaceOwnerId },
           select: { id: true, status: true, errorMessage: true, finishedAt: true },
         })
       : Promise.resolve([]),
@@ -2637,7 +6558,9 @@ export async function syncBatchItemTaskStatuses(params: {
 
   for (const initialItem of items) {
     let pendingItem = initialItem
+    let claimedDeferredAssetIds: string[] = []
     const updatedRow = await updateBatchItemWithRetry(initialItem.id, (latestRow) => {
+      claimedDeferredAssetIds = []
       const item = mapBatchItemRow(latestRow)
       const nextOutputs: BatchItemStageOutputs = { ...item.stageOutputs }
       const nextStageStates = { ...item.stageStates }
@@ -2645,6 +6568,10 @@ export async function syncBatchItemTaskStatuses(params: {
       let nextItemStatus = item.status
       let nextErrorMessage = item.errorMessage
       let itemChanged = false
+      let s3TransitionedFromRunning = false
+      let s5TransitionedFromRunning = false
+      const otherRunningStage = (excluded: WorkflowStage) =>
+        WORKFLOW_STAGES.find((entry) => entry !== excluded && nextStageStates[entry].status === 'running')
 
       const s3 = item.stageOutputs.asset_extraction
       if (s3 && Array.isArray(s3.items) && s3.items.length > 0) {
@@ -2666,7 +6593,7 @@ export async function syncBatchItemTaskStatuses(params: {
                 nextStorageKey = dbAsset.resultUrl
                 nextMaterialId = dbAsset.materialId || nextMaterialId
                 nextErr = null
-              } else if (dbAsset.status === 'failed') {
+              } else if (dbAsset.status === 'failed' || dbTask?.status === TASK_STATUS.FAILED || dbTask?.status === TASK_STATUS.CANCELED) {
                 nextStatus = 'failed'
                 nextErr = dbAsset.errorMessage || dbTask?.errorMessage || '资产出图失败'
               } else if (dbAsset.status === 'processing' || dbTask?.status === TASK_STATUS.PROCESSING) {
@@ -2695,23 +6622,78 @@ export async function syncBatchItemTaskStatuses(params: {
             || nextMaterialId !== (asset.materialId ?? null) || nextErr !== (asset.errorMessage ?? null)) s3Changed = true
           return { ...asset, status: nextAssetStatus, imageUrl: nextImageUrl, storageKey: nextStorageKey, materialId: nextMaterialId, errorMessage: nextErr, versions: nextVersions }
         })
+
+        // Cascade deferred variant assets whose source base asset just became ready (or failed/stalled)
+        if (nextS3Items.some((asset) => asset.awaitingSourceAsset === true)) {
+          const byId = new Map(nextS3Items.map((asset) => [asset.id, asset]))
+          for (let i = 0; i < nextS3Items.length; i += 1) {
+            const asset = nextS3Items[i]
+            if (asset.awaitingSourceAsset !== true) continue
+            const parent = asset.sourceAssetId ? byId.get(asset.sourceAssetId) : null
+            if (!parent || hasAssetReadyImage(parent) || cleanText(asset.referenceImageUrl)) {
+              // Atomically claim this deferred variant so only one sync worker triggers Wave 2+
+              nextS3Items[i] = {
+                ...asset,
+                status: 'queued',
+                awaitingSourceAsset: false,
+                errorMessage: null,
+              }
+              byId.set(asset.id, nextS3Items[i])
+              claimedDeferredAssetIds.push(asset.id)
+              s3Changed = true
+              continue
+            }
+            // Check whether any ancestor in the chain failed or is no longer active/scheduled
+            const ancestorAlive = hasUnblockedAncestorInScope(asset, byId, new Set<string>())
+            if (!ancestorAlive) {
+              nextS3Items[i] = {
+                ...asset,
+                status: 'failed',
+                awaitingSourceAsset: false,
+                errorMessage: parent.status === 'failed'
+                  ? `前置主体图「${parent.name}」生成失败，已暂停生成该变体，请先修复主体图后重试`
+                  : `前置主体图「${parent.name}」尚未生成，请先生成主体图后再生成变体`,
+              }
+              byId.set(asset.id, nextS3Items[i])
+              s3Changed = true
+            }
+          }
+        }
+
         if (s3Changed) {
           itemChanged = true
           const nextS3 = recomputeAssetsArtifactCounts({ ...s3, items: nextS3Items })
           nextOutputs.asset_extraction = nextS3
           const anyS3Active = nextS3.items.some((asset) => asset.status === 'queued' || asset.status === 'processing'
+            || asset.awaitingSourceAsset === true
             || asset.versions.some((version) => version.status === 'queued' || version.status === 'processing'))
-          if (!anyS3Active && nextStageStates.asset_extraction.status === 'running') {
+          const s3AssetTaskIds = new Set<string>()
+          for (const asset of nextS3.items) {
+            if (asset.taskId) s3AssetTaskIds.add(asset.taskId)
+            for (const ver of asset.versions || []) {
+              if (ver.taskId) s3AssetTaskIds.add(ver.taskId)
+            }
+          }
+          const hasActiveS3StageLlmTask = (nextStageStates.asset_extraction.taskIds || []).some(
+            (tid) => !s3AssetTaskIds.has(tid) && isActiveTaskStatus(dbTaskById.get(tid)?.status),
+          )
+          if (!anyS3Active && !hasActiveS3StageLlmTask && nextStageStates.asset_extraction.status === 'running') {
+            s3TransitionedFromRunning = true
+            const otherRunning = otherRunningStage('asset_extraction')
             if (nextS3.failedCount > 0 && nextS3.readyCount === 0) {
               nextStageStates.asset_extraction = {
                 ...nextStageStates.asset_extraction,
                 status: 'failed',
                 finishedAt: new Date().toISOString(),
                 error: nextS3.items.find((asset) => asset.errorMessage)?.errorMessage || '资产出图全部失败',
+                taskIds: [],
+                executionKey: null,
               }
-              nextCurrentStage = 'asset_extraction'
-              nextItemStatus = 'failed'
-              nextErrorMessage = nextStageStates.asset_extraction.error || null
+              if (!otherRunning) {
+                nextCurrentStage = 'asset_extraction'
+                nextItemStatus = 'failed'
+                nextErrorMessage = nextStageStates.asset_extraction.error || null
+              }
             } else {
               const config = mappedRun.templateSnapshot.stages.find((entry) => entry.stage === 'asset_extraction')
               const requiresReview = mappedRun.runMode === 'gated' && config?.gateMode === 'manual_review'
@@ -2720,10 +6702,14 @@ export async function syncBatchItemTaskStatuses(params: {
                 status: requiresReview ? 'waiting_review' : 'completed',
                 finishedAt: new Date().toISOString(),
                 error: nextS3.failedCount > 0 ? `部分资产出图失败（${nextS3.readyCount}/${nextS3.totalCount} 就绪）` : null,
+                taskIds: [],
+                executionKey: null,
               }
-              const nextStage = requiresReview ? null : getNextWorkflowStage('asset_extraction', mappedRun.templateSnapshot.stages)
-              nextCurrentStage = requiresReview ? 'asset_extraction' : nextStage || 'asset_extraction'
-              nextItemStatus = requiresReview ? 'waiting_review' : nextStage ? 'queued' : 'completed'
+              if (!otherRunning) {
+                const nextStage = requiresReview ? null : getNextWorkflowStage('asset_extraction', mappedRun.templateSnapshot.stages)
+                nextCurrentStage = requiresReview ? 'asset_extraction' : nextStage || 'asset_extraction'
+                nextItemStatus = requiresReview ? 'waiting_review' : nextStage ? 'queued' : 'completed'
+              }
             }
           }
         }
@@ -2754,7 +6740,7 @@ export async function syncBatchItemTaskStatuses(params: {
                 nextPoster = typeof assetParams.thumbnailUrl === 'string' ? assetParams.thumbnailUrl : nextPoster
                 nextErr = null
                 nextCompletedAt = nextCompletedAt || dbAsset.updatedAt.toISOString()
-              } else if (dbAsset.status === 'failed') {
+              } else if (dbAsset.status === 'failed' || dbTask?.status === TASK_STATUS.FAILED || dbTask?.status === TASK_STATUS.CANCELED) {
                 nextStatus = 'failed'
                 nextErr = dbAsset.errorMessage || dbTask?.errorMessage || '视频生成失败'
               } else if (dbAsset.status === 'processing' || dbTask?.status === TASK_STATUS.PROCESSING) {
@@ -2780,16 +6766,22 @@ export async function syncBatchItemTaskStatuses(params: {
           nextOutputs.video_gen = nextS5
           const anyS5Active = nextS5.shots.some((shot) => shot.takes.some((take) => take.status === 'queued' || take.status === 'processing'))
           if (!anyS5Active && nextStageStates.video_gen.status === 'running') {
+            s5TransitionedFromRunning = true
+            const otherRunning = otherRunningStage('video_gen')
             if (nextS5.failedCount > 0 && nextS5.readyCount === 0) {
               nextStageStates.video_gen = {
                 ...nextStageStates.video_gen,
                 status: 'failed',
                 finishedAt: new Date().toISOString(),
                 error: nextS5.shots.flatMap((shot) => shot.takes).find((take) => take.errorMessage)?.errorMessage || '视频生成失败',
+                taskIds: [],
+                executionKey: null,
               }
-              nextCurrentStage = 'video_gen'
-              nextItemStatus = 'failed'
-              nextErrorMessage = nextStageStates.video_gen.error || null
+              if (!otherRunning) {
+                nextCurrentStage = 'video_gen'
+                nextItemStatus = 'failed'
+                nextErrorMessage = nextStageStates.video_gen.error || null
+              }
             } else {
               const config = mappedRun.templateSnapshot.stages.find((entry) => entry.stage === 'video_gen')
               const requiresReview = mappedRun.runMode === 'gated' && config?.gateMode === 'manual_review'
@@ -2798,48 +6790,162 @@ export async function syncBatchItemTaskStatuses(params: {
                 status: requiresReview ? 'waiting_review' : 'completed',
                 finishedAt: new Date().toISOString(),
                 error: nextS5.failedCount > 0 ? `部分镜头失败（${nextS5.readyCount}/${nextS5.totalCount} 成功）` : null,
+                taskIds: [],
+                executionKey: null,
               }
-              nextCurrentStage = 'video_gen'
-              nextItemStatus = requiresReview ? 'waiting_review' : 'completed'
+              if (!otherRunning) {
+                nextCurrentStage = 'video_gen'
+                nextItemStatus = requiresReview ? 'waiting_review' : 'completed'
+              }
             }
           }
         }
       }
 
-      const timeoutStage = timedOutStages.get(item.id)
-      const settledAsyncStage = item.executionKey && (
-        (nextStageStates.asset_extraction.status !== 'running' && nextOutputs.asset_extraction !== item.stageOutputs.asset_extraction)
-        || (nextStageStates.video_gen.status !== 'running' && nextOutputs.video_gen !== item.stageOutputs.video_gen)
-      ) ? item.currentStage : null
-      let clearExecutionKey = Boolean(settledAsyncStage)
-      if (settledAsyncStage) nextStageStates[settledAsyncStage] = { ...nextStageStates[settledAsyncStage], taskIds: [] }
-      if (timeoutStage && timeoutStage !== 'asset_extraction' && timeoutStage !== 'video_gen') {
-        if (isTimedOutStageExecution(item, timeoutStage)) {
-          const recovery = buildTimeoutRecoveryPatch(item, timeoutStage)
-          itemChanged = true
-          nextCurrentStage = recovery.currentStage
-          nextItemStatus = recovery.status
-          nextErrorMessage = recovery.errorMessage
-          nextStageStates[timeoutStage] = recovery.stageStates[timeoutStage]
-          clearExecutionKey = true
+      // Only clear item.executionKey for a settled async media stage if THAT async stage
+      // actually owned item.executionKey AND no other stage is currently running!
+      let clearExecutionKey = false
+      const s3SettledOwnsItemKey = Boolean(
+        item.executionKey
+        && nextStageStates.asset_extraction.status !== 'running'
+        && (s3TransitionedFromRunning || (nextOutputs.asset_extraction !== item.stageOutputs.asset_extraction && item.currentStage === 'asset_extraction'))
+        && (item.stageStates.asset_extraction.executionKey === item.executionKey
+          || (!item.stageStates.asset_extraction.executionKey && item.currentStage === 'asset_extraction'))
+        && !otherRunningStage('asset_extraction'),
+      )
+      if (s3SettledOwnsItemKey) {
+        clearExecutionKey = true
+        nextStageStates.asset_extraction = {
+          ...nextStageStates.asset_extraction,
+          taskIds: [],
+          executionKey: null,
         }
-      } else if (timeoutStage) {
-        const runningTask = item.stageStates[timeoutStage].taskIds
-          ?.map((taskId) => dbTaskById.get(taskId))
-          .find((task) => task?.status === TASK_STATUS.QUEUED || task?.status === TASK_STATUS.PROCESSING)
-        if (!runningTask) {
-          const recovery = buildTimeoutRecoveryPatch(item, timeoutStage)
+      }
+      const s5SettledOwnsItemKey = Boolean(
+        item.executionKey
+        && nextStageStates.video_gen.status !== 'running'
+        && (s5TransitionedFromRunning || (nextOutputs.video_gen !== item.stageOutputs.video_gen && item.currentStage === 'video_gen'))
+        && (item.stageStates.video_gen.executionKey === item.executionKey
+          || (!item.stageStates.video_gen.executionKey && item.currentStage === 'video_gen'))
+        && !otherRunningStage('video_gen'),
+      )
+      if (s5SettledOwnsItemKey) {
+        clearExecutionKey = true
+        nextStageStates.video_gen = {
+          ...nextStageStates.video_gen,
+          taskIds: [],
+          executionKey: null,
+        }
+      }
+
+      // Reconcile every running stage against DB task status & orphaned-key state so no stage spins forever.
+      for (const runningStage of WORKFLOW_STAGES) {
+        if (nextStageStates[runningStage].status !== 'running') continue
+        if (runningStage === 'video_gen') continue
+        const stageTaskId = nextStageStates[runningStage].taskIds?.[0]
+        const stageTask = stageTaskId ? dbTaskById.get(stageTaskId) : null
+        const stageExecKey = getStageExecutionKey(item, runningStage)
+        const isTextStage = !ASYNC_MEDIA_STAGES.has(runningStage)
+
+        if (stageTask && (stageTask.status === TASK_STATUS.FAILED || stageTask.status === TASK_STATUS.CANCELED)) {
+          const errMsg = stageTask.errorMessage || '任务执行失败或已取消，请重试。'
           itemChanged = true
-          nextCurrentStage = recovery.currentStage
-          nextItemStatus = recovery.status
-          nextErrorMessage = recovery.errorMessage
-          nextStageStates[timeoutStage] = recovery.stageStates[timeoutStage]
-          clearExecutionKey = true
+          nextStageStates[runningStage] = {
+            ...nextStageStates[runningStage],
+            status: 'failed',
+            finishedAt: new Date().toISOString(),
+            error: errMsg,
+            taskIds: [],
+            executionKey: null,
+          }
+          const otherRunning = otherRunningStage(runningStage)
+          if (item.executionKey && (item.stageStates[runningStage].executionKey === item.executionKey || !otherRunning)) {
+            clearExecutionKey = true
+          }
+          if (!otherRunning) {
+            nextCurrentStage = runningStage
+            nextItemStatus = 'failed'
+            nextErrorMessage = errMsg
+          }
+          continue
+        }
+
+        if (isTextStage) {
+          const taskCompletedWithoutCommit = stageTask?.status === TASK_STATUS.COMPLETED
+          const hasActiveTask = (nextStageStates[runningStage].taskIds || []).some(
+            (tid) => isActiveTaskStatus(dbTaskById.get(tid)?.status),
+          )
+          const orphanedWithoutExecutionKey = !stageExecKey && !hasActiveTask
+          if (taskCompletedWithoutCommit || orphanedWithoutExecutionKey) {
+            const hasPriorOutput = Boolean(nextOutputs[runningStage])
+            const errMsg = hasPriorOutput
+              ? '本次执行结果未写入（状态已中断），已保留上一版内容，请重新生成。'
+              : '本次执行意外中断，请重新生成。'
+            itemChanged = true
+            nextStageStates[runningStage] = {
+              ...nextStageStates[runningStage],
+              status: 'failed',
+              finishedAt: new Date().toISOString(),
+              error: errMsg,
+              taskIds: [],
+              executionKey: null,
+            }
+            const otherRunning = otherRunningStage(runningStage)
+            if (item.executionKey && (item.stageStates[runningStage].executionKey === item.executionKey || !otherRunning)) {
+              clearExecutionKey = true
+            }
+            if (!otherRunning) {
+              nextCurrentStage = runningStage
+              nextItemStatus = 'failed'
+              nextErrorMessage = errMsg
+            }
+            continue
+          }
+        }
+      }
+
+      const itemTimedOutStages = timedOutStages.get(item.id) || []
+      for (const timeoutStage of itemTimedOutStages) {
+        if (nextStageStates[timeoutStage].status !== 'running') continue
+        if (timeoutStage !== 'asset_extraction' && timeoutStage !== 'video_gen') {
+          if (isTimedOutStageExecution(item, timeoutStage)) {
+            const recovery = buildTimeoutRecoveryPatch(item, timeoutStage)
+            itemChanged = true
+            nextStageStates[timeoutStage] = recovery.stageStates[timeoutStage]
+            const otherRunning = otherRunningStage(timeoutStage)
+            if (item.executionKey && (item.stageStates[timeoutStage].executionKey === item.executionKey || !otherRunning)) {
+              clearExecutionKey = true
+            }
+            if (!otherRunning) {
+              nextCurrentStage = recovery.currentStage
+              nextItemStatus = recovery.status
+              nextErrorMessage = recovery.errorMessage
+            }
+          }
+        } else {
+          const runningTask = item.stageStates[timeoutStage].taskIds
+            ?.map((taskId) => dbTaskById.get(taskId))
+            .find((task) => task?.status === TASK_STATUS.QUEUED || task?.status === TASK_STATUS.PROCESSING)
+          if (!runningTask) {
+            const recovery = buildTimeoutRecoveryPatch(item, timeoutStage)
+            itemChanged = true
+            nextStageStates[timeoutStage] = recovery.stageStates[timeoutStage]
+            const otherRunning = otherRunningStage(timeoutStage)
+            if (item.executionKey && (item.stageStates[timeoutStage].executionKey === item.executionKey || !otherRunning)) {
+              clearExecutionKey = true
+            }
+            if (!otherRunning) {
+              nextCurrentStage = recovery.currentStage
+              nextItemStatus = recovery.status
+              nextErrorMessage = recovery.errorMessage
+            }
+          }
         }
       }
 
       pendingItem = {
         ...item,
+        hasPendingAsyncTasks: false,
         currentStage: nextCurrentStage,
         status: nextItemStatus,
         errorMessage: nextErrorMessage,
@@ -2858,6 +6964,119 @@ export async function syncBatchItemTaskStatuses(params: {
       }
     }, { workspaceOwnerId: params.workspaceOwnerId })
     if (updatedRow.revision !== initialItem.revision) anyItemChanged = true
+    if (claimedDeferredAssetIds.length > 0 && pendingItem.stageOutputs.asset_extraction) {
+      // BILL-044: Group Wave 2 deferred variants by their original Wave 1 requester and run inside withTaskQuotaContext
+      // so the HTTP caller of /sync or /advance is never mis-billed for another teammate's deferred variants.
+      const assetsById = new Map(pendingItem.stageOutputs.asset_extraction.items.map((a) => [a.id, a]))
+      const groupedByPayer = new Map<string, string[]>()
+      for (const assetId of claimedDeferredAssetIds) {
+        const asset = assetsById.get(assetId)
+        const wavePayerId = asset?.requestedByActorId || mappedRun.createdById || params.workspaceOwnerId
+        const list = groupedByPayer.get(wavePayerId) || []
+        list.push(assetId)
+        groupedByPayer.set(wavePayerId, list)
+      }
+      for (const [wavePayerId, payerAssetIds] of groupedByPayer.entries()) {
+        const waveTargetSet = new Set(payerAssetIds)
+        try {
+          const waveResult = await withTaskQuotaContext(
+            params.workspaceOwnerId,
+            { meta: { quotaUserId: wavePayerId } },
+            () => submitStage3AssetImageTasks({
+              workspaceOwnerId: params.workspaceOwnerId,
+              actorId: wavePayerId,
+              projectId: mappedRun.projectId,
+              item: pendingItem,
+              artifact: pendingItem.stageOutputs.asset_extraction!,
+              modelConfig: mappedRun.modelConfig,
+              assetItemIds: payerAssetIds,
+              locale: 'zh',
+            }),
+          )
+          const waveRow = await updateBatchItemWithRetry(initialItem.id, (latest) => {
+            const current = mapBatchItemRow(latest)
+            const currentS3 = current.stageOutputs.asset_extraction
+            if (!currentS3) return null
+            const mergedItems = currentS3.items.map((curAsset) => {
+              if (!waveTargetSet.has(curAsset.id)) return curAsset
+              const resAsset = waveResult.artifact.items.find((a) => a.id === curAsset.id)
+              if (!resAsset) return curAsset
+              if (!resAsset.toolboxAssetId || resAsset.toolboxAssetId === curAsset.toolboxAssetId) {
+                return { ...curAsset, status: resAsset.status, awaitingSourceAsset: resAsset.awaitingSourceAsset ?? false, requestedByActorId: null, errorMessage: resAsset.errorMessage }
+              }
+              const resVer = resAsset.versions.at(-1)
+              if (!resVer || curAsset.versions.some((v) => v.toolboxAssetId === resVer.toolboxAssetId)) return curAsset
+              const versions = [...curAsset.versions, resVer]
+              return {
+                ...curAsset,
+                status: resAsset.status,
+                awaitingSourceAsset: false,
+                requestedByActorId: null,
+                toolboxAssetId: resAsset.toolboxAssetId,
+                taskId: resAsset.taskId,
+                errorMessage: resAsset.errorMessage,
+                versions,
+                selectedVersionIndex: versions.length - 1,
+              }
+            })
+            const nextS3 = recomputeAssetsArtifactCounts({ ...currentS3, items: mergedItems })
+            const anyWaveActive = nextS3.items.some((a) => a.status === 'queued' || a.status === 'processing' || a.awaitingSourceAsset === true)
+            return {
+              status: anyWaveActive ? 'running' : current.status,
+              stageStates: {
+                ...current.stageStates,
+                asset_extraction: {
+                  ...current.stageStates.asset_extraction,
+                  status: anyWaveActive ? 'running' : current.stageStates.asset_extraction.status,
+                  ...(anyWaveActive ? { startedAt: new Date().toISOString() } : {}),
+                  taskIds: Array.from(new Set([...(current.stageStates.asset_extraction.taskIds || []), ...waveResult.taskIds])),
+                  historicalTaskIds: Array.from(new Set([
+                    ...(current.stageStates.asset_extraction.historicalTaskIds || []),
+                    ...(current.stageStates.asset_extraction.taskIds || []),
+                    ...waveResult.taskIds,
+                  ])),
+                },
+              },
+              stageOutputs: {
+                ...current.stageOutputs,
+                asset_extraction: nextS3,
+              },
+            }
+          }, { workspaceOwnerId: params.workspaceOwnerId })
+          pendingItem = mapBatchItemRow(waveRow)
+          anyItemChanged = true
+        } catch (waveError) {
+          const waveMsg = waveError instanceof Error ? waveError.message : '自动触发变体图生图失败'
+          const failRow = await updateBatchItemWithRetry(initialItem.id, (latest) => {
+            const current = mapBatchItemRow(latest)
+            const currentS3 = current.stageOutputs.asset_extraction
+            if (!currentS3) return null
+            const mergedItems = currentS3.items.map((curAsset) =>
+              waveTargetSet.has(curAsset.id)
+                ? { ...curAsset, status: 'failed' as const, awaitingSourceAsset: false, requestedByActorId: null, errorMessage: waveMsg }
+                : curAsset,
+            )
+            const nextS3 = recomputeAssetsArtifactCounts({ ...currentS3, items: mergedItems })
+            const anyWaveActive = nextS3.items.some((a) => a.status === 'queued' || a.status === 'processing' || a.awaitingSourceAsset === true)
+            return {
+              stageStates: {
+                ...current.stageStates,
+                asset_extraction: {
+                  ...current.stageStates.asset_extraction,
+                  status: anyWaveActive ? 'running' : 'waiting_review',
+                },
+              },
+              stageOutputs: {
+                ...current.stageOutputs,
+                asset_extraction: nextS3,
+              },
+            }
+          }, { workspaceOwnerId: params.workspaceOwnerId })
+          pendingItem = mapBatchItemRow(failRow)
+          anyItemChanged = true
+        }
+      }
+    }
     updatedItemsForPendingCheck.push(pendingItem)
   }
 
@@ -2891,6 +7110,7 @@ export type RunBatchItemStageParams = {
   sourceVideoStorageKey?: string | null
   sourceVideoUrl?: string | null
   sourceVideoFileName?: string | null
+  sourceVideoDurationSec?: number | null
   locale?: 'zh' | 'en'
   expectedRevision?: number
   executionKey?: string
@@ -2923,7 +7143,17 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
   const isWorkerExecution = Boolean(params.executionKey && params.taskId)
 
   if (isWorkerExecution) {
-    if (item.executionKey !== params.executionKey) return { item, run, stage: params.stage, outcome: 'skipped' }
+    if (!matchesStageExecutionKey(item, params.stage, params.executionKey) || item.stageStates[params.stage].status !== 'running') {
+      console.warn('[batch-workflow] stage worker skipped at entry', {
+        itemId: item.id,
+        stage: params.stage,
+        expectedExecutionKey: params.executionKey,
+        currentItemExecutionKey: item.executionKey ?? null,
+        currentStageExecutionKey: item.stageStates[params.stage].executionKey ?? null,
+        currentStageStatus: item.stageStates[params.stage].status,
+      })
+      return { item, run, stage: params.stage, outcome: 'skipped' }
+    }
     const taskId = item.stageStates[params.stage].taskIds?.[0]
     if (taskId && taskId !== params.taskId) return { item, run, stage: params.stage, outcome: 'skipped' }
   }
@@ -2936,14 +7166,54 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
     }
   }
 
+  let expectedRev = params.expectedRevision
   if (params.stage === 'script_analysis' && (
     params.pastedScript !== undefined || params.sourceVideoMaterialId !== undefined
     || params.sourceVideoStorageKey !== undefined || params.sourceVideoUrl !== undefined
-    || params.sourceVideoFileName !== undefined
+    || params.sourceVideoFileName !== undefined || params.sourceVideoDurationSec !== undefined
   )) {
     const hasIncomingVideo = Boolean(cleanText(params.sourceVideoMaterialId)
       || cleanText(params.sourceVideoStorageKey) || cleanText(params.sourceVideoUrl))
     const switchingToPastedScript = params.pastedScript !== undefined && Boolean(cleanText(params.pastedScript)) && !hasIncomingVideo
+    let verifiedVideoBinding: {
+      sourceVideoMaterialId: string
+      sourceVideoStorageKey: string | null
+      sourceVideoUrl: string | null
+      sourceVideoFileName?: string | null
+    } | null = null
+    if (hasIncomingVideo && !switchingToPastedScript) {
+      const incomingMaterialId = cleanText(params.sourceVideoMaterialId)
+      const incomingStorageKey = cleanText(params.sourceVideoStorageKey)
+      const workspaceUsers = typeof prisma.user?.findMany === 'function'
+        ? await prisma.user.findMany({
+            where: workspaceUserWhere(params.workspaceOwnerId),
+            select: { id: true },
+          })
+        : []
+      const workspaceUserIds = Array.from(new Set([params.workspaceOwnerId, ...workspaceUsers.map((u) => u.id)]))
+      const mat = incomingMaterialId
+        ? await prisma.frameosMaterial.findFirst({
+            where: { id: incomingMaterialId, userId: { in: workspaceUserIds }, deletedAt: null },
+            select: { id: true, storageKey: true, resultUrl: true, title: true },
+          })
+        : incomingStorageKey
+          ? await prisma.frameosMaterial.findFirst({
+              where: { storageKey: incomingStorageKey, userId: { in: workspaceUserIds }, deletedAt: null },
+              select: { id: true, storageKey: true, resultUrl: true, title: true },
+            })
+          : null
+      if (!mat) {
+        throw new ApiError('FORBIDDEN', {
+          message: '源视频不存在或不属于当前工作区，请重新从素材库选择或上传。',
+        })
+      }
+      verifiedVideoBinding = {
+        sourceVideoMaterialId: mat.id,
+        sourceVideoStorageKey: mat.storageKey || null,
+        sourceVideoUrl: mat.resultUrl || null,
+        sourceVideoFileName: cleanText(params.sourceVideoFileName) || mat.title || null,
+      }
+    }
     const nextInput = normalizeBatchItemInputPayload({
       ...item.inputPayload,
       ...(switchingToPastedScript ? {
@@ -2955,24 +7225,34 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
         sourceVideoUrl: null,
         sourceVideoFileName: null,
         sourceVideoDurationSec: null,
+      } : verifiedVideoBinding ? {
+        sourceType: 'video' as const,
+        pastedScript: null,
+        skipVideoAnalysis: false,
+        sourceVideoMaterialId: verifiedVideoBinding.sourceVideoMaterialId,
+        sourceVideoStorageKey: verifiedVideoBinding.sourceVideoStorageKey,
+        sourceVideoUrl: verifiedVideoBinding.sourceVideoUrl,
+        ...(verifiedVideoBinding.sourceVideoFileName ? { sourceVideoFileName: verifiedVideoBinding.sourceVideoFileName } : {}),
+        sourceVideoDurationSec: params.sourceVideoDurationSec ?? null,
       } : params.pastedScript !== undefined ? {
         pastedScript: params.pastedScript,
         skipVideoAnalysis: Boolean(params.pastedScript && !hasIncomingVideo),
       } : {}),
-      ...(params.sourceVideoMaterialId !== undefined ? { sourceVideoMaterialId: params.sourceVideoMaterialId, skipVideoAnalysis: false } : {}),
-      ...(params.sourceVideoStorageKey !== undefined ? { sourceVideoStorageKey: params.sourceVideoStorageKey, skipVideoAnalysis: false } : {}),
-      ...(params.sourceVideoUrl !== undefined ? { sourceVideoUrl: params.sourceVideoUrl } : {}),
-      ...(params.sourceVideoFileName !== undefined ? { sourceVideoFileName: params.sourceVideoFileName } : {}),
+      ...(params.sourceVideoFileName !== undefined && !switchingToPastedScript ? { sourceVideoFileName: params.sourceVideoFileName } : {}),
+      ...(params.sourceVideoDurationSec !== undefined && !switchingToPastedScript ? { sourceVideoDurationSec: params.sourceVideoDurationSec } : {}),
     })
     const inputRow = isWorkerExecution
       ? await updateBatchItemWithRetry(item.id, (latest) => ({ inputPayload: normalizeBatchItemInputPayload({ ...asRecord(latest.inputPayload), ...nextInput }) }), { workspaceOwnerId: params.workspaceOwnerId })
       : await updateBatchItemForUser({
           itemId: item.id,
-          expectedRevision: params.expectedRevision ?? item.revision ?? 0,
+          expectedRevision: expectedRev ?? item.revision ?? 0,
           patch: { inputPayload: nextInput },
           workspaceOwnerId: params.workspaceOwnerId,
         })
     item = mapBatchItemRow(inputRow)
+    if (!isWorkerExecution && typeof expectedRev === 'number') {
+      expectedRev = item.revision
+    }
   }
 
   const stageConfig = run.templateSnapshot.stages.find((entry) => entry.stage === params.stage) || {
@@ -2998,51 +7278,117 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
     return { item: mapBatchItemRow(skippedRow), run: (await recomputeBatchRunSummary(run.id)) || run, stage: params.stage, outcome: 'skipped' }
   }
 
-  const skill = await resolveWorkflowSkill({
-    workspaceOwnerId: params.workspaceOwnerId,
-    skillId: params.skillIdOverride ?? stageConfig.skillId,
-    skillSlug: params.skillSlugOverride ?? (params.skillIdOverride ? undefined : stageConfig.skillSlug),
-    track: run.track,
-    stage: params.stage,
-  })
+  const skill = stageUsesWorkflowSkill(params.stage)
+    ? await resolveWorkflowSkill({
+        workspaceOwnerId: params.workspaceOwnerId,
+        skillId: params.skillIdOverride ?? stageConfig.skillId,
+        skillSlug: params.skillSlugOverride ?? (params.skillIdOverride ? undefined : stageConfig.skillSlug),
+        track: run.track,
+        stage: params.stage,
+      })
+    : null
   const mergedStageParams = {
-    ...asRecord(skill.modelPreferences?.defaultStageParams),
+    ...asRecord(skill?.modelPreferences?.defaultStageParams),
     ...asRecord(stageConfig.options),
     ...asRecord(run.templateSnapshot.stageParams?.[params.stage]),
     ...asRecord(params.stageParamsOverride),
   }
-  const startedAtIso = item.stageStates[params.stage].startedAt || new Date().toISOString()
-  let executionKey = item.executionKey
+  if (!isWorkerExecution && params.stage === 'video_gen' && params.shotIds && params.shotIds.length > 0) {
+    return await runTargetedStage5VideoGen({
+      workspaceOwnerId: params.workspaceOwnerId,
+      actorId: params.actorId,
+      run,
+      item,
+      stageConfig,
+      mergedStageParams: mergedStageParams as VideoGenStageParams,
+      stageParamsOverride: (params.stageParamsOverride as VideoGenStageParams | null | undefined) ?? null,
+      regenerateAll: params.regenerateAll,
+      shotIds: params.shotIds,
+      shotOverrides: params.shotOverrides,
+      expectedRevision: expectedRev,
+      locale: params.locale || 'zh',
+    })
+  }
+  let startedAtIso = isWorkerExecution
+    ? (item.stageStates[params.stage].startedAt || new Date().toISOString())
+    : new Date().toISOString()
+  let executionKey = isWorkerExecution
+    ? (params.executionKey || getStageExecutionKey(item, params.stage))
+    : getStageExecutionKey(item, params.stage)
 
   if (!isWorkerExecution) {
-    if (typeof params.expectedRevision === 'number' && params.expectedRevision !== (item.revision ?? 0)) {
+    if (typeof expectedRev === 'number' && expectedRev !== (item.revision ?? 0)) {
       throw new ApiError('STALE_REVISION', {
         message: '工作流条目已被更新，请刷新后重试。',
         itemId: item.id,
-        expectedRevision: params.expectedRevision,
+        expectedRevision: expectedRev,
       })
     }
     const previousTaskIds = item.stageStates[params.stage].taskIds || []
-    const previousTaskId = previousTaskIds[0]
-    if (item.executionKey && item.stageStates[params.stage].status === 'running') {
-      const previousTask = previousTaskId
-        ? await prisma.task.findUnique({ where: { id: previousTaskId }, select: { id: true, status: true } })
-        : null
-      if (previousTask && (previousTask.status === TASK_STATUS.QUEUED || previousTask.status === TASK_STATUS.PROCESSING) && !isTimedOutStageExecution(item, params.stage)) {
+    const existingStageExecKey = getStageExecutionKey(item, params.stage)
+    if (item.stageStates[params.stage].status === 'running') {
+      // BILL-048: Never treat empty taskIds as terminal (S5/async submission holds executionKey before writing taskIds);
+      // and check ALL previousTaskIds so 1 failed shot does not unlock duplicate submission of still-running shots.
+      let taskTerminalOrMissing = !existingStageExecKey
+      if (previousTaskIds.length > 0) {
+        const previousTasks = typeof prisma.task?.findMany === 'function'
+          ? await prisma.task.findMany({
+              where: { id: { in: previousTaskIds } },
+              select: { id: true, status: true },
+            })
+          : []
+        const hasActiveTask = previousTasks.some(
+          (t) => t.status === TASK_STATUS.QUEUED || t.status === TASK_STATUS.PROCESSING,
+        )
+        const hasActiveVideoTake = params.stage === 'video_gen' && Boolean(
+          item.stageOutputs.video_gen?.shots.some((s) =>
+            s.takes.some((t) => (t.status === 'queued' || t.status === 'processing') && !isTakeSubmissionTimedOut(t)),
+          ),
+        )
+        taskTerminalOrMissing = !hasActiveTask && !(hasActiveVideoTake && previousTasks.length === 0)
+      } else if (
+        params.stage === 'video_gen'
+        && item.stageOutputs.video_gen?.shots.some((s) =>
+          s.takes.some((t) => (t.status === 'queued' || t.status === 'processing') && !isTakeSubmissionTimedOut(t)),
+        )
+      ) {
+        taskTerminalOrMissing = false
+      }
+      if (!taskTerminalOrMissing && !isTimedOutStageExecution(item, params.stage)) {
         throw new ApiError('STAGE_ALREADY_RUNNING', { message: '该条目当前环节正在执行，请等待完成。', itemId: item.id })
       }
       const recovered = await updateBatchItemWithRetry(item.id, (latest) => {
         const current = mapBatchItemRow(latest)
-        return current.executionKey && isTimedOutStageExecution(current, params.stage)
-          ? buildTimeoutRecoveryPatch(current, params.stage)
-          : null
+        const currentStageKey = getStageExecutionKey(current, params.stage)
+        const canRecover = current.stageStates[params.stage].status === 'running'
+          && (taskTerminalOrMissing || !currentStageKey || isTimedOutStageExecution(current, params.stage))
+        if (!canRecover) return null
+        const recovery = buildTimeoutRecoveryPatch(current, params.stage)
+        const otherRunning = WORKFLOW_STAGES.some(
+          (entry) => entry !== params.stage && current.stageStates[entry].status === 'running',
+        )
+        return {
+          stageStates: recovery.stageStates,
+          ...(otherRunning
+            ? {}
+            : {
+                currentStage: recovery.currentStage,
+                status: recovery.status,
+                errorMessage: recovery.errorMessage,
+              }),
+          ...(!otherRunning || current.executionKey === currentStageKey ? { executionKey: null } : {}),
+        }
       }, { workspaceOwnerId: params.workspaceOwnerId })
       item = mapBatchItemRow(recovered)
-      if (item.executionKey && item.stageStates[params.stage].status === 'running') {
+      if (getStageExecutionKey(item, params.stage) && item.stageStates[params.stage].status === 'running') {
         throw new ApiError('STAGE_ALREADY_RUNNING', { message: '该条目当前环节正在执行，请等待完成。', itemId: item.id })
       }
     }
     executionKey = createWorkflowExecutionKey()
+    startedAtIso = new Date().toISOString()
+    const preserveExistingTaskIds = params.stage === 'video_gen' && Boolean(params.shotIds && params.shotIds.length > 0)
+      ? (item.stageStates[params.stage].taskIds || [])
+      : []
     const expectedRevision = item.revision ?? 0
     const queuedRow = await updateBatchItemForUser({
       itemId: item.id,
@@ -3058,16 +7404,22 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
           [params.stage]: {
             ...item.stageStates[params.stage],
             status: 'running',
-            skillSlug: skill.slug,
-            skillId: skill.id,
-            skillName: skill.name,
-            skillVersion: skill.version,
-            startedAt: new Date().toISOString(),
+            executionKey,
+            skillSlug: skill?.slug || '',
+            skillId: skill?.id ?? null,
+            skillName: skill?.name ?? null,
+            skillVersion: skill?.version ?? 1,
+            startedAt: startedAtIso,
             finishedAt: null,
             attempt: 0,
             qcStatus: undefined,
+            qcReport: undefined,
             modelKey: undefined,
-            taskIds: [],
+            taskIds: preserveExistingTaskIds,
+            historicalTaskIds: Array.from(new Set([
+              ...(item.stageStates[params.stage].historicalTaskIds || []),
+              ...(item.stageStates[params.stage].taskIds || []),
+            ])),
             error: null,
           },
         },
@@ -3076,31 +7428,34 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
     item = mapBatchItemRow(queuedRow)
     try {
       if (params.stage !== 'video_gen') {
-        const submitted = await submitTask({
-          userId: params.workspaceOwnerId,
-          locale: params.locale || 'zh',
-          projectId: run.projectId,
-          type: TASK_TYPE.WORKFLOW_STAGE_RUN,
-          targetType: 'BatchItem',
-          targetId: item.id,
-          payload: {
-            batchRunId: run.id,
-            itemId: item.id,
-            stage: params.stage,
-            executionKey,
-            actorId: params.actorId,
-            skillIdOverride: params.skillIdOverride || null,
-            skillSlugOverride: params.skillSlugOverride || null,
-            stageParamsOverride: params.stageParamsOverride || null,
-            targetStage: params.targetStage || null,
-            personalOwnerId: params.actorId,
+        const submitted = await submitTaskForWorkflowActor({
+          workspaceOwnerId: params.workspaceOwnerId,
+          actorId: params.actorId,
+          submitParams: {
+            locale: params.locale || 'zh',
+            projectId: run.projectId,
+            type: TASK_TYPE.WORKFLOW_STAGE_RUN,
+            targetType: 'BatchItem',
+            targetId: item.id,
+            payload: {
+              batchRunId: run.id,
+              itemId: item.id,
+              stage: params.stage,
+              executionKey,
+              actorId: params.actorId,
+              skillIdOverride: params.skillIdOverride || null,
+              skillSlugOverride: params.skillSlugOverride || null,
+              stageParamsOverride: params.stageParamsOverride || null,
+              targetStage: params.targetStage || null,
+              personalOwnerId: params.actorId,
+            },
+            dedupeKey: `${TASK_TYPE.WORKFLOW_STAGE_RUN}:${item.id}:${executionKey}`,
+            maxAttempts: 1,
           },
-          dedupeKey: `${TASK_TYPE.WORKFLOW_STAGE_RUN}:${item.id}:${executionKey}`,
-          maxAttempts: 1,
         })
         const taskRow = await updateBatchItemWithRetry(item.id, (latest) => {
           const current = mapBatchItemRow(latest)
-          if (current.executionKey !== executionKey) return null
+          if (!matchesStageExecutionKey(current, params.stage, executionKey)) return null
           return { stageStates: { ...current.stageStates, [params.stage]: { ...current.stageStates[params.stage], taskIds: [submitted.taskId] } } }
         }, { workspaceOwnerId: params.workspaceOwnerId })
         item = mapBatchItemRow(taskRow)
@@ -3110,13 +7465,23 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
       const message = error instanceof Error ? error.message : String(error)
       const failedRow = await updateBatchItemWithRetry(item.id, (latest) => {
         const current = mapBatchItemRow(latest)
-        if (current.executionKey !== executionKey) return null
+        if (!matchesStageExecutionKey(current, params.stage, executionKey)) return null
+        const otherRunning = WORKFLOW_STAGES.some(
+          (entry) => entry !== params.stage && current.stageStates[entry].status === 'running',
+        )
         return {
-          currentStage: params.stage,
-          status: 'failed',
-          executionKey: null,
-          errorMessage: message,
-          stageStates: { ...current.stageStates, [params.stage]: { ...current.stageStates[params.stage], status: 'failed', finishedAt: new Date().toISOString(), error: message } },
+          ...(otherRunning ? {} : { currentStage: params.stage, status: 'failed', errorMessage: message }),
+          ...(current.executionKey === executionKey ? { executionKey: null } : {}),
+          stageStates: {
+            ...current.stageStates,
+            [params.stage]: {
+              ...current.stageStates[params.stage],
+              status: 'failed',
+              finishedAt: new Date().toISOString(),
+              error: message,
+              executionKey: null,
+            },
+          },
         }
       }, { workspaceOwnerId: params.workspaceOwnerId })
       const failedItem = mapBatchItemRow(failedRow)
@@ -3131,10 +7496,23 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
     let asyncPending = false
     let taskIds: string[] | undefined
     if (params.stage === 'script_analysis') {
-      stageOutput = await executeStage1ScriptAnalysisCore({ workspaceOwnerId: params.workspaceOwnerId, projectId: run.projectId, modelConfig: run.modelConfig, item, skill, stageParams: mergedStageParams as ScriptAnalysisStageParams, executionMeta })
+      if (!skill) throw new ApiError('INTERNAL_ERROR', { message: '缺少当前阶段 Skill 配置。' })
+      stageOutput = await executeStage1ScriptAnalysisCore({
+        workspaceOwnerId: params.workspaceOwnerId,
+        actorId: params.actorId,
+        projectId: run.projectId,
+        modelConfig: run.modelConfig,
+        item,
+        skill,
+        stageParams: mergedStageParams as ScriptAnalysisStageParams,
+        executionKey,
+        executionMeta,
+      })
     } else if (params.stage === 'script_rewrite') {
+      if (!skill) throw new ApiError('INTERNAL_ERROR', { message: '缺少当前阶段 Skill 配置。' })
       stageOutput = await executeStage2ScriptRewriteCore({ workspaceOwnerId: params.workspaceOwnerId, actorId: params.actorId, projectId: run.projectId, modelConfig: run.modelConfig, item, skill, stageParams: mergedStageParams as ScriptRewriteStageParams, stageModelOverride: stageConfig.modelKey, executionMeta })
     } else if (params.stage === 'asset_extraction') {
+      if (!skill) throw new ApiError('INTERNAL_ERROR', { message: '缺少当前阶段 Skill 配置。' })
       const s3Params = mergedStageParams as AssetExtractionStageParams
       let extracted = await executeStage3AssetExtractLlmCore({ workspaceOwnerId: params.workspaceOwnerId, actorId: params.actorId, projectId: run.projectId, modelConfig: run.modelConfig, item, skill, stageParams: s3Params, stageModelOverride: stageConfig.modelKey, executionMeta })
       const hasPendingImageAssets = extracted.items.some((asset) => asset.status === 'pending')
@@ -3145,13 +7523,14 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
         }
         extracted = s3b.artifact
         taskIds = s3b.taskIds
-        asyncPending = extracted.items.some((asset) => asset.status === 'queued' || asset.status === 'processing' || asset.versions.some((version) => version.status === 'queued' || version.status === 'processing'))
+        asyncPending = extracted.items.some((asset) => asset.status === 'queued' || asset.status === 'processing' || asset.awaitingSourceAsset === true || asset.versions.some((version) => version.status === 'queued' || version.status === 'processing'))
       }
       stageOutput = extracted
     } else if (params.stage === 'storyboard') {
+      if (!skill) throw new ApiError('INTERNAL_ERROR', { message: '缺少当前阶段 Skill 配置。' })
       stageOutput = await executeStage4StoryboardCore({ workspaceOwnerId: params.workspaceOwnerId, actorId: params.actorId, projectId: run.projectId, modelConfig: run.modelConfig, item, skill, stageParams: mergedStageParams as StoryboardStageParams, stageModelOverride: stageConfig.modelKey, executionMeta })
     } else {
-      const result = await executeStage5VideoGenCore({ workspaceOwnerId: params.workspaceOwnerId, actorId: params.actorId, projectId: run.projectId, item, skill, stageConfig, modelConfig: run.modelConfig, stageParams: mergedStageParams as VideoGenStageParams, shotIds: params.shotIds, forceRerun: params.forceRerun, regenerateAll: params.regenerateAll, shotOverrides: params.shotOverrides, locale: params.locale || 'zh' })
+      const result = await executeStage5VideoGenCore({ workspaceOwnerId: params.workspaceOwnerId, actorId: params.actorId, projectId: run.projectId, item, stageConfig, modelConfig: run.modelConfig, stageParams: mergedStageParams as VideoGenStageParams, stageParamsOverride: (params.stageParamsOverride as VideoGenStageParams | null | undefined) ?? null, shotIds: params.shotIds, forceRerun: params.forceRerun, regenerateAll: params.regenerateAll, shotOverrides: params.shotOverrides, locale: params.locale || 'zh' })
       stageOutput = result.output
       taskIds = result.taskIds
       asyncPending = result.asyncPending
@@ -3168,8 +7547,16 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
     let staleStageWrite = false
     const savedRow = await updateBatchItemWithRetry(item.id, (latest) => {
       const current = mapBatchItemRow(latest)
-      if (current.executionKey !== executionKey || current.stageStates[params.stage].status !== 'running') {
+      if (!matchesStageExecutionKey(current, params.stage, executionKey) || current.stageStates[params.stage].status !== 'running') {
         staleStageWrite = true
+        console.warn('[batch-workflow] stage write skipped at commit', {
+          itemId: item.id,
+          stage: params.stage,
+          expectedExecutionKey: executionKey ?? null,
+          currentItemExecutionKey: current.executionKey ?? null,
+          currentStageExecutionKey: current.stageStates[params.stage].executionKey ?? null,
+          currentStageStatus: current.stageStates[params.stage].status,
+        })
         return null
       }
       const transition = applyStageOutcomeToItemState({
@@ -3187,16 +7574,19 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
             shots: nextVideo.shots.map((resultShot) => {
               const latestShot = currentById.get(resultShot.shotId)
               if (!latestShot) return resultShot
-              const resultTakes = resultShot.takes.filter((take) => !latestShot.takes.some((currentTake) => currentTake.takeIndex === take.takeIndex || currentTake.taskId && currentTake.taskId === take.taskId))
+              const resultTakes = resultShot.takes.filter((take) => !latestShot.takes.some((currentTake) => currentTake.takeIndex === take.takeIndex || (currentTake.taskId && currentTake.taskId === take.taskId)))
               const takes = [...latestShot.takes, ...resultTakes]
+              const desiredTake = resultShot.selectedTakeIndex >= 0 ? resultShot.takes[resultShot.selectedTakeIndex] : null
+              const resolvedIndex = desiredTake
+                ? takes.findIndex((take) => take.takeIndex === desiredTake.takeIndex || (desiredTake.taskId && take.taskId === desiredTake.taskId))
+                : -1
+              const fallbackIndex = takes.length > 0
+                ? Math.max(0, Math.min(takes.length - 1, latestShot.selectedTakeIndex))
+                : -1
               return {
                 ...resultShot,
                 takes,
-                selectedTakeIndex: resultTakes.length === 0
-                  ? latestShot.selectedTakeIndex
-                  : resultShot.selectedTakeIndex >= 0
-                    ? takes.length - resultTakes.length + resultShot.selectedTakeIndex
-                    : latestShot.selectedTakeIndex,
+                selectedTakeIndex: resolvedIndex >= 0 ? resolvedIndex : fallbackIndex,
               }
             }),
           }
@@ -3209,14 +7599,40 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
         executionMeta,
         ...(isPastedScriptS1 ? { skipReview: true, nextStageOverride: requestedTargetStage } : {}),
       })
+      const otherRunning = WORKFLOW_STAGES.find(
+        (entry) => entry !== params.stage && transition.stageStates[entry].status === 'running',
+      )
+      const shouldClearItemExecutionKey = !asyncPending && current.executionKey === executionKey
       return {
-        ...(isPastedScriptS1 ? { inputPayload: normalizeBatchItemInputPayload({ ...current.inputPayload, sourceType: 'pasted_script', skipVideoAnalysis: true }) } : {}),
-        currentStage: transition.currentStage,
-        status: transition.status,
-        stageStates: transition.stageStates,
-        stageOutputs: transition.stageOutputs,
-        errorMessage: transition.errorMessage,
-        ...(!asyncPending ? { executionKey: null } : {}),
+        ...(isPastedScriptS1
+          ? {
+              inputPayload: normalizeBatchItemInputPayload({
+                ...current.inputPayload,
+                sourceType: 'pasted_script',
+                skipVideoAnalysis: true,
+                ...(requestedTargetStage === 'asset_extraction' ? { skipScriptRewrite: true } : {}),
+              }),
+            }
+          : {}),
+        currentStage: otherRunning && current.currentStage !== params.stage ? current.currentStage : transition.currentStage,
+        status: otherRunning ? 'running' : transition.status,
+        stageStates: params.stage === 'script_analysis'
+          ? {
+              ...transition.stageStates,
+              script_analysis: {
+                ...transition.stageStates.script_analysis,
+                longVideoProgress: null,
+              },
+            }
+          : transition.stageStates,
+        stageOutputs: params.stage === 'script_analysis'
+          ? {
+              ...transition.stageOutputs,
+              longVideoCheckpoint: null,
+            }
+          : transition.stageOutputs,
+        errorMessage: otherRunning ? current.errorMessage : transition.errorMessage,
+        ...(shouldClearItemExecutionKey ? { executionKey: null } : {}),
       }
     }, { workspaceOwnerId: params.workspaceOwnerId })
     const savedItem = mapBatchItemRow(savedRow)
@@ -3227,37 +7643,44 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
       const latestItem = mapBatchItemRow(await readBatchItemRow(item.id, params.workspaceOwnerId) || savedRow)
       return { item: latestItem, run: (await recomputeBatchRunSummary(run.id)) || run, stage: params.stage, outcome: 'skipped' }
     }
-    if (savedItem.revision === item.revision || (savedItem.executionKey === executionKey && savedItem.stageStates[params.stage].status === 'running' && !asyncPending)) {
+    if (savedItem.revision === item.revision || (matchesStageExecutionKey(savedItem, params.stage, executionKey) && savedItem.stageStates[params.stage].status === 'running' && !asyncPending)) {
       return { item: savedItem, run: (await recomputeBatchRunSummary(run.id)) || run, stage: params.stage, outcome: 'skipped' }
     }
     const outcome = asyncPending ? 'running' : savedItem.stageStates[params.stage].status === 'waiting_review' ? 'waiting_review' : 'completed'
     return { item: savedItem, run: (await recomputeBatchRunSummary(run.id)) || run, stage: params.stage, outcome }
   } catch (error) {
-    const message = error instanceof ApiError && error.code === 'QC_FAILED'
-      ? '质量检查失败'
+    const isQcFailed = error instanceof ApiError && error.code === 'QC_FAILED'
+    const message = isQcFailed
+      ? (error.message && error.message.trim() ? error.message.trim() : '质量检查失败')
       : error instanceof Error ? error.message : String(error)
-    const qc = error instanceof ApiError && error.code === 'QC_FAILED' ? asRecord(error.details || {}).qc : null
+    const rawQc = isQcFailed ? asRecord(error.details || {}).qc : null
+    const qcReport = normalizeWorkflowQcReport(rawQc)
+      || (isQcFailed ? normalizeWorkflowQcReport(executionMeta.qcReport) : null)
     const failedRow = await updateBatchItemWithRetry(item.id, (latest) => {
       const current = mapBatchItemRow(latest)
-      if (current.executionKey !== executionKey || current.stageStates[params.stage].status !== 'running') return null
+      if (!matchesStageExecutionKey(current, params.stage, executionKey) || current.stageStates[params.stage].status !== 'running') return null
+      const otherRunning = WORKFLOW_STAGES.some(
+        (entry) => entry !== params.stage && current.stageStates[entry].status === 'running',
+      )
       return {
-        currentStage: params.stage,
-        status: 'failed',
-        executionKey: null,
-        errorMessage: message,
+        ...(otherRunning ? {} : { currentStage: params.stage, status: 'failed', errorMessage: message }),
+        ...(current.executionKey === executionKey ? { executionKey: null } : {}),
         stageStates: {
           ...current.stageStates,
           [params.stage]: {
             ...current.stageStates[params.stage],
-            skillId: skill.id,
-            skillName: skill.name,
-            skillVersion: skill.version,
+            skillId: skill?.id ?? null,
+            skillName: skill?.name ?? null,
+            skillVersion: skill?.version ?? 1,
             status: 'failed',
+            executionKey: null,
             finishedAt: new Date().toISOString(),
             durationMs: Math.max(1, Date.now() - startedAtMs),
-            ...(qc ? { qcStatus: 'failed' } : {}),
+            ...(isQcFailed || qcReport ? { qcStatus: 'failed' as const } : {}),
+            ...(qcReport ? { qcReport } : {}),
             ...(executionMeta.modelKey ? { modelKey: executionMeta.modelKey } : {}),
             ...(executionMeta.qcReport ? { attempt: executionMeta.qcReport.retryCount + 1 } : {}),
+            ...buildStageCostPatch(current.stageStates[params.stage], executionMeta),
             error: message,
           },
         },
@@ -3301,24 +7724,85 @@ export async function generateBatchItemAssets(params: {
   if (!item) {
     throw new ApiError('NOT_FOUND', { message: '工作流条目不存在。' })
   }
+  if (typeof params.expectedRevision === 'number' && params.expectedRevision !== (item.revision ?? 0)) {
+    throw new ApiError('STALE_REVISION', {
+      message: '工作流条目已被更新，请刷新后重试。',
+      itemId: item.id,
+      expectedRevision: params.expectedRevision,
+    })
+  }
   const s3 = item.stageOutputs.asset_extraction
   if (!s3 || !Array.isArray(s3.items) || s3.items.length === 0) {
     throw new ApiError('INVALID_PARAMS', { message: '请先执行 S3 资产解析提取资产清单，再批量出图。' })
   }
 
-  const result = await submitStage3AssetImageTasks({
-    workspaceOwnerId: params.workspaceOwnerId,
-    actorId: params.actorId,
-    projectId: run.projectId,
-    item,
-    artifact: s3,
-    modelConfig: run.modelConfig,
-    assetItemIds: params.assetItemIds,
-    imageModelKeyOverride: params.imageModelKeyOverride,
-    resolutionOverride: params.resolutionOverride,
-    qualityOverride: params.qualityOverride,
-    locale: params.locale || 'zh',
-  })
+  const targetAssetIds = params.assetItemIds && params.assetItemIds.length > 0
+    ? new Set(params.assetItemIds)
+    : null
+  // BILL-048: Acquire optimistic DB CAS lock BEFORE submitting S3B TOOLBOX_IMAGE tasks to prevent 2x double-billing on concurrent clicks
+  const targetItemsForCas = s3.items.filter((a) =>
+    targetAssetIds ? targetAssetIds.has(a.id) : (a.status === 'pending' || a.status === 'failed'),
+  )
+  if (targetItemsForCas.some((a) => a.status === 'queued' || a.status === 'processing')) {
+    throw new ApiError('STAGE_ALREADY_RUNNING', { message: '目标资产正在出图中，请勿重复提交。' })
+  }
+  const casTargetSet = new Set(targetItemsForCas.map((a) => a.id))
+  if (casTargetSet.size > 0) {
+    await updateBatchItemForUser({
+      itemId: item.id,
+      expectedRevision: params.expectedRevision ?? (item.revision ?? 0),
+      workspaceOwnerId: params.workspaceOwnerId,
+      patch: {
+        status: 'running',
+        stageOutputs: {
+          ...item.stageOutputs,
+          asset_extraction: recomputeAssetsArtifactCounts({
+            ...s3,
+            items: s3.items.map((a) => (casTargetSet.has(a.id) ? { ...a, status: 'queued' as const, errorMessage: null } : a)),
+          }),
+        },
+      },
+    })
+  }
+  let result: Awaited<ReturnType<typeof submitStage3AssetImageTasks>>
+  try {
+    result = await submitStage3AssetImageTasks({
+      workspaceOwnerId: params.workspaceOwnerId,
+      actorId: params.actorId,
+      projectId: run.projectId,
+      item,
+      artifact: s3,
+      modelConfig: run.modelConfig,
+      assetItemIds: params.assetItemIds,
+      imageModelKeyOverride: params.imageModelKeyOverride,
+      resolutionOverride: params.resolutionOverride,
+      qualityOverride: params.qualityOverride,
+      locale: params.locale || 'zh',
+    })
+  } catch (error) {
+    if (casTargetSet.size > 0) {
+      const errMsg = error instanceof Error ? error.message : String(error)
+      await updateBatchItemWithRetry(item.id, (latest) => {
+        const current = mapBatchItemRow(latest)
+        const curS3 = current.stageOutputs.asset_extraction
+        if (!curS3) return null
+        return {
+          stageOutputs: {
+            ...current.stageOutputs,
+            asset_extraction: recomputeAssetsArtifactCounts({
+              ...curS3,
+              items: curS3.items.map((a) => (
+                casTargetSet.has(a.id) && a.status === 'queued' && !a.taskId
+                  ? { ...a, status: 'failed' as const, errorMessage: errMsg }
+                  : a
+              )),
+            }),
+          },
+        }
+      }, { workspaceOwnerId: params.workspaceOwnerId }).catch(() => undefined)
+    }
+    throw error
+  }
 
   if (result.submittedCount === 0 && result.failedCount > 0) {
     const firstErr = result.artifact.items.find((a) => a.errorMessage)?.errorMessage
@@ -3327,7 +7811,7 @@ export async function generateBatchItemAssets(params: {
     })
   }
 
-  const anyActive = result.artifact.items.some((a) => a.status === 'queued' || a.status === 'processing')
+  const anyActive = result.artifact.items.some((a) => a.status === 'queued' || a.status === 'processing' || a.awaitingSourceAsset === true)
 
   const updatedItemRow = await updateBatchItemWithRetry(item.id, (latest) => {
     const current = mapBatchItemRow(latest)
@@ -3335,28 +7819,43 @@ export async function generateBatchItemAssets(params: {
     states.asset_extraction = {
       ...states.asset_extraction,
       status: anyActive ? 'running' : states.asset_extraction.status,
+      ...(anyActive ? { startedAt: new Date().toISOString() } : {}),
       taskIds: Array.from(new Set([...(states.asset_extraction.taskIds || []), ...result.taskIds])),
+      historicalTaskIds: Array.from(new Set([
+        ...(states.asset_extraction.historicalTaskIds || []),
+        ...(states.asset_extraction.taskIds || []),
+        ...result.taskIds,
+      ])),
       error: null,
     }
+    const mergedItems = result.artifact.items.map((resultAsset) => {
+      const currentAsset = current.stageOutputs.asset_extraction?.items.find((asset) => asset.id === resultAsset.id)
+      if (!currentAsset) return resultAsset
+      const wasTargeted = targetAssetIds
+        ? targetAssetIds.has(resultAsset.id)
+        : Boolean(
+            (resultAsset.toolboxAssetId && resultAsset.toolboxAssetId !== currentAsset.toolboxAssetId)
+            || (resultAsset.status === 'failed' && resultAsset.errorMessage !== currentAsset.errorMessage)
+            || Boolean(resultAsset.awaitingSourceAsset) !== Boolean(currentAsset.awaitingSourceAsset),
+          )
+      if (!wasTargeted) return currentAsset
+      if (!resultAsset.toolboxAssetId || resultAsset.toolboxAssetId === currentAsset.toolboxAssetId) {
+        return { ...currentAsset, status: resultAsset.status, awaitingSourceAsset: resultAsset.awaitingSourceAsset ?? false, errorMessage: resultAsset.errorMessage }
+      }
+      const resultVersion = resultAsset.versions.at(-1)
+      if (!resultVersion || currentAsset.versions.some((version) => version.toolboxAssetId === resultVersion.toolboxAssetId)) return currentAsset
+      const versions = [...currentAsset.versions, resultVersion]
+      return { ...currentAsset, status: resultAsset.status, awaitingSourceAsset: false, toolboxAssetId: resultAsset.toolboxAssetId, taskId: resultAsset.taskId, errorMessage: resultAsset.errorMessage, versions, selectedVersionIndex: versions.length - 1 }
+    })
     return {
       status: anyActive ? 'running' : current.status,
       stageStates: states,
       stageOutputs: {
         ...current.stageOutputs,
-        asset_extraction: {
-          ...result.artifact,
-          items: result.artifact.items.map((resultAsset) => {
-            const currentAsset = current.stageOutputs.asset_extraction?.items.find((asset) => asset.id === resultAsset.id)
-            if (!currentAsset) return resultAsset
-            if (!resultAsset.toolboxAssetId || resultAsset.toolboxAssetId === currentAsset.toolboxAssetId) {
-              return { ...currentAsset, imagePrompt: resultAsset.imagePrompt, status: resultAsset.status, errorMessage: resultAsset.errorMessage }
-            }
-            const resultVersion = resultAsset.versions.at(-1)
-            if (!resultVersion || currentAsset.versions.some((version) => version.toolboxAssetId === resultVersion.toolboxAssetId)) return currentAsset
-            const versions = [...currentAsset.versions, resultVersion]
-            return { ...currentAsset, imagePrompt: resultAsset.imagePrompt, status: resultAsset.status, toolboxAssetId: resultAsset.toolboxAssetId, taskId: resultAsset.taskId, errorMessage: resultAsset.errorMessage, versions, selectedVersionIndex: versions.length - 1 }
-          }),
-        },
+        asset_extraction: recomputeAssetsArtifactCounts({
+          ...(current.stageOutputs.asset_extraction || result.artifact),
+          items: mergedItems,
+        }),
       },
     }
   }, { workspaceOwnerId: params.workspaceOwnerId })
@@ -3365,6 +7864,266 @@ export async function generateBatchItemAssets(params: {
   return {
     item: mapBatchItemRow(updatedItemRow),
     run: updatedRun,
+    submittedCount: result.submittedCount,
+    failedCount: result.failedCount,
+    taskIds: result.taskIds,
+  }
+}
+
+function resolveAssetReferenceImageSource(asset: WorkflowAssetItem): string | null {
+  const direct = cleanText(asset.storageKey) || cleanText(asset.imageUrl)
+  if (direct) return direct
+  const selected =
+    asset.selectedVersionIndex >= 0 && asset.selectedVersionIndex < (asset.versions || []).length
+      ? asset.versions[asset.selectedVersionIndex]
+      : null
+  const fromSelected = selected && (selected.status === 'ready' || selected.status === 'reused')
+    ? (cleanText(selected.storageKey) || cleanText(selected.imageUrl))
+    : ''
+  if (fromSelected) return fromSelected
+  const fallbackReady = [...(asset.versions || [])].reverse().find(
+    (v) => (v.status === 'ready' || v.status === 'reused') && (cleanText(v.storageKey) || cleanText(v.imageUrl)),
+  )
+  return fallbackReady ? (cleanText(fallbackReady.storageKey) || cleanText(fallbackReady.imageUrl)) : null
+}
+
+/**
+ * Pure helper to construct a sibling reverse-angle `location` asset derived from an existing
+ * ready location asset. Preserves source aspect ratio and anchors image-to-image generation
+ * onto the source scene's image with the reverse-angle architectural continuity prompt.
+ */
+export function buildReverseAngleLocationAsset(params: {
+  sourceAsset: WorkflowAssetItem
+  existingItems: readonly WorkflowAssetItem[]
+  promptOverride?: string | null
+  idOverride?: string
+}): WorkflowAssetItem {
+  if (params.sourceAsset.kind !== 'location') {
+    throw new ApiError('INVALID_PARAMS', { message: '仅支持对「场景」类型的视觉资产生成反打视角图。' })
+  }
+  const refImage = resolveAssetReferenceImageSource(params.sourceAsset)
+  if (!refImage) {
+    throw new ApiError('INVALID_PARAMS', { message: '请先生成或绑定该场景的参考图，再基于原图生成反打视角。' })
+  }
+
+  const baseName = cleanText(params.sourceAsset.name).replace(/反打\d*$/, '') || cleanText(params.sourceAsset.name) || '场景'
+  const usedNames = new Set(params.existingItems.map((entry) => cleanText(entry.name)))
+  let candidateName = `${baseName}反打`
+  let suffix = 2
+  while (usedNames.has(candidateName)) {
+    candidateName = `${baseName}反打${suffix}`
+    suffix += 1
+  }
+
+  const usedIds = new Set(params.existingItems.map((entry) => entry.id))
+  let id = params.idOverride || `loc_rev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+  while (usedIds.has(id)) {
+    id = `loc_rev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  }
+
+  const prompt = clampImagePrompt(
+    cleanText(params.promptOverride) || LOCATION_REVERSE_ANGLE_PROMPT,
+    ASSET_IMAGE_PROMPT_MAX_CHARS,
+  )
+
+  return {
+    id,
+    kind: 'location',
+    name: candidateName,
+    aliases: [],
+    roleOrUsage: `反打视角 · 参考「${params.sourceAsset.name}」`,
+    description: `${params.sourceAsset.name}反打视角（基于原场景图反方向建立三维空间透视，保持整体风格、材质、光影与空间连续性一致）`,
+    imagePrompt: prompt,
+    aspectRatio: params.sourceAsset.aspectRatio,
+    aspectRatioCustomized: true,
+    sourceAssetId: params.sourceAsset.id,
+    referenceImageUrl: refImage,
+    status: 'pending',
+    materialId: null,
+    imageUrl: null,
+    storageKey: null,
+    toolboxAssetId: null,
+    taskId: null,
+    errorMessage: null,
+    versions: [],
+    selectedVersionIndex: -1,
+  }
+}
+
+/**
+ * S3B: Generate a reverse-angle location asset image derived from an existing ready location card.
+ * Creates a sibling `location` asset immediately after the source card and submits a `TOOLBOX_IMAGE`
+ * image-to-image task anchored on the original scene's image.
+ */
+export async function generateBatchItemReverseAngleAsset(params: {
+  workspaceOwnerId: string
+  actorId: string
+  batchRunId: string
+  itemId: string
+  sourceAssetItemId: string
+  promptOverride?: string | null
+  imageModelKeyOverride?: string | null
+  resolutionOverride?: string | null
+  qualityOverride?: ImageQualityLevel | null
+  expectedRevision?: number
+  locale?: 'zh' | 'en'
+}): Promise<{
+  item: BatchItemDTO
+  run: BatchRunDTO
+  createdAsset: WorkflowAssetItem
+  submittedCount: number
+  failedCount: number
+  taskIds: string[]
+}> {
+  const runRow = await prisma.batchRun.findFirst({
+    where: { id: params.batchRunId, userId: params.workspaceOwnerId },
+    include: { items: { orderBy: { index: 'asc' } } },
+  })
+  if (!runRow) {
+    throw new ApiError('NOT_FOUND', { message: '工作流批次不存在或无权操作。' })
+  }
+  const run = mapBatchRunRow(runRow)
+  const item = (run.items || []).find((row) => row.id === params.itemId)
+  if (!item) {
+    throw new ApiError('NOT_FOUND', { message: '工作流条目不存在。' })
+  }
+  if (typeof params.expectedRevision === 'number' && params.expectedRevision !== (item.revision ?? 0)) {
+    throw new ApiError('STALE_REVISION', {
+      message: '工作流条目已被更新，请刷新后重试。',
+      itemId: item.id,
+      expectedRevision: params.expectedRevision,
+    })
+  }
+  const s3 = item.stageOutputs.asset_extraction
+  if (!s3 || !Array.isArray(s3.items) || s3.items.length === 0) {
+    throw new ApiError('INVALID_PARAMS', { message: '请先执行 S3 资产解析并生成场景图，再生成反打视角。' })
+  }
+  const sourceIndex = s3.items.findIndex((asset) => asset.id === params.sourceAssetItemId)
+  if (sourceIndex === -1) {
+    throw new ApiError('NOT_FOUND', { message: `未找到原场景资产：${params.sourceAssetItemId}` })
+  }
+  const sourceAsset = s3.items[sourceIndex]
+  const newAsset = buildReverseAngleLocationAsset({
+    sourceAsset,
+    existingItems: s3.items,
+    promptOverride: params.promptOverride,
+  })
+
+  const itemsWithDraft = [
+    ...s3.items.slice(0, sourceIndex + 1),
+    { ...newAsset, status: 'queued' as const },
+    ...s3.items.slice(sourceIndex + 1),
+  ]
+  const draftArtifact = recomputeAssetsArtifactCounts({ ...s3, items: itemsWithDraft })
+
+  // BILL-048: Persist queued placeholder via CAS BEFORE submitting TOOLBOX_IMAGE so double clicks get STALE_REVISION
+  await updateBatchItemForUser({
+    itemId: item.id,
+    expectedRevision: params.expectedRevision ?? (item.revision ?? 0),
+    workspaceOwnerId: params.workspaceOwnerId,
+    patch: {
+      status: 'running',
+      stageOutputs: {
+        ...item.stageOutputs,
+        asset_extraction: draftArtifact,
+      },
+    },
+  })
+
+  let result: Awaited<ReturnType<typeof submitStage3AssetImageTasks>>
+  try {
+    result = await submitStage3AssetImageTasks({
+      workspaceOwnerId: params.workspaceOwnerId,
+      actorId: params.actorId,
+      projectId: run.projectId,
+      item,
+      artifact: { ...s3, items: [...s3.items.slice(0, sourceIndex + 1), newAsset, ...s3.items.slice(sourceIndex + 1)] },
+      modelConfig: run.modelConfig,
+      assetItemIds: [newAsset.id],
+      imageModelKeyOverride: params.imageModelKeyOverride,
+      resolutionOverride: params.resolutionOverride,
+      qualityOverride: params.qualityOverride,
+      locale: params.locale || 'zh',
+    })
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error)
+    await updateBatchItemWithRetry(item.id, (latest) => {
+      const current = mapBatchItemRow(latest)
+      const curS3 = current.stageOutputs.asset_extraction
+      if (!curS3) return null
+      return {
+        stageOutputs: {
+          ...current.stageOutputs,
+          asset_extraction: recomputeAssetsArtifactCounts({
+            ...curS3,
+            items: curS3.items.map((a) => (
+              a.id === newAsset.id && a.status === 'queued' && !a.taskId
+                ? { ...a, status: 'failed' as const, errorMessage: errMsg }
+                : a
+            )),
+          }),
+        },
+      }
+    }, { workspaceOwnerId: params.workspaceOwnerId }).catch(() => undefined)
+    throw error
+  }
+
+  const submittedAsset = result.artifact.items.find((asset) => asset.id === newAsset.id) || newAsset
+  if (result.submittedCount === 0 && result.failedCount > 0) {
+    throw new ApiError('EXTERNAL_ERROR', {
+      message: `场景反打图提交失败：${submittedAsset.errorMessage || '请检查图片模型配置与算力余额'}`,
+    })
+  }
+
+  const anyActive = submittedAsset.status === 'queued' || submittedAsset.status === 'processing'
+  const updatedItemRow = await updateBatchItemWithRetry(item.id, (latest) => {
+    const current = mapBatchItemRow(latest)
+    const currentS3 = current.stageOutputs.asset_extraction || s3
+    const currentItems = currentS3.items || []
+    const states = markDownstreamStagesStale(
+      current.stageStates,
+      'asset_extraction',
+      `S3 已新增场景反打图「${submittedAsset.name}」，建议检查下游分镜与视频`,
+    )
+    states.asset_extraction = {
+      ...states.asset_extraction,
+      status: anyActive ? 'running' : states.asset_extraction.status,
+      ...(anyActive ? { startedAt: new Date().toISOString() } : {}),
+      taskIds: Array.from(new Set([...(states.asset_extraction.taskIds || []), ...result.taskIds])),
+      historicalTaskIds: Array.from(new Set([
+        ...(states.asset_extraction.historicalTaskIds || []),
+        ...(states.asset_extraction.taskIds || []),
+        ...result.taskIds,
+      ])),
+      error: null,
+    }
+    let nextItems: WorkflowAssetItem[]
+    if (currentItems.some((entry) => entry.id === submittedAsset.id)) {
+      nextItems = currentItems.map((entry) => (entry.id === submittedAsset.id ? submittedAsset : entry))
+    } else {
+      const insertAfter = currentItems.findIndex((entry) => entry.id === sourceAsset.id)
+      nextItems = insertAfter >= 0
+        ? [...currentItems.slice(0, insertAfter + 1), submittedAsset, ...currentItems.slice(insertAfter + 1)]
+        : [...currentItems, submittedAsset]
+    }
+    return {
+      status: anyActive ? 'running' : current.status,
+      stageStates: states,
+      stageOutputs: {
+        ...current.stageOutputs,
+        asset_extraction: recomputeAssetsArtifactCounts({
+          ...currentS3,
+          items: nextItems,
+        }),
+      },
+    }
+  }, { workspaceOwnerId: params.workspaceOwnerId })
+
+  const updatedRun = (await recomputeBatchRunSummary(run.id)) || run
+  return {
+    item: mapBatchItemRow(updatedItemRow),
+    run: updatedRun,
+    createdAsset: submittedAsset,
     submittedCount: result.submittedCount,
     failedCount: result.failedCount,
     taskIds: result.taskIds,
@@ -3612,6 +8371,7 @@ export async function generateBatchItemVideos(params: {
   regenerateAll?: boolean
   expectedRevision?: number
   shotOverrides?: Record<string, VideoGenShotOverride>
+  stageParamsOverride?: VideoGenStageParams | null
   locale?: 'zh' | 'en'
 }) {
   return await runBatchItemStage({
@@ -3624,27 +8384,105 @@ export async function generateBatchItemVideos(params: {
     forceRerun: params.regenerateAll === true || params.forceRerun,
     regenerateAll: params.regenerateAll,
     shotOverrides: params.shotOverrides,
+    stageParamsOverride: params.stageParamsOverride ?? null,
     expectedRevision: params.expectedRevision,
     locale: params.locale,
   })
 }
 
+export function syncVideoGenArtifactWithStoryboard(params: {
+  existingVideoGen: VideoGenArtifact
+  storyboard: StoryboardArtifact
+  previousStoryboard?: StoryboardArtifact | null
+  syncPromptMetadataOnReadyShots?: boolean
+}): VideoGenArtifact {
+  const prevShotById = new Map((params.previousStoryboard?.shots || []).map((s) => [s.shotId, s]))
+  const existingS5ById = new Map(params.existingVideoGen.shots.map((entry) => [entry.shotId, entry]))
+  const syncedShots: VideoGenShotEntry[] = params.storyboard.shots.map((sbShot, idx) => {
+    const existingShot = existingS5ById.get(sbShot.shotId)
+    if (!existingShot) {
+      return {
+        shotId: sbShot.shotId,
+        shotIndex: sbShot.shotIndex || idx + 1,
+        title: sbShot.title,
+        durationSec: sbShot.durationSec,
+        prompt: sbShot.videoPrompt,
+        referencedAssetIds: [...(sbShot.referencedAssetIds || [])],
+        takes: [],
+        selectedTakeIndex: -1,
+      }
+    }
+    const takes = Array.isArray(existingShot.takes) ? existingShot.takes : []
+    const hasGeneratedOrActiveTake = takes.some(
+      (take) => take.status === 'ready' || take.status === 'queued' || take.status === 'processing',
+    )
+    if (!hasGeneratedOrActiveTake) {
+      return {
+        ...existingShot,
+        shotIndex: sbShot.shotIndex || idx + 1,
+        title: sbShot.title,
+        durationSec: sbShot.durationSec,
+        prompt: sbShot.videoPrompt,
+        referencedAssetIds: [...(sbShot.referencedAssetIds || [])],
+        takes,
+      }
+    }
+    const prevS4Shot = prevShotById.get(sbShot.shotId)
+    const titleEditedInS4 = Boolean(prevS4Shot && prevS4Shot.title !== sbShot.title)
+    const titleMatchesPrevS4 = Boolean(prevS4Shot && existingShot.title === prevS4Shot.title)
+    if (params.syncPromptMetadataOnReadyShots) {
+      return {
+        ...existingShot,
+        shotIndex: sbShot.shotIndex || idx + 1,
+        title: sbShot.title || existingShot.title,
+        durationSec: sbShot.durationSec,
+        prompt: sbShot.videoPrompt,
+        referencedAssetIds: [...(sbShot.referencedAssetIds || [])],
+        takes,
+        selectedTakeIndex: existingShot.selectedTakeIndex,
+      }
+    }
+    return {
+      ...existingShot,
+      shotIndex: sbShot.shotIndex || idx + 1,
+      ...(titleEditedInS4 || titleMatchesPrevS4 || !existingShot.title ? { title: sbShot.title } : {}),
+      takes,
+      selectedTakeIndex: existingShot.selectedTakeIndex,
+    }
+  })
+  return recomputeVideoGenArtifactCounts({
+    ...params.existingVideoGen,
+    shots: syncedShots,
+  })
+}
+
 export async function reviewBatchItemStage(params: {
   workspaceOwnerId: string
+  actorId?: string
   batchRunId: string
   itemId: string
   stage: WorkflowStage
-  action: 'approve' | 'reject' | 'save_draft'
+  action: 'approve' | 'reject' | 'save_draft' | 'skip'
   editedOutput?: Record<string, unknown> | null
   reviewNote?: string | null
   clearStale?: boolean
+  syncFromStoryboard?: boolean
+  skipScriptRewrite?: boolean
   expectedRevision?: number
 }): Promise<{ item: BatchItemDTO; run: BatchRunDTO }> {
   if (!isWorkflowStage(params.stage)) {
     throw new ApiError('INVALID_PARAMS', { message: `无效的审核阶段：${String(params.stage)}` })
   }
-  if (params.action !== 'approve' && params.action !== 'reject' && params.action !== 'save_draft') {
-    throw new ApiError('INVALID_PARAMS', { message: '审核动作仅支持 approve、reject 或 save_draft。' })
+  if (
+    params.action !== 'approve'
+    && params.action !== 'reject'
+    && params.action !== 'save_draft'
+    && params.action !== 'skip'
+  ) {
+    throw new ApiError('INVALID_PARAMS', { message: '审核动作仅支持 approve、reject、save_draft 或 skip。' })
+  }
+  if (params.action === 'skip' && params.stage !== 'script_rewrite') {
+    throw new ApiError('INVALID_PARAMS', { message: '当前仅支持跳过「剧本改编（S2）」环节。' })
   }
 
   const runRow = await prisma.batchRun.findFirst({
@@ -3659,18 +8497,198 @@ export async function reviewBatchItemStage(params: {
   if (!item) {
     throw new ApiError('NOT_FOUND', { message: '工作流条目不存在。' })
   }
+  if (params.action === 'skip') {
+    const hasUpstream = Boolean(item.stageOutputs.script_analysis || cleanText(item.inputPayload.pastedScript))
+    if (!hasUpstream) {
+      throw new ApiError('INVALID_PARAMS', { message: '请先导入或解析原剧本，再跳过改编进入配图。' })
+    }
+  }
 
-  // Re-clamp S3 imagePrompts <= 900 chars if editedOutput is saving S3 assets
+  // ADM-025: Strictly whitelist user-editable fields on S3 asset_extraction review
+  // so clients cannot forge toolboxAssetId, taskId, storageKey, referenceImageUrl, materialId, or versions.
   let normalizedEditedOutput = params.editedOutput ?? null
   if (params.stage === 'asset_extraction' && normalizedEditedOutput && Array.isArray(normalizedEditedOutput.items)) {
-    const rawItems = normalizedEditedOutput.items as WorkflowAssetItem[]
-    const clampedItems = rawItems.map((asset) => ({
-      ...asset,
-      imagePrompt: clampImagePrompt(cleanText(asset.imagePrompt, asset.description || asset.name), ASSET_IMAGE_PROMPT_MAX_CHARS),
-    }))
+    const clampStr = (value: unknown, maxLen: number): string => cleanText(value).slice(0, maxLen)
+    const parseAspectRatio = (value: unknown): Exclude<ImageAspectRatio, 'auto'> | undefined => {
+      const cleaned = cleanText(value)
+      return cleaned === '9:16'
+        || cleaned === '16:9'
+        || cleaned === '3:4'
+        || cleaned === '4:3'
+        || cleaned === '1:1'
+        || cleaned === '21:9'
+        || cleaned === '3:2'
+        || cleaned === '2:3'
+        ? cleaned
+        : undefined
+    }
+    const configuredImageAspectRatio = normalizeImageAspectRatio(
+      run.modelConfig.imageAspectRatio,
+      DEFAULT_WORKFLOW_MODEL_CONFIG.imageAspectRatio,
+    )
+    const fallbackAspectRatioForKind = (
+      assetKind: 'character' | 'location' | 'prop',
+    ): Exclude<ImageAspectRatio, 'auto'> => {
+      if (configuredImageAspectRatio !== 'auto') return configuredImageAspectRatio
+      if (assetKind === 'character') return '3:4'
+      if (assetKind === 'prop') return '1:1'
+      return run.modelConfig.videoAspectRatio && run.modelConfig.videoAspectRatio !== 'adaptive'
+        ? run.modelConfig.videoAspectRatio
+        : '16:9'
+    }
+    const parseKind = (value: unknown): WorkflowAssetKind | null => {
+      const cleaned = clampStr(value, 24).toLowerCase()
+      return cleaned === 'character' || cleaned === 'location' || cleaned === 'prop' ? cleaned : null
+    }
+    const existingArtifact = item.stageOutputs.asset_extraction
+    const existingById = new Map((existingArtifact?.items || []).map((a) => [a.id, a]))
+    const rawItems = normalizedEditedOutput.items as Array<Record<string, unknown>>
+    const sanitizedItems: WorkflowAssetItem[] = []
+    const requestedSourceIds: Array<string | null> = []
+    const existingSnapshots: Array<WorkflowAssetItem | null> = []
+    const explicitClearAwaiting: boolean[] = []
+    const seenIds = new Set<string>()
+    for (let idx = 0; idx < rawItems.length; idx += 1) {
+      const raw = asRecord(rawItems[idx])
+      const rawId = clampStr(raw.id, 128)
+      const existing = rawId ? existingById.get(rawId) : undefined
+      const rawAliases = Array.isArray(raw.aliases)
+        ? Array.from(new Set(raw.aliases.map((v) => clampStr(v, 64)).filter(Boolean))).slice(0, 12)
+        : undefined
+      const rawAspectRatio = parseAspectRatio(raw.aspectRatio)
+      const parsedKind = parseKind(raw.kind)
+      const hasSourceField = Object.prototype.hasOwnProperty.call(raw, 'sourceAssetId')
+      const requestedSourceRaw = hasSourceField ? clampStr(raw.sourceAssetId, 128) : undefined
+      if (existing) {
+        if (seenIds.has(existing.id)) continue
+        seenIds.add(existing.id)
+        const nextKind = parsedKind ?? existing.kind
+        const nextName = clampStr(raw.name, 120) || existing.name
+        const nextDesc = clampStr(raw.description, 2000) || existing.description
+        const isCharacter = nextKind === 'character'
+        const voiceFields = isCharacter
+          ? (raw.voiceProfile !== undefined ? { voiceProfile: clampStr(raw.voiceProfile, 500) || undefined } : {})
+          : {
+              voiceProfile: undefined,
+              voiceMaterialId: null,
+              voiceMaterialTitle: null,
+              voiceMaterialUrl: null,
+            }
+        sanitizedItems.push({
+          ...existing,
+          kind: nextKind,
+          name: nextName,
+          ...(rawAliases !== undefined ? { aliases: rawAliases } : {}),
+          roleOrUsage: clampStr(raw.roleOrUsage, 300) || existing.roleOrUsage,
+          description: nextDesc,
+          ...voiceFields,
+          imagePrompt: clampImagePrompt(cleanText(raw.imagePrompt, nextDesc || nextName), ASSET_IMAGE_PROMPT_MAX_CHARS),
+          ...(rawAspectRatio ? { aspectRatio: rawAspectRatio } : {}),
+          ...(typeof raw.aspectRatioCustomized === 'boolean' ? { aspectRatioCustomized: raw.aspectRatioCustomized } : {}),
+          sourceAssetId: null,
+        })
+        requestedSourceIds.push(
+          hasSourceField
+            ? (requestedSourceRaw || null)
+            : (cleanText(existing.sourceAssetId) || null),
+        )
+        existingSnapshots.push(existing)
+        explicitClearAwaiting.push(raw.awaitingSourceAsset === false)
+      } else {
+        const kind: WorkflowAssetItem['kind'] = parsedKind ?? 'prop'
+        const nextName = clampStr(raw.name, 120)
+        if (!nextName) continue
+        let id = rawId || `manual_${kind}_${Date.now()}_${idx}`
+        let suffix = 2
+        while (seenIds.has(id)) {
+          id = `${rawId || `manual_${kind}_${Date.now()}_${idx}`}_${suffix}`
+          suffix += 1
+        }
+        seenIds.add(id)
+        const nextDesc = clampStr(raw.description, 2000)
+        const voiceProfile = kind === 'character' ? clampStr(raw.voiceProfile, 500) : ''
+        sanitizedItems.push({
+          id,
+          kind,
+          name: nextName,
+          aliases: rawAliases || [],
+          roleOrUsage: clampStr(raw.roleOrUsage, 300),
+          description: nextDesc,
+          ...(voiceProfile ? { voiceProfile } : {}),
+          imagePrompt: clampImagePrompt(cleanText(raw.imagePrompt, nextDesc || nextName), ASSET_IMAGE_PROMPT_MAX_CHARS),
+          aspectRatio: rawAspectRatio || fallbackAspectRatioForKind(kind),
+          ...(typeof raw.aspectRatioCustomized === 'boolean' ? { aspectRatioCustomized: raw.aspectRatioCustomized } : {}),
+          status: 'pending',
+          materialId: null,
+          imageUrl: null,
+          storageKey: null,
+          toolboxAssetId: null,
+          taskId: null,
+          errorMessage: null,
+          versions: [],
+          selectedVersionIndex: -1,
+          sourceAssetId: null,
+          referenceImageUrl: null,
+          awaitingSourceAsset: false,
+          voiceMaterialId: null,
+          voiceMaterialTitle: null,
+          voiceMaterialUrl: null,
+        })
+        requestedSourceIds.push(requestedSourceRaw || null)
+        existingSnapshots.push(null)
+        explicitClearAwaiting.push(true)
+      }
+    }
+
+    // Validate sanitized sourceAssetId links: parent must exist in sanitizedItems,
+    // match kind, never self-reference, and never form cycles; keep awaitingSourceAsset coherent.
+    const sanitizedById = new Map(sanitizedItems.map((asset) => [asset.id, asset]))
+    for (let idx = 0; idx < sanitizedItems.length; idx += 1) {
+      const target = sanitizedItems[idx]
+      const candidateSourceId = requestedSourceIds[idx]
+      const existing = existingSnapshots[idx]
+      const prevSourceId = existing ? (cleanText(existing.sourceAssetId) || null) : null
+      let validParent: WorkflowAssetItem | undefined
+      if (candidateSourceId && candidateSourceId !== target.id) {
+        const parentItem = sanitizedById.get(candidateSourceId)
+        if (parentItem && parentItem.kind === target.kind) {
+          let cursor: WorkflowAssetItem | undefined = parentItem
+          let hasCycle = false
+          const visited = new Set<string>([target.id])
+          while (cursor) {
+            if (visited.has(cursor.id)) {
+              hasCycle = true
+              break
+            }
+            visited.add(cursor.id)
+            cursor = cursor.sourceAssetId ? sanitizedById.get(cursor.sourceAssetId) : undefined
+          }
+          if (!hasCycle) {
+            validParent = parentItem
+          }
+        }
+      }
+      target.sourceAssetId = validParent ? validParent.id : null
+      if (!target.sourceAssetId || !validParent || explicitClearAwaiting[idx] || !existing) {
+        target.awaitingSourceAsset = false
+      } else if (target.sourceAssetId !== prevSourceId) {
+        target.awaitingSourceAsset = Boolean(existing.awaitingSourceAsset && isAssetInFlight(validParent))
+      } else {
+        target.awaitingSourceAsset = Boolean(existing.awaitingSourceAsset)
+      }
+    }
+
+    const editedRec = asRecord(normalizedEditedOutput)
     normalizedEditedOutput = recomputeAssetsArtifactCounts({
-      ...(normalizedEditedOutput as unknown as AssetsArtifact),
-      items: clampedItems,
+      styleBible: clampStr(editedRec.styleBible, 4000) || existingArtifact?.styleBible || '',
+      colorPalette: clampStr(editedRec.colorPalette, 1000) || existingArtifact?.colorPalette || '',
+      lightingDirection: clampStr(editedRec.lightingDirection, 1000) || existingArtifact?.lightingDirection || '',
+      items: sanitizedItems,
+      totalCount: sanitizedItems.length,
+      readyCount: 0,
+      pendingCount: sanitizedItems.length,
+      failedCount: 0,
+      ...(existingArtifact?.qc ? { qc: existingArtifact.qc } : {}),
     }) as unknown as Record<string, unknown>
   }
 
@@ -3679,29 +8697,80 @@ export async function reviewBatchItemStage(params: {
     const s3Items = item.stageOutputs.asset_extraction?.items || []
     const s3ById = new Map(s3Items.map((a) => [a.id, a]))
     let allowedDurations: number[] = []
-    let supportsFirstLastFrame = false
-    const videoResolved = await resolveValidatedModelForStage({
-      workspaceOwnerId: params.workspaceOwnerId,
-      actorId: params.workspaceOwnerId,
-      requestedModelKey: run.modelConfig.videoModelKey,
-      type: 'video',
-    }).catch((error) => { throw modelUnavailableError(run.modelConfig.videoModelKey, error) })
-    const videoCaps = resolveVideoCapabilitiesSummary(videoResolved.actualModelKey)
-    allowedDurations = videoCaps.durationRange.allowed
-    supportsFirstLastFrame = videoCaps.supportsFirstLastFrame
+    let allowedDurationRange: { min: number; max: number } | undefined
+    let supportsFirstLastFrame = Boolean((normalizedEditedOutput as { supportsFirstLastFrame?: boolean }).supportsFirstLastFrame)
+    let supportsFirstFrame = (normalizedEditedOutput as { supportsFirstFrame?: boolean }).supportsFirstFrame !== false
+    let resolvedVideoModelKey = cleanText((normalizedEditedOutput as { videoModelKey?: string }).videoModelKey) || run.modelConfig.videoModelKey
+    const storyboardStageConfig = run.templateSnapshot.stages.find((stg) => stg.stage === 'storyboard')
+    const mergedStoryboardParams: StoryboardStageParams = {
+      ...(asRecord(storyboardStageConfig?.options) as StoryboardStageParams),
+      ...(asRecord(run.templateSnapshot.stageParams?.storyboard) as StoryboardStageParams),
+    }
+    try {
+      const videoViewer: ModelViewerContext = {
+        userId: params.actorId || params.workspaceOwnerId,
+        actorId: params.actorId || params.workspaceOwnerId,
+        workspaceOwnerId: params.workspaceOwnerId,
+      }
+      const videoResolved = await resolveValidatedModelForStage({
+        workspaceOwnerId: params.workspaceOwnerId,
+        actorId: params.actorId || params.workspaceOwnerId,
+        requestedModelKey: run.modelConfig.videoModelKey,
+        type: 'video',
+      })
+      const effectiveRuntimeVideoKey = resolveEffectiveRuntimeVideoModelKey(videoResolved, videoViewer)
+      const videoCaps = resolveVideoCapabilitiesSummary(effectiveRuntimeVideoKey)
+      const effectiveMaxDur = resolveEffectiveStage4MaxShotDuration(videoCaps, mergedStoryboardParams)
+      const cappedAllowed = videoCaps.durationRange.allowed.filter((d) => d <= effectiveMaxDur)
+      allowedDurations = cappedAllowed.length > 0 ? cappedAllowed : [effectiveMaxDur]
+      allowedDurationRange = { min: videoCaps.durationRange.min, max: effectiveMaxDur }
+      supportsFirstLastFrame = videoCaps.supportsFirstLastFrame
+      supportsFirstFrame = videoCaps.supportsFirstFrame
+      resolvedVideoModelKey = videoResolved.modelKey
+    } catch (error) {
+      if (params.action !== 'save_draft') {
+        throw modelUnavailableError(run.modelConfig.videoModelKey, error)
+      }
+      const existingRange = (normalizedEditedOutput as { allowedDurationRange?: { min?: number; max?: number } }).allowedDurationRange
+        || item.stageOutputs.storyboard?.allowedDurationRange
+      const minDur = typeof existingRange?.min === 'number' && existingRange.min > 0 ? Math.floor(existingRange.min) : 4
+      const maxDur = typeof existingRange?.max === 'number' && existingRange.max >= minDur
+        ? Math.floor(existingRange.max)
+        : Math.max(minDur, DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC)
+      const configuredCap = mergedStoryboardParams.maxShotDurationSec
+      const effectiveFallbackMax =
+        typeof configuredCap === 'number' && Number.isFinite(configuredCap) && configuredCap > 0
+          ? Math.min(maxDur, Math.max(minDur, Math.round(configuredCap)))
+          : maxDur
+      allowedDurations = Array.from({ length: effectiveFallbackMax - minDur + 1 }, (_, i) => minDur + i)
+      allowedDurationRange = { min: minDur, max: effectiveFallbackMax }
+    }
     const rawShots = normalizedEditedOutput.shots as StoryboardShotItem[]
     normalizedEditedOutput = {
       ...normalizedEditedOutput,
-      videoModelKey: videoResolved.modelKey,
+      videoModelKey: resolvedVideoModelKey,
       supportsFirstLastFrame,
-      shots: rawShots.map((shot) => {
-        const explicitIds = cleanStringArray(shot.referencedAssetIds).filter((id) => s3ById.has(id))
-        const mentioned = reconcileShotAssetMentions(cleanText(shot.videoPrompt), s3Items)
+      ...(allowedDurationRange ? { allowedDurationRange } : {}),
+      shots: rawShots.map((shot, idx) => {
+        const dialogueSanitized = stripAssetMentionsInDialogue(cleanText(shot.videoPrompt), s3Items)
+        const mentioned = reconcileShotAssetMentions(dialogueSanitized.videoPrompt, s3Items)
+        const dialogueOnlyIds = new Set(
+          dialogueSanitized.strippedAssetIds.filter((id) => !mentioned.referencedAssetIds.includes(id)),
+        )
+        const explicitIds = cleanStringArray(shot.referencedAssetIds).filter(
+          (id) => s3ById.has(id) && !dialogueOnlyIds.has(id),
+        )
         const referencedAssetIds = Array.from(new Set([...explicitIds, ...mentioned.referencedAssetIds]))
         return {
           ...shot,
+          shotIndex: idx + 1,
+          videoPrompt: dialogueSanitized.videoPrompt,
           durationSec: pickClosestAllowedDuration(shot.durationSec, allowedDurations),
-          inputMode: shot.inputMode === 'firstlastframe' && !supportsFirstLastFrame ? 'text' : shot.inputMode,
+          inputMode:
+            (shot.inputMode === 'firstlastframe' && !supportsFirstLastFrame)
+            || (shot.inputMode === 'image' && !supportsFirstFrame)
+              ? 'text'
+              : shot.inputMode,
           referencedAssetIds,
           referencedAssetNames: referencedAssetIds.map((id) => s3ById.get(id)?.name).filter((name): name is string => Boolean(name)),
         }
@@ -3712,6 +8781,63 @@ export async function reviewBatchItemStage(params: {
     normalizedEditedOutput = { ...normalizedEditedOutput, totalDurationSec: artifact.shots.reduce((sum, shot) => sum + shot.durationSec, 0) }
   }
 
+  // ADM-015: Never trust client-supplied video_gen storageKey/videoUrl/taskId/exports.
+  // Merge only safe shot selection/text fields onto the server-owned VideoGenArtifact.
+  if (params.stage === 'video_gen' && normalizedEditedOutput) {
+    const existingVideoGen = item.stageOutputs.video_gen
+    if (!existingVideoGen) {
+      normalizedEditedOutput = null
+    } else {
+      const clientShotsRaw = Array.isArray(normalizedEditedOutput.shots)
+        ? (normalizedEditedOutput.shots as Array<Record<string, unknown>>)
+        : []
+      const clientShotById = new Map<string, Record<string, unknown>>()
+      for (const rawShot of clientShotsRaw) {
+        if (rawShot && typeof rawShot === 'object' && typeof rawShot.shotId === 'string' && rawShot.shotId.trim()) {
+          clientShotById.set(rawShot.shotId.trim(), rawShot)
+        }
+      }
+      const sanitizedShots = existingVideoGen.shots.map((existingShot) => {
+        const clientShot = clientShotById.get(existingShot.shotId)
+        if (!clientShot) return existingShot
+        let nextSelectedIndex = existingShot.selectedTakeIndex
+        if (
+          typeof clientShot.selectedTakeIndex === 'number'
+          && Number.isInteger(clientShot.selectedTakeIndex)
+          && clientShot.selectedTakeIndex >= 0
+          && clientShot.selectedTakeIndex < existingShot.takes.length
+        ) {
+          nextSelectedIndex = clientShot.selectedTakeIndex
+        }
+        const nextTitle = typeof clientShot.title === 'string' && clientShot.title.trim()
+          ? clientShot.title.trim().slice(0, 200)
+          : existingShot.title
+        const nextPrompt = typeof clientShot.prompt === 'string' && clientShot.prompt.trim()
+          ? clientShot.prompt.trim().slice(0, 4000)
+          : existingShot.prompt
+        const nextDurationSec = typeof clientShot.durationSec === 'number'
+          && Number.isFinite(clientShot.durationSec)
+          && clientShot.durationSec > 0
+          && clientShot.durationSec <= 120
+          ? clientShot.durationSec
+          : existingShot.durationSec
+        return {
+          ...existingShot,
+          title: nextTitle,
+          prompt: nextPrompt,
+          durationSec: nextDurationSec,
+          selectedTakeIndex: nextSelectedIndex,
+          takes: existingShot.takes,
+        }
+      })
+      normalizedEditedOutput = {
+        ...existingVideoGen,
+        shots: sanitizedShots,
+        ...(existingVideoGen.exports ? { exports: existingVideoGen.exports } : {}),
+      } as unknown as Record<string, unknown>
+    }
+  }
+
   const transition = applyReviewActionToItemState({
     item,
     stage: params.stage,
@@ -3720,17 +8846,66 @@ export async function reviewBatchItemStage(params: {
     editedOutput: normalizedEditedOutput,
     reviewNote: params.reviewNote,
     ...(typeof params.clearStale === 'boolean' ? { clearStale: params.clearStale } : {}),
+    ...(params.skipScriptRewrite === true ? { skipScriptRewrite: true } : {}),
   })
+
+  // Keep existing S5 video_gen.shots synchronized when S4 shots are added, inserted,
+  // reordered, edited, or deleted while preserving takes[] & selectedTakeIndex on untouched shots.
+  let finalStageOutputs = transition.stageOutputs
+  if (
+    params.stage === 'storyboard'
+    && normalizedEditedOutput
+    && item.stageOutputs.video_gen
+    && Array.isArray(item.stageOutputs.video_gen.shots)
+  ) {
+    finalStageOutputs = {
+      ...transition.stageOutputs,
+      video_gen: syncVideoGenArtifactWithStoryboard({
+        existingVideoGen: item.stageOutputs.video_gen,
+        storyboard: normalizedEditedOutput as unknown as StoryboardArtifact,
+        previousStoryboard: item.stageOutputs.storyboard || null,
+      }),
+    }
+  } else if (
+    params.stage === 'video_gen'
+    && params.action === 'save_draft'
+    && params.syncFromStoryboard === true
+    && item.stageOutputs.video_gen
+    && Array.isArray(item.stageOutputs.video_gen.shots)
+    && item.stageOutputs.storyboard
+    && Array.isArray(item.stageOutputs.storyboard.shots)
+  ) {
+    finalStageOutputs = {
+      ...transition.stageOutputs,
+      video_gen: syncVideoGenArtifactWithStoryboard({
+        existingVideoGen: item.stageOutputs.video_gen,
+        storyboard: item.stageOutputs.storyboard,
+        syncPromptMetadataOnReadyShots: true,
+      }),
+    }
+  }
+
+  const shouldMarkSkipRewriteInput =
+    params.action === 'skip' && params.stage === 'script_rewrite'
+    || (params.action === 'approve' && params.stage === 'script_analysis' && params.skipScriptRewrite === true)
 
   const updatedItemRow = await updateBatchItemForUser({
     itemId: item.id,
     expectedRevision: params.expectedRevision ?? item.revision ?? 0,
     workspaceOwnerId: params.workspaceOwnerId,
     patch: {
+      ...(shouldMarkSkipRewriteInput
+        ? {
+            inputPayload: normalizeBatchItemInputPayload({
+              ...item.inputPayload,
+              skipScriptRewrite: true,
+            }),
+          }
+        : {}),
       currentStage: transition.currentStage,
       status: transition.status,
       stageStates: transition.stageStates,
-      stageOutputs: transition.stageOutputs,
+      stageOutputs: finalStageOutputs,
       errorMessage: transition.errorMessage,
     },
   })
@@ -3778,17 +8953,19 @@ export async function runStageSkillTrial(params: {
   }
   const stageConfig = run.templateSnapshot.stages.find((s) => s.stage === params.stage)
 
-  const baseSkill = await resolveWorkflowSkill({
-    workspaceOwnerId: params.workspaceOwnerId,
-    skillId: params.skillIdOverride ?? stageConfig?.skillId,
-    skillSlug: params.skillSlugOverride ?? (params.skillIdOverride ? undefined : stageConfig?.skillSlug),
-    track: run.track,
-    stage: params.stage,
-  })
-  const trialSkill = mergeSkillWithDraftPatch(baseSkill, params.skillPatch)
+  const baseSkill = stageUsesWorkflowSkill(params.stage)
+    ? await resolveWorkflowSkill({
+        workspaceOwnerId: params.workspaceOwnerId,
+        skillId: params.skillIdOverride ?? stageConfig?.skillId,
+        skillSlug: params.skillSlugOverride ?? (params.skillIdOverride ? undefined : stageConfig?.skillSlug),
+        track: run.track,
+        stage: params.stage,
+      })
+    : null
+  const trialSkill = baseSkill ? mergeSkillWithDraftPatch(baseSkill, params.skillPatch) : null
 
   const mergedStageParams = {
-    ...asRecord(trialSkill.modelPreferences?.defaultStageParams),
+    ...asRecord(trialSkill?.modelPreferences?.defaultStageParams),
     ...asRecord(stageConfig?.options),
     ...asRecord(run.templateSnapshot.stageParams?.[params.stage]),
     ...asRecord(params.stageParamsOverride),
@@ -3798,6 +8975,7 @@ export async function runStageSkillTrial(params: {
   let trialOutput: unknown
 
   if (params.stage === 'script_analysis') {
+    if (!trialSkill) throw new ApiError('INTERNAL_ERROR', { message: '缺少当前阶段 Skill 配置。' })
     trialOutput = await executeStage1ScriptAnalysisCore({
       workspaceOwnerId: params.workspaceOwnerId,
       projectId: run.projectId,
@@ -3807,6 +8985,7 @@ export async function runStageSkillTrial(params: {
       stageParams: mergedStageParams as ScriptAnalysisStageParams,
     })
   } else if (params.stage === 'script_rewrite') {
+    if (!trialSkill) throw new ApiError('INTERNAL_ERROR', { message: '缺少当前阶段 Skill 配置。' })
     trialOutput = await executeStage2ScriptRewriteCore({
       workspaceOwnerId: params.workspaceOwnerId,
       actorId: params.actorId,
@@ -3818,6 +8997,7 @@ export async function runStageSkillTrial(params: {
       stageModelOverride: stageConfig?.modelKey,
     })
   } else if (params.stage === 'asset_extraction') {
+    if (!trialSkill) throw new ApiError('INTERNAL_ERROR', { message: '缺少当前阶段 Skill 配置。' })
     // Trial runs S3A extraction ONLY (never spends image credits during A/B trial!)
     trialOutput = await executeStage3AssetExtractLlmCore({
       workspaceOwnerId: params.workspaceOwnerId,
@@ -3830,6 +9010,7 @@ export async function runStageSkillTrial(params: {
       stageModelOverride: stageConfig?.modelKey,
     })
   } else if (params.stage === 'storyboard') {
+    if (!trialSkill) throw new ApiError('INTERNAL_ERROR', { message: '缺少当前阶段 Skill 配置。' })
     trialOutput = await executeStage4StoryboardCore({
       workspaceOwnerId: params.workspaceOwnerId,
       actorId: params.actorId,
@@ -3841,36 +9022,137 @@ export async function runStageSkillTrial(params: {
       stageModelOverride: stageConfig?.modelKey,
     })
   } else {
-    // S5 trial: dry-run preview of compiled video parameters without spending video credits
+    // S5 trial: dry-run preview or direct shot generation using global model config & stageParams (no Skill)
     const s4 = item.stageOutputs.storyboard
     if (!s4 || s4.shots.length === 0) throw new ApiError('INVALID_PARAMS', { message: '请先完成 S4 分镜，再试跑视频生成。' })
     if (params.shotId && !s4.shots.some((shot) => shot.shotId === params.shotId)) throw new ApiError('NOT_FOUND', { message: '未找到试跑镜头。' })
     const effectiveParams = { ...mergedStageParams } as VideoGenStageParams
-    const requestedModel = cleanText(stageConfig?.modelKey) || cleanText(trialSkill.modelPreferences?.videoModelKey) || run.modelConfig.videoModelKey
+    const explicitTrialOverride = (params.stageParamsOverride as VideoGenStageParams | null | undefined) || {}
+    const trialViewer: ModelViewerContext = {
+      userId: params.actorId,
+      actorId: params.actorId,
+      workspaceOwnerId: params.workspaceOwnerId,
+    }
+    const videoPriority = resolveStageVideoModelPriority({
+      overrideModelKey: explicitTrialOverride.videoModelKey,
+      stageModelKey: stageConfig?.modelKey,
+      userSelectedVideoModelKey: run.modelConfig.videoModelKey,
+      platformDefaultVideoModelKey: resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(), 'video', trialViewer),
+    })
     const resolved = await resolveValidatedModelForStage({
       workspaceOwnerId: params.workspaceOwnerId,
       actorId: params.actorId,
-      requestedModelKey: requestedModel,
-      explicitRequested: Boolean(stageConfig?.modelKey || trialSkill.modelPreferences?.videoModelKey),
+      requestedModelKey: videoPriority.requestedModelKey,
+      explicitRequested: videoPriority.explicitRequested,
       type: 'video',
     })
-    const caps = resolveVideoCapabilitiesSummary(resolved.actualModelKey)
-    const aspectRatio = normalizeVideoAspectRatio(effectiveParams.aspectRatio || run.modelConfig.videoAspectRatio || s4.aspectRatio, '9:16')
-    const preferredResolution = cleanText(effectiveParams.resolution) || run.modelConfig.videoResolution || '720p'
-    const resolution = caps.resolutionOptions.find((value) => value.toLowerCase() === preferredResolution.toLowerCase()) || caps.resolutionOptions[0] || '720p'
-    const inputMode = normalizeVideoInputMode(effectiveParams.inputMode || run.modelConfig.videoInputMode, 'text')
+    const effectiveRuntimeTrialVideoKey = resolveEffectiveRuntimeVideoModelKey(resolved, trialViewer)
+    const caps = resolveVideoCapabilitiesSummary(effectiveRuntimeTrialVideoKey)
+    const rawTrialAspectRatio = normalizeVideoAspectRatio(
+      explicitTrialOverride.aspectRatio
+        || run.modelConfig.videoAspectRatio
+        || effectiveParams.aspectRatio
+        || s4.aspectRatio,
+      '9:16',
+    )
+    const trialFallbackRatio: VideoAspectRatio =
+      s4.aspectRatio && s4.aspectRatio !== 'adaptive' ? s4.aspectRatio : '9:16'
+    const aspectRatio: VideoAspectRatio =
+      !caps.supportsAdaptiveAspectRatio && rawTrialAspectRatio === 'adaptive'
+        ? trialFallbackRatio
+        : rawTrialAspectRatio
+    const preferredResolution = cleanText(explicitTrialOverride.resolution)
+      || cleanText(run.modelConfig.videoResolution)
+      || cleanText(effectiveParams.resolution)
+      || '480p'
+    const resolution = caps.resolutionOptions.find((value) => value.toLowerCase() === preferredResolution.toLowerCase())
+      || caps.resolutionOptions.find((value) => value.toLowerCase() === '480p')
+      || caps.resolutionOptions[0]
+      || '480p'
+    const inputMode = normalizeVideoInputMode(
+      explicitTrialOverride.inputMode || run.modelConfig.videoInputMode || effectiveParams.inputMode,
+      'text',
+    )
     if (params.confirmCost === true && !params.shotId) throw new ApiError('INVALID_PARAMS', { message: '真实试跑会消耗视频额度，必须指定唯一 shotId。' })
     const targetShots = params.shotId ? s4.shots.filter((shot) => shot.shotId === params.shotId) : s4.shots
-    const durationSeconds = pickClosestAllowedDuration(effectiveParams.durationSeconds || run.modelConfig.videoDurationSeconds || 5, caps.durationRange.allowed)
-    const generateAudio = caps.supportsGenerateAudio ? (effectiveParams.generateAudio ?? run.modelConfig.videoGenerateAudio) : false
+    const durationSeconds = pickClosestAllowedDuration(
+      explicitTrialOverride.durationSeconds || run.modelConfig.videoDurationSeconds || effectiveParams.durationSeconds || 5,
+      caps.durationRange.allowed,
+    )
+    const generateAudio = caps.supportsGenerateAudio
+      ? (explicitTrialOverride.generateAudio ?? run.modelConfig.videoGenerateAudio ?? effectiveParams.generateAudio ?? true)
+      : false
+    const trialPromptExtend = resolveWanPromptExtend({
+      modelKey: effectiveRuntimeTrialVideoKey,
+      sources: [explicitTrialOverride, effectiveParams],
+    })
     if (params.confirmCost !== true && params.shotId) {
       throw new ApiError('INVALID_PARAMS', { message: '真实试跑会消耗视频额度；仅预览请省略 shotId，真实试跑请设置 confirmCost=true。' })
     }
     if (params.confirmCost !== true) {
+      const s3Items = item.stageOutputs.asset_extraction?.items || []
+      const matById = await loadStage5ReferenceMaterials({
+        workspaceOwnerId: params.workspaceOwnerId,
+        s3Items,
+        itemReferenceMaterialIds: item.inputPayload.referenceMaterialIds,
+      })
+      const visualStyle = resolveEffectiveWorkflowVisualStyle(run.modelConfig)
+      const previewShots = targetShots.map((shot) => {
+        const plan = buildStage5ShotSubmissionPlan({
+          shot,
+          s3Items,
+          matById,
+          videoCaps: caps,
+          defaultInputMode: inputMode,
+          generateAudio,
+          defaultDurationSeconds: durationSeconds,
+          itemReferenceMaterialIds: item.inputPayload.referenceMaterialIds,
+          visualStylePrompt: visualStyle.prompt,
+          videoModelKey: effectiveRuntimeTrialVideoKey,
+          referenceSyntax: explicitTrialOverride.referenceSyntax || effectiveParams.referenceSyntax,
+          aspectRatio,
+          resolution,
+          promptExtend: trialPromptExtend,
+        })
+        return {
+          shotId: shot.shotId,
+          prompt: plan.compiledPrompt,
+          rawPrompt: plan.prepared.prompt,
+          durationSeconds: plan.shotDuration,
+          inputMode: plan.effectiveInputMode,
+          generateAudio: plan.shotGenerateAudio,
+          mediaReferences: plan.effectiveInputMode === 'text',
+          referencedAssetIds: plan.prepared.effectiveReferencedAssetIds,
+          unresolvedMentions: plan.unresolvedMentions,
+          referenceMedia: {
+            images: plan.prepared.refImageEntries.map((entry, idx) => ({
+              index: idx + 1,
+              materialId: entry.material.id,
+              assetId: entry.asset.id,
+              title: entry.fallbackName,
+              kind: entry.kind ?? 'other',
+              mentionNames: entry.mentionNames,
+            })),
+            videos: plan.finalVideoEntries.map((entry, idx) => ({
+              index: idx + 1,
+              materialId: entry.material.id,
+              title: entry.fallbackName,
+              mentionNames: entry.mentionNames,
+            })),
+            audios: plan.finalAudioEntries.map((entry, idx) => ({
+              index: idx + 1,
+              materialId: entry.material.id,
+              title: entry.fallbackName,
+              mentionNames: entry.mentionNames,
+            })),
+          },
+        }
+      })
       trialOutput = {
         dryRun: true, modelKey: resolved.modelKey, aspectRatio, resolution, generateAudio, inputMode, durationSeconds,
+        ...(typeof trialPromptExtend === 'boolean' ? { promptExtend: trialPromptExtend } : {}),
         shotCount: targetShots.length, shotIds: targetShots.map((shot) => shot.shotId),
-        shots: targetShots.map((shot) => ({ shotId: shot.shotId, prompt: shot.videoPrompt, durationSeconds: pickClosestAllowedDuration(shot.durationSec || durationSeconds, caps.durationRange.allowed), inputMode: shot.inputMode || inputMode })),
+        shots: previewShots,
         note: '当前为参数预览，不会消耗视频额度；真实试跑须单镜且 confirmCost=true。',
       }
     } else {
@@ -3883,7 +9165,8 @@ export async function runStageSkillTrial(params: {
       }
       const result = await executeStage5VideoGenCore({
         workspaceOwnerId: params.workspaceOwnerId, actorId: params.actorId, projectId: run.projectId, item: latest,
-        skill: trialSkill, stageConfig, modelConfig: run.modelConfig, stageParams: effectiveParams,
+        stageConfig, modelConfig: run.modelConfig, stageParams: effectiveParams,
+        stageParamsOverride: (params.stageParamsOverride as VideoGenStageParams | null | undefined) ?? null,
         shotIds: [params.shotId!], locale: 'zh',
       })
       if (result.taskIds.length > 0) {
@@ -3895,12 +9178,14 @@ export async function runStageSkillTrial(params: {
 
   return {
     stage: params.stage,
-    baseSkill: {
-      id: baseSkill.id,
-      slug: baseSkill.slug,
-      name: baseSkill.name,
-      version: baseSkill.version,
-    },
+    baseSkill: baseSkill
+      ? {
+          id: baseSkill.id,
+          slug: baseSkill.slug,
+          name: baseSkill.name,
+          version: baseSkill.version,
+        }
+      : null,
     trialOutput,
     rawSkillPatch: params.skillPatch || {},
     durationMs: Math.max(1, Date.now() - startedAtMs),
@@ -3918,6 +9203,7 @@ export const runSkillTrial = runStageSkillTrial
 export async function refineWorkflowSkillWithAi(params: {
   workspaceOwnerId: string
   actorId: string
+  allowSkipBilling?: boolean
   skillId: string
   feedback: string
   sampleOutput?: unknown
@@ -3995,7 +9281,9 @@ export async function refineWorkflowSkillWithAi(params: {
     temperature: 0.35,
     systemPrompt: metaSystemPrompt,
     userPrompt,
-    maxTokens: 6000,
+    maxTokens: 12000,
+    // BILL-011: Only platform super_admin may skip billing when refining skills; B2B tenant admins pay normal LLM billing
+    skipBilling: params.allowSkipBilling === true,
   })
 
   const nextSystemPrompt = cleanText(json.nextSystemPrompt, skill.systemPrompt)
@@ -4014,13 +9302,17 @@ export async function refineWorkflowSkillWithAi(params: {
 
   const nextQcRules: WorkflowSkillQcRules | null =
     json.nextQcRules && typeof json.nextQcRules === 'object' && !Array.isArray(json.nextQcRules)
-      ? { ...(skill.qcRules || {}), ...(json.nextQcRules as WorkflowSkillQcRules) }
-      : skill.qcRules
+      ? mergeOptionalRecord(skill.qcRules as Record<string, unknown> | null, json.nextQcRules as Record<string, unknown>) as WorkflowSkillQcRules | null
+      : json.nextQcRules === null
+        ? null
+        : skill.qcRules
 
   const nextModelPreferences: WorkflowSkillModelPreferences | null =
     json.nextModelPreferences && typeof json.nextModelPreferences === 'object' && !Array.isArray(json.nextModelPreferences)
-      ? { ...(skill.modelPreferences || {}), ...(json.nextModelPreferences as WorkflowSkillModelPreferences) }
-      : skill.modelPreferences
+      ? mergeOptionalRecord(skill.modelPreferences as Record<string, unknown> | null, json.nextModelPreferences as Record<string, unknown>) as WorkflowSkillModelPreferences | null
+      : json.nextModelPreferences === null
+        ? null
+        : skill.modelPreferences
 
   const changeSummary = cleanStringArray(json.changeSummary)
 
@@ -4079,7 +9371,7 @@ export async function advanceBatchRun(params: {
   const filterSet = params.itemIds && params.itemIds.length > 0 ? new Set(params.itemIds) : null
   const executedSteps: AdvanceBatchRunResult['executedSteps'] = []
 
-  let remainingSteps = maxSteps
+  const remainingSteps = maxSteps
   const candidateItems: BatchItemDTO[] = (mappedRun.items || []).filter((item) => {
     if (filterSet && !filterSet.has(item.id)) return false
     if (item.status === 'queued' || item.status === 'failed') return true
@@ -4111,20 +9403,37 @@ export async function advanceBatchRun(params: {
           return
         }
       }
-      const approved = await reviewBatchItemStage({
-        workspaceOwnerId: params.workspaceOwnerId,
-        batchRunId: params.batchRunId,
-        itemId: activeItem.id,
-        stage: waitingStage,
-        action: 'approve',
-        reviewNote: '全自动推进自动确认通过',
-        expectedRevision: activeItem.revision ?? 0,
-      })
-      activeItem = approved.item
+      try {
+        const approved = await reviewBatchItemStage({
+          workspaceOwnerId: params.workspaceOwnerId,
+          actorId: params.actorId,
+          batchRunId: params.batchRunId,
+          itemId: activeItem.id,
+          stage: waitingStage,
+          action: 'approve',
+          reviewNote: '全自动推进自动确认通过',
+          expectedRevision: activeItem.revision ?? 0,
+        })
+        activeItem = approved.item
+      } catch (error) {
+        executedSteps.push({
+          itemId: activeItem.id,
+          itemTitle: activeItem.title,
+          stage: waitingStage,
+          outcome: 'failed',
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return
+      }
     }
 
     if (activeItem.status !== 'queued' && activeItem.status !== 'failed') return
-    const stage = activeItem.currentStage
+    let stage = activeItem.currentStage
+    if (stage === 'script_rewrite' && activeItem.stageStates.script_rewrite?.status === 'skipped') {
+      const nextAfterSkipped = getNextWorkflowStage('script_rewrite', mappedRun.templateSnapshot.stages)
+      if (!nextAfterSkipped) return
+      stage = nextAfterSkipped
+    }
     try {
       const result = await runBatchItemStage({
         workspaceOwnerId: params.workspaceOwnerId,

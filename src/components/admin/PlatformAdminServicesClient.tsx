@@ -5,6 +5,7 @@ import { useSession } from 'next-auth/react'
 import { AppIcon } from '@/components/ui/icons'
 import { AdminAlert, AdminLoading, AdminMetric, PlatformAdminShell, type AdminNavKey } from '@/components/admin/PlatformAdminShell'
 import { PlatformAdminServicesPanels } from '@/components/admin/PlatformAdminServicesPanels'
+import { PlatformAdminSmsCard } from '@/components/admin/PlatformAdminSmsCard'
 import { apiFetch } from '@/lib/api-fetch'
 import { readApiErrorMessage } from '@/lib/api/read-error-message'
 import { formatUsageMoney } from '@/lib/platform-services/model-type-usage'
@@ -17,7 +18,9 @@ import {
   type AdminServicesSection,
   type HealthRow,
   type ModelViewUser,
+  type OpenLuxPricingSnapshotView,
   type ProviderDraft,
+  type RuntimeModelCapabilityAndPriceSummary,
   type ServiceConfig,
   type ServicesPayload,
   type UsageOverview,
@@ -31,33 +34,33 @@ const SECTION_META: Record<AdminServicesSection, {
 }> = {
   providers: {
     active: 'services',
-    eyebrow: '核心平台',
-    title: '服务商与密钥',
-    description: '管理上游模型服务商的 API Key、接口地址、Kuaizi 专项参数与连接健康检测。',
+    eyebrow: '模型与算力',
+    title: '模型供应商',
+    description: '配置各上游服务商的 API Key、视频供应商采购折扣（相对官方价）、OpenLux 分组取价策略与连通性检测。',
   },
   models: {
     active: 'models',
-    eyebrow: '核心平台',
-    title: '模型与全局路由',
-    description: '统一控制全局视频模型开关、文本/图片/语音默认底层路由与画布喵导（Agent）模型开放策略。',
+    eyebrow: '模型与算力',
+    title: '对外模型与定价',
+    description: '全站唯一真相表：统一管理对客展示名、底层供应商通道、1.0x+ 供应倍率/固定价、OpenLux 今日报价与按用户路由诊断。',
   },
   customers: {
     active: 'customer-models',
-    eyebrow: '核心平台',
-    title: '客户模型策略',
-    description: '管理全局默认白标模型、按客户主账号定制可见模型与专属底层供应商，以及内部完整视图白名单。',
+    eyebrow: '模型与算力',
+    title: '单客例外与白名单',
+    description: '全站默认统一遵循「对外模型与定价」；本页仅配置极少数大客专属通道覆写及内部直连调试白名单。',
   },
   usage: {
     active: 'usage',
-    eyebrow: '核心平台',
-    title: '存储与用量',
-    description: '检查 TOS 素材存储连通性与对象登记，并按服务商与模型维度核对上游调用量及估算成本。',
+    eyebrow: '用户与财务',
+    title: '存储与成本对账',
+    description: '检查 TOS 素材存储连通性与对象登记，并按服务商与模型维度核对上游真实调用量及成本。',
   },
   all: {
     active: 'services',
-    eyebrow: '核心平台',
+    eyebrow: '模型与算力',
     title: '服务配置',
-    description: '统一管理上游服务商密钥、模型开关与路由、客户白标视图与内部白名单、素材存储及调用对账。',
+    description: '统一管理上游服务商密钥与折扣、对外模型路由与倍率定价、单客例外与内部白名单、素材存储及调用对账。',
   },
 }
 
@@ -80,6 +83,7 @@ function computeConfigDiffCount(
   openluxGroupSecrets: Record<string, string>,
   storageAccessKey: string,
   storageSecretKey: string,
+  storageCdnAuthKey: string,
 ): number {
   if (!baseline || !current) return 0
   let count = 0
@@ -91,6 +95,7 @@ function computeConfigDiffCount(
   }
   if (storageAccessKey.trim()) count += 1
   if (storageSecretKey.trim()) count += 1
+  if (storageCdnAuthKey.trim()) count += 1
 
   const baseProviders = new Map(baseline.providers.map((item) => [item.id, item]))
   for (const provider of current.providers) {
@@ -98,8 +103,20 @@ function computeConfigDiffCount(
     if (!prev) { count += 1; continue }
     if ((prev.assetGroupId || '') !== (provider.assetGroupId || '')) count += 1
     if ((prev.seedance25IntlKzep || '') !== (provider.seedance25IntlKzep || '')) count += 1
+    if ((prev.officialDiscountRate ?? null) !== (provider.officialDiscountRate ?? null)) count += 1
+    if ((prev.openluxGroupStrategy || 'auto-cheapest') !== (provider.openluxGroupStrategy || 'auto-cheapest')) count += 1
+    if (JSON.stringify(prev.openluxGroupBindings ?? {}) !== JSON.stringify(provider.openluxGroupBindings ?? {})) count += 1
   }
 
+  if (JSON.stringify(baseline.catalogRoutes ?? []) !== JSON.stringify(current.catalogRoutes ?? [])) {
+    const baseByKey = new Map((baseline.catalogRoutes ?? []).map((item) => [item.key, item]))
+    const nextByKey = new Map((current.catalogRoutes ?? []).map((item) => [item.key, item]))
+    const allRouteKeys = new Set([...baseByKey.keys(), ...nextByKey.keys()])
+    for (const key of allRouteKeys) {
+      if (JSON.stringify(baseByKey.get(key)) !== JSON.stringify(nextByKey.get(key))) count += 1
+    }
+  }
+  count += countRecordDiffs(baseline.customerRouteOverrides, current.customerRouteOverrides)
   count += countRecordDiffs(baseline.modelEnabled, current.modelEnabled)
   count += countRecordDiffs(baseline.modelRouting, current.modelRouting)
   count += countRecordDiffs(baseline.customerVisibleModels, current.customerVisibleModels)
@@ -111,8 +128,8 @@ function computeConfigDiffCount(
   const nextInternal = [...(current.internalModelViewUserIds ?? [])].sort().join(',')
   if (prevInternal !== nextInternal) count += 1
 
-  for (const field of ['endpoint', 'publicEndpoint', 'region', 'bucket'] as const) {
-    if (baseline.storage[field] !== current.storage[field]) count += 1
+  for (const field of ['endpoint', 'publicEndpoint', 'cdnDomain', 'cdnAuthType', 'region', 'bucket'] as const) {
+    if ((baseline.storage[field] || '') !== (current.storage[field] || '')) count += 1
   }
   return count
 }
@@ -124,10 +141,14 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
   const [health, setHealth] = useState<HealthRow[]>([])
   const [usage, setUsage] = useState<UsageOverview | null>(null)
   const [modelViewUsers, setModelViewUsers] = useState<ModelViewUser[]>([])
+  const [runtimeModelSummaries, setRuntimeModelSummaries] = useState<Record<string, RuntimeModelCapabilityAndPriceSummary>>({})
+  const [openluxSnapshot, setOpenluxSnapshot] = useState<OpenLuxPricingSnapshotView | null>(null)
+  const [syncingOpenLux, setSyncingOpenLux] = useState(false)
   const [providerSecrets, setProviderSecrets] = useState<Record<string, string>>({})
   const [openluxGroupSecrets, setOpenluxGroupSecrets] = useState<Record<string, string>>({})
   const [storageAccessKey, setStorageAccessKey] = useState('')
   const [storageSecretKey, setStorageSecretKey] = useState('')
+  const [storageCdnAuthKey, setStorageCdnAuthKey] = useState('')
   const [rangeDays, setRangeDays] = useState(30)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -154,11 +175,14 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
         setOpenluxGroupSecrets({})
         setStorageAccessKey('')
         setStorageSecretKey('')
+        setStorageCdnAuthKey('')
         setDirty(false)
       }
       setHealth(Array.isArray(payload.health) ? payload.health : [])
       setUsage(payload.usage)
       setModelViewUsers(Array.isArray(payload.modelViewUsers) ? payload.modelViewUsers : [])
+      setRuntimeModelSummaries(payload.runtimeModelSummaries || {})
+      setOpenluxSnapshot(payload.openluxPricingSnapshot ?? null)
     } catch (error) {
       setPageError(errorText(error, '获取服务配置失败'))
     } finally {
@@ -181,8 +205,8 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
   }, [usage])
 
   const changeCount = useMemo(
-    () => computeConfigDiffCount(savedConfig, config, providerSecrets, openluxGroupSecrets, storageAccessKey, storageSecretKey),
-    [savedConfig, config, providerSecrets, openluxGroupSecrets, storageAccessKey, storageSecretKey],
+    () => computeConfigDiffCount(savedConfig, config, providerSecrets, openluxGroupSecrets, storageAccessKey, storageSecretKey, storageCdnAuthKey),
+    [savedConfig, config, providerSecrets, openluxGroupSecrets, storageAccessKey, storageSecretKey, storageCdnAuthKey],
   )
 
   const markConfig = (updater: (current: ServiceConfig) => ServiceConfig) => {
@@ -203,6 +227,7 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
     setOpenluxGroupSecrets({})
     setStorageAccessKey('')
     setStorageSecretKey('')
+    setStorageCdnAuthKey('')
     setDirty(false)
     setPageError('')
     setNotice('已放弃未保存修改，恢复至当前生效配置。')
@@ -233,56 +258,59 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
         body: JSON.stringify({
           providers: config.providers.map((provider) => ({
             ...provider,
+            // ADM-007: Explicitly serialize clearable fields as null so JSON.stringify doesn't drop them
+            officialDiscountRate: provider.officialDiscountRate ?? null,
+            openluxGroupBindings: provider.openluxGroupBindings ?? null,
             apiKey: providerSecrets[provider.id] || undefined,
             ...(provider.id === 'openlux' && hasPendingOpenluxGroups ? { groupApiKeys: pendingOpenluxGroups } : {}),
           })),
           models: config.models,
-          defaultModels: Object.fromEntries(Object.entries(config.defaultModels).filter(([, value]) => value && availableKeys.has(value))),
-          modelRouting: Object.fromEntries(
-            Object.entries(config.modelRouting).map(([key, value]) =>
-              [key, key === 'nori::canvas-agent' || (value && availableKeys.has(value)) ? value : '']),
-          ),
-          modelEnabled: config.modelEnabled,
-          customerVisibleModels: config.customerVisibleModels,
+          ...(Array.isArray(config.catalogRoutes) && config.catalogRoutes.length > 0
+            ? {
+                catalogRoutes: config.catalogRoutes,
+                // ADM-006: Always include Canvas Agent default model alongside v2 catalogRoutes
+                modelRouting: {
+                  'nori::canvas-agent': config.modelRouting['nori::canvas-agent'] || '',
+                },
+              }
+            : {
+                defaultModels: Object.fromEntries(Object.entries(config.defaultModels).filter(([, value]) => value && availableKeys.has(value))),
+                modelRouting: Object.fromEntries(
+                  Object.entries(config.modelRouting).map(([key, value]) =>
+                    [key, key === 'nori::canvas-agent' || (value && availableKeys.has(value)) ? value : '']),
+                ),
+                modelEnabled: config.modelEnabled,
+                customerVisibleModels: config.customerVisibleModels,
+              }),
+          ...(config.customerRouteOverrides !== undefined
+            ? { customerRouteOverrides: config.customerRouteOverrides }
+            : {}),
           internalModelViewUserIds: config.internalModelViewUserIds,
-          customerModelOverrides: config.customerModelOverrides !== undefined
-            ? Object.fromEntries(
-                Object.entries(config.customerModelOverrides)
-                  .map(([userId, overrides]) => [userId.trim(), overrides] as const)
-                  .filter(([userId, overrides]) => Boolean(userId) && Object.keys(overrides).length > 0),
-              )
-            : undefined,
-          customerModelRoutingOverrides: config.customerModelRoutingOverrides !== undefined
-            ? Object.fromEntries(
-                Object.entries(config.customerModelRoutingOverrides)
-                  .map(([userId, routes]) => [
-                    userId.trim(),
-                    Object.fromEntries(
-                      Object.entries(routes)
-                        .map(([businessKey, runtimeKey]) => [businessKey.trim(), runtimeKey.trim()] as const)
-                        .filter(([businessKey, runtimeKey]) => Boolean(businessKey) && Boolean(runtimeKey)),
-                    ),
-                  ] as const)
-                  .filter(([userId, routes]) => Boolean(userId) && Object.keys(routes).length > 0),
-              )
-            : undefined,
           agentModels: config.agentModels,
           storage: {
             ...config.storage,
             accessKey: storageAccessKey || undefined,
             secretKey: storageSecretKey || undefined,
+            cdnAuthKey: storageCdnAuthKey.trim() || undefined,
           },
         }),
         signal: AbortSignal.timeout(20_000),
       })
       if (!response.ok) throw new Error(await readApiErrorMessage(response, '保存服务配置失败'))
-      const payload = await response.json() as { config: ServiceConfig }
+      const payload = await response.json() as {
+        config: ServiceConfig
+        runtimeModelSummaries?: Record<string, RuntimeModelCapabilityAndPriceSummary>
+        openluxPricingSnapshot?: OpenLuxPricingSnapshotView | null
+      }
       setConfig(payload.config)
       setSavedConfig(payload.config)
+      if (payload.runtimeModelSummaries) setRuntimeModelSummaries(payload.runtimeModelSummaries)
+      if (payload.openluxPricingSnapshot !== undefined) setOpenluxSnapshot(payload.openluxPricingSnapshot ?? null)
       setProviderSecrets({})
       setOpenluxGroupSecrets({})
       setStorageAccessKey('')
       setStorageSecretKey('')
+      setStorageCdnAuthKey('')
       setDirty(false)
       setNotice(changedProviderIds.length
         ? '配置已保存并热加载，正在验证新密钥…'
@@ -333,6 +361,39 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
     }
   }
 
+  const syncOpenLuxPricing = async () => {
+    setSyncingOpenLux(true)
+    setPageError('')
+    setNotice('')
+    try {
+      const response = await apiFetch('/api/admin/services/openlux/sync-pricing', {
+        method: 'POST',
+        signal: AbortSignal.timeout(20_000),
+      })
+      if (!response.ok) throw new Error(await readApiErrorMessage(response, '同步 OpenLux 报价失败'))
+      const payload = await response.json() as {
+        success: boolean
+        error?: string
+        snapshot: OpenLuxPricingSnapshotView | null
+        runtimeModelSummaries?: Record<string, RuntimeModelCapabilityAndPriceSummary>
+      }
+      if (payload.snapshot) setOpenluxSnapshot(payload.snapshot)
+      if (payload.runtimeModelSummaries) setRuntimeModelSummaries(payload.runtimeModelSummaries)
+      if (payload.success && payload.snapshot) {
+        const s = payload.snapshot.summary
+        setNotice(
+          `OpenLux 今日报价同步成功（汇率 ¥${payload.snapshot.usdExchangeRate.toFixed(4)} · 追踪 ${s.totalTracked} 项 · 变动 ${s.changedCount} 项 · 下架 ${s.delistedCount} 项 · 预警 ${s.warningCount} 项）。`,
+        )
+      } else {
+        setPageError(`OpenLux 报价同步失败（已保留现有缓存）：${payload.error || '上游接口不可用'}`)
+      }
+    } catch (error) {
+      setPageError(errorText(error, '同步 OpenLux 报价失败'))
+    } finally {
+      setSyncingOpenLux(false)
+    }
+  }
+
   const probe = async (targetType: 'provider' | 'storage', targetId: string) => {
     if (dirty) {
       setPageError('请先保存配置，再执行健康检测。')
@@ -369,17 +430,14 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
       || Object.values(openluxGroupSecrets).some((value) => Boolean(value.trim()))
     ))
   )).length || 0
-  const videoModels = config?.models.filter((model) => model.type === 'video') || []
-  const enabledVideoModels = videoModels.filter((model) => config?.modelEnabled?.[modelKey(model)] === true).length
-  const nonVideoBusinessModels = config?.businessModels.filter((model) => model.type !== 'video') || []
-  const routedBusinessModels = nonVideoBusinessModels.filter((model) => Boolean(config?.modelRouting[model.key])).length
+  const catalogRoutes = config?.catalogRoutes ?? []
+  const enabledCatalogRoutes = catalogRoutes.filter((route) => route.enabled).length
+  const videoCatalogRoutes = catalogRoutes.filter((route) => route.type === 'video')
+  const enabledVideoCatalogRoutes = videoCatalogRoutes.filter((route) => route.enabled).length
   const agentCandidates = config?.canvasAgentModelCatalog?.models ?? []
   const enabledAgentModels = agentCandidates.filter((item) => config?.agentModels?.[item.modelKey]?.canvasAgent === true).length
-  const visibleCustomerModels = config?.businessModels.filter((model) => config.customerVisibleModels?.[model.key] === true).length || 0
-  const customizedCustomerCount = config ? new Set([
-    ...Object.keys(config.customerModelOverrides ?? {}).filter((id) => Object.keys(config.customerModelOverrides?.[id] ?? {}).length > 0),
-    ...Object.keys(config.customerModelRoutingOverrides ?? {}).filter((id) => Object.keys(config.customerModelRoutingOverrides?.[id] ?? {}).length > 0),
-  ]).size : 0
+  const customizedCustomerCount = Object.keys(config?.customerRouteOverrides ?? {})
+    .filter((id) => Object.keys(config?.customerRouteOverrides?.[id] ?? {}).length > 0).length
   const internalUserIds = config?.internalModelViewUserIds ?? []
   const customerMainAccountCount = modelViewUsers.filter((user) => (
     !user.workspaceOwnerId
@@ -471,15 +529,23 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
             </div>
           ) : section === 'models' ? (
             <div className="nori-admin-metrics">
-              <AdminMetric label="已开视频模型" value={`${enabledVideoModels}/${videoModels.length}`} icon="video" />
-              <AdminMetric label="已路由能力" value={`${routedBusinessModels}/${nonVideoBusinessModels.length}`} icon="link" />
-              <AdminMetric label="喵导已开放" value={`${enabledAgentModels}/${agentCandidates.length}`} icon="sparklesAlt" />
-              <AdminMetric label="接入底层模型" value={config.models.length} icon="cpu" />
+              <AdminMetric label="全站已上架" value={`${enabledCatalogRoutes}/${catalogRoutes.length}`} icon="eye" />
+              <AdminMetric label="视频已上架" value={`${enabledVideoCatalogRoutes}/${videoCatalogRoutes.length}`} icon="video" />
+              <AdminMetric label="OpenLux 汇率" value={openluxSnapshot ? `¥${openluxSnapshot.usdExchangeRate.toFixed(4)}` : '待同步'} icon="coins" />
+              <AdminMetric
+                label={openluxSnapshot && (openluxSnapshot.summary.delistedCount + openluxSnapshot.summary.warningCount) > 0 ? '预警 / 下架' : '接入底层通道'}
+                value={
+                  openluxSnapshot && (openluxSnapshot.summary.delistedCount + openluxSnapshot.summary.warningCount) > 0
+                    ? `${openluxSnapshot.summary.warningCount} 预警 / ${openluxSnapshot.summary.delistedCount} 下架`
+                    : `${config.models.length}（喵导 ${enabledAgentModels}/${agentCandidates.length}）`
+                }
+                icon="cpu"
+              />
             </div>
           ) : section === 'customers' ? (
             <div className="nori-admin-metrics">
-              <AdminMetric label="全局白标模型" value={`${visibleCustomerModels}/${config.businessModels.length}`} icon="eye" />
-              <AdminMetric label="独立策略客户" value={customizedCustomerCount} icon="userRoundCog" />
+              <AdminMetric label="全站已上架" value={`${enabledCatalogRoutes}/${catalogRoutes.length}`} icon="eye" />
+              <AdminMetric label="单客例外户数" value={customizedCustomerCount} icon="userRoundCog" />
               <AdminMetric label="客户主账号" value={customerMainAccountCount} icon="usersRound" />
               <AdminMetric label="内部白名单" value={internalUserIds.length} icon="badgeCheck" />
             </div>
@@ -503,6 +569,9 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
             config={config}
             usage={usage}
             modelViewUsers={modelViewUsers}
+            runtimeModelSummaries={runtimeModelSummaries}
+            openluxSnapshot={openluxSnapshot}
+            syncingOpenLux={syncingOpenLux}
             rangeDays={rangeDays}
             healthMap={healthMap}
             usageByProvider={usageByProvider}
@@ -510,6 +579,7 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
             openluxGroupSecrets={openluxGroupSecrets}
             storageAccessKey={storageAccessKey}
             storageSecretKey={storageSecretKey}
+            storageCdnAuthKey={storageCdnAuthKey}
             probing={probing}
             markConfig={markConfig}
             updateProvider={updateProvider}
@@ -517,10 +587,13 @@ export function PlatformAdminServicesClient({ section = 'providers' }: { section
             setOpenluxGroupSecrets={setOpenluxGroupSecrets}
             setStorageAccessKey={setStorageAccessKey}
             setStorageSecretKey={setStorageSecretKey}
+            setStorageCdnAuthKey={setStorageCdnAuthKey}
             setDirty={setDirty}
             setRangeDays={setRangeDays}
             probe={probe}
+            onSyncOpenLux={() => void syncOpenLuxPricing()}
           />
+          {section === 'providers' || section === 'all' ? <PlatformAdminSmsCard /> : null}
           {isEditableSection && dirty ? (
             <div className="nori-admin-savebar" role="region" aria-label="未保存更改操作栏">
               <div className="nori-admin-savebar-info">

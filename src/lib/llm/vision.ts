@@ -15,6 +15,7 @@ import {
   recordCompletionUsage,
   recordFailedCompletionUsage,
   resolveLlmRuntimeModel,
+  resolveLlmUsageActorId,
 } from './runtime-shared'
 
 export async function chatCompletionWithVision(
@@ -59,6 +60,7 @@ export async function chatCompletionWithVision(
     : textPrompt
 
   const projectId = options.projectId?.trim() || undefined
+  const usageUserId = resolveLlmUsageActorId(userId, options.actorId)
   const temperature = options.temperature ?? 0.7
   const maxRetries = options.maxRetries ?? 2
   let lastError: Error | null = null
@@ -75,7 +77,7 @@ export async function chatCompletionWithVision(
       })
       const parts = getCompletionParts(completion)
       logLlmRawOutput({
-        userId,
+        userId: usageUserId,
         projectId,
         provider: providerKey,
         modelId: selection.modelId,
@@ -87,7 +89,7 @@ export async function chatCompletionWithVision(
         usage: completionUsageSummary(completion),
       })
       recordCompletionUsage(selection.modelKey, completion, {
-        userId,
+        userId: usageUserId,
         provider,
         modelKey: selection.modelKey,
         projectId,
@@ -104,7 +106,7 @@ export async function chatCompletionWithVision(
   }
 
   recordFailedCompletionUsage({
-    userId,
+    userId: usageUserId,
     provider,
     modelKey: selection.modelKey,
     projectId,

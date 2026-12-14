@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { getProviderConfig, getProviderKey, resolveModelSelection } from '@/lib/api-config'
 import { getProjectModelConfig } from '@/lib/config-service'
+import { BYTESTREAM_ASSETS_PATH, BytestreamAssetsClient } from '@/lib/providers/bytestream/assets'
+import { buildBytestreamUrl } from '@/lib/providers/bytestream/client'
 import { KuaiziAssetsClient } from '@/lib/providers/kuaizi/assets'
 import { KUAIZI_SEEDANCE_25_INTL_MODEL_ID } from '@/lib/providers/kuaizi/catalog'
 import { buildKuaiziUrl } from '@/lib/providers/kuaizi/client'
@@ -13,10 +15,19 @@ export async function getSeedanceAssetsProvider(input: { userId: string; project
   if (!modelKey) throw new Error('SEEDANCE_ASSETS_VIDEO_MODEL_REQUIRED')
   const selection = await resolveModelSelection(input.userId, modelKey, 'video')
   const provider = getProviderKey(selection.provider).toLowerCase()
-  if ((provider !== 'kuaizi' && provider !== 'topenrouter') || !/doubao-seedance/i.test(selection.modelId)) {
+  if ((provider !== 'kuaizi' && provider !== 'topenrouter' && provider !== 'bytestream') || !/doubao-seedance/i.test(selection.modelId)) {
     throw new Error('SEEDANCE_ASSETS_PROVIDER_UNSUPPORTED')
   }
   const config = await getProviderConfig(input.userId, selection.provider)
+  if (provider === 'bytestream') {
+    const endpoint = buildBytestreamUrl(config.baseUrl, BYTESTREAM_ASSETS_PATH)
+    const digest = createHash('sha256').update(JSON.stringify([selection.provider, endpoint, config.apiKey])).digest('hex')
+    return {
+      client: new BytestreamAssetsClient({ apiKey: config.apiKey, baseUrl: config.baseUrl }),
+      projectName: '',
+      scope: `bytestream:${digest}`,
+    }
+  }
   if (provider === 'topenrouter') {
     const endpoint = buildTopenrouterUrl(config.baseUrl, TOPENROUTER_ASSETS_PATH)
     const digest = createHash('sha256').update(JSON.stringify([selection.provider, endpoint, config.apiKey])).digest('hex')

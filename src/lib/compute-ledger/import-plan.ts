@@ -154,6 +154,7 @@ function nfkcName(name: string): string {
 type ProjectState = PlannedProject & {
   rows: number
   importedMicros: number
+  sheetTotalMicros: number
   statedTotalCny: number | null
   carryMicros: number
   categories: Set<Category>
@@ -241,6 +242,7 @@ export function buildImportPlan(
       },
       rows: 0,
       importedMicros: 0,
+      sheetTotalMicros: 0,
       statedTotalCny: statedByKey.get(nameKey) ?? null,
       carryMicros: 0,
       categories: new Set(),
@@ -340,11 +342,14 @@ export function buildImportPlan(
         return
       }
       seenKeys.add(importKey)
+      // BILL-052: Always accumulate valid sheet rows into sheetTotalMicros even if already imported,
+      // so stated-total carry-forward never double-counts already-imported entries on retries/mode switches.
+      const amountMicros = computeEntryAmountMicros(spec.kind, spec.quantity, spec.rate)
+      state.sheetTotalMicros += amountMicros
       if (existingKeys.has(importKey)) {
         alreadyImported += 1
         return
       }
-      const amountMicros = computeEntryAmountMicros(spec.kind, spec.quantity, spec.rate)
       importedMicros += amountMicros
       state.importedMicros += amountMicros
       entries.push({
@@ -392,7 +397,7 @@ export function buildImportPlan(
   if (options.carryForward === 'stated-total') {
     for (const state of projects.values()) {
       if (state.statedTotalCny == null) continue
-      const carryCny = state.statedTotalCny - fromMicros(state.importedMicros)
+      const carryCny = state.statedTotalCny - fromMicros(state.sheetTotalMicros)
       if (carryCny <= CARRY_THRESHOLD_CNY) continue
       const quantity = Math.round(carryCny * 100) / 100
       const amountMicros = computeEntryAmountMicros('other_cny', quantity, 1)
@@ -413,7 +418,7 @@ export function buildImportPlan(
         quantity,
         rate: 1,
         amountCny: fromMicros(amountMicros),
-        remark: `[期初结转] 表格「项目算力总消耗」¥${state.statedTotalCny.toFixed(2)} − 导入日报行之和 ¥${fromMicros(state.importedMicros).toFixed(2)}`,
+        remark: `[期初结转] 表格「项目算力总消耗」¥${state.statedTotalCny.toFixed(2)} − 导入日报行之和 ¥${fromMicros(state.sheetTotalMicros).toFixed(2)}`,
       })
     }
   }

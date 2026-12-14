@@ -3,6 +3,8 @@ import bcrypt from 'bcryptjs'
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { forbidden, isErrorResponse, requireAdminAuth } from '@/lib/api-auth'
+import { canAccessTeamWorkspaceManagement } from '@/lib/account/hierarchy'
+import { requireTeamWorkspaceMode } from '@/lib/workspace/team-mode-guard'
 import { prisma } from '@/lib/prisma'
 import { logInfo } from '@/lib/logging/core'
 import {
@@ -18,10 +20,15 @@ import {
   type ManagedAccountRecord,
 } from '@/lib/account/management'
 import {
+  addModelUsage,
   buildModelUsageByAccount,
   emptyModelUsageSummary,
   mergeModelUsageSummaries,
+  normalizeModelUsageType,
+  type ModelUsageSummary,
 } from '@/lib/platform-services/model-type-usage'
+import { isInternalUsageCostRecord } from '@/lib/workspace/internal-record-visibility'
+import { toMoneyNumber } from '@/lib/billing/money'
 import {
   getDailyUsageSnapshotMap,
   isValidDailyPointLimitInput,
@@ -30,6 +37,9 @@ import {
   type DailyUsagePayload,
 } from '@/lib/billing/daily-limit'
 import { DEFAULT_POINT_MODE, parsePointMode } from '@/lib/billing/point-mode'
+
+import { tryNormalizeChinesePhone } from '@/lib/auth/personal-signup'
+import { isTeamWorkspaceSubscriptionExpired } from '@/lib/team/invite-codes'
 
 const USERNAME_MAX_LENGTH = 64
 const PASSWORD_MIN_LENGTH = 8
@@ -44,6 +54,9 @@ function readUsername(value: unknown): string {
     || /[\u0000-\u001f\u007f]/u.test(username)
   ) {
     throw new ApiError('INVALID_PARAMS', { message: '账号长度需为 2–64 个字符，且不能包含控制字符。' })
+  }
+  if (tryNormalizeChinesePhone(username) !== null) {
+    throw new ApiError('INVALID_PARAMS', { message: '账号名称不能使用手机号格式。' })
   }
   return username
 }
@@ -113,11 +126,23 @@ export const GET = apiHandler(async () => {
 
   const actorId = authResult.session.user.actorId || authResult.session.user.id
   const operatorRole = normalizeAccountRole(authResult.session.user.role)
+  if (operatorRole !== 'super_admin' && !canAccessTeamWorkspaceManagement(authResult.session.user)) {
+    return forbidden('仅管理账号或已开通 Studio 工作室的账号可访问团队成员管理。')
+  }
   const managers = sortManagers(
     await prisma.user.findMany({
       where: operatorRole === 'super_admin'
-        ? { role: 'admin', parentAccountId: actorId, status: { not: DELETED_ACCOUNT_STATUS } }
-        : { id: actorId, role: 'admin', status: { not: DELETED_ACCOUNT_STATUS } },
+        ? {
+            role: 'admin',
+            accountLayer: 'team_admin',
+            billingOrigin: 'b2b_managed',
+            status: { not: DELETED_ACCOUNT_STATUS },
+            OR: [
+              { workspaceTeamProfile: { is: { mode: 'team' } } },
+              { AND: [{ parentAccountId: actorId }, { phoneHash: null }] },
+            ],
+          }
+        : { id: actorId, status: { not: DELETED_ACCOUNT_STATUS } },
       select: managedAccountSelect,
     }),
     actorId,
@@ -136,23 +161,35 @@ export const GET = apiHandler(async () => {
     orderBy: { createdAt: 'asc' },
   })
   const accountIds = Array.from(new Set([...managerIds, ...accounts.map((account) => account.id)]))
-  const [projects, characters, locations, voices, costRows] = await Promise.all([
+  const hasUsageGroupBy = typeof (prisma.usageCost as { groupBy?: unknown }).groupBy === 'function'
+  const [projects, characters, locations, voices, groupedCostRows, legacyCostRows] = await Promise.all([
     prisma.project.findMany({ where: { userId: { in: managerIds }, deletedAt: null }, select: { userId: true } }),
     prisma.globalCharacter.findMany({ where: { userId: { in: managerIds } }, select: { userId: true } }),
     prisma.globalLocation.findMany({ where: { userId: { in: managerIds } }, select: { userId: true } }),
     prisma.globalVoice.findMany({ where: { userId: { in: managerIds } }, select: { userId: true } }),
-    prisma.usageCost.findMany({
-      where: { userId: { in: accountIds } },
-      select: {
-        userId: true,
-        apiType: true,
-        model: true,
-        action: true,
-        metadata: true,
-        cost: true,
-        createdAt: true,
-      },
-    }),
+    accountIds.length > 0 && hasUsageGroupBy
+      ? prisma.usageCost.groupBy({
+          by: ['userId', 'apiType', 'model', 'action'],
+          where: { userId: { in: accountIds } },
+          _sum: { cost: true },
+          _count: { _all: true },
+          _max: { createdAt: true },
+        })
+      : Promise.resolve([]),
+    accountIds.length > 0 && !hasUsageGroupBy
+      ? prisma.usageCost.findMany({
+          where: { userId: { in: accountIds } },
+          select: {
+            userId: true,
+            apiType: true,
+            model: true,
+            action: true,
+            metadata: true,
+            cost: true,
+            createdAt: true,
+          },
+        })
+      : Promise.resolve([]),
   ])
   const dailyUsageByAccount = await getDailyUsageSnapshotMap(accountIds)
   const dailyUsageFor = (accountId: string): DailyUsagePayload | null => {
@@ -160,24 +197,42 @@ export const GET = apiHandler(async () => {
     return snapshot ? serializeDailyUsage(snapshot) : null
   }
 
-  const usageByAccount = buildModelUsageByAccount(costRows, new Set(accountIds))
+  const usageByAccount = hasUsageGroupBy
+    ? new Map<string, ModelUsageSummary>()
+    : buildModelUsageByAccount(legacyCostRows, new Set(accountIds))
+  if (hasUsageGroupBy) {
+    for (const row of groupedCostRows) {
+      if (isInternalUsageCostRecord({ model: row.model, action: row.action })) continue
+      const usageType = normalizeModelUsageType(row.apiType)
+      if (!usageType || !row.userId) continue
+      const current = usageByAccount.get(row.userId) || emptyModelUsageSummary()
+      addModelUsage(current, usageType, {
+        calls: row._count._all,
+        cost: toMoneyNumber(row._sum.cost),
+        lastUsedAt: row._max.createdAt instanceof Date ? row._max.createdAt.toISOString() : null,
+      })
+      usageByAccount.set(row.userId, current)
+    }
+  }
 
   const managerPaidSince = new Date(Date.now() - 90 * 86_400_000)
   const managerPaid90d = new Map<string, number>()
-  for (const managerId of managerIds) {
+  if (managerIds.length > 0) {
     const rows = await prisma.$queryRaw<Array<{ actorId: string; points: number }>>(Prisma.sql`
       SELECT t.actorId, ROUND(SUM(t.amount) * 100, 4) AS points FROM (
         SELECT CASE WHEN JSON_VALID(bt.billingMeta) THEN JSON_UNQUOTE(JSON_EXTRACT(bt.billingMeta, '$.quotaUserId')) END AS actorId,
           ABS(bt.amount) AS amount
         FROM balance_transactions bt
-        WHERE bt.userId = ${managerId} AND bt.type = 'consume' AND bt.createdAt >= ${managerPaidSince}
+        WHERE bt.userId IN (${Prisma.join(managerIds)}) AND bt.type = 'consume' AND bt.createdAt >= ${managerPaidSince}
         UNION ALL
         SELECT bt.relatedId AS actorId, ABS(bt.amount) AS amount
         FROM balance_transactions bt
-        WHERE bt.userId = ${managerId} AND bt.type = 'auto_allocate_out' AND bt.createdAt >= ${managerPaidSince}
+        WHERE bt.userId IN (${Prisma.join(managerIds)}) AND bt.type = 'auto_allocate_out' AND bt.createdAt >= ${managerPaidSince}
       ) t WHERE t.actorId IS NOT NULL GROUP BY t.actorId
     `)
-    for (const row of rows) managerPaid90d.set(row.actorId, Number(row.points) || 0)
+    for (const row of rows) {
+      managerPaid90d.set(row.actorId, (managerPaid90d.get(row.actorId) || 0) + (Number(row.points) || 0))
+    }
   }
 
   const usage = new Map(managerIds.map((id) => [id, { projects: 0, assets: 0 }]))
@@ -210,8 +265,8 @@ export const GET = apiHandler(async () => {
         usageToday: dailyUsageFor(manager.id),
       },
       subaccountCount: subaccounts.length,
-      // 平台 Admin 的接口只返回管理账号和汇总；角色子账号明细仅向所属管理账号返回。
-      subaccounts: operatorRole === 'admin' ? subaccounts : [],
+      // 平台 Admin 的接口只返回管理账号和汇总；角色子账号明细仅向所属团队主账号返回。
+      subaccounts: operatorRole !== 'super_admin' ? subaccounts : [],
       usage: {
         ...(usage.get(manager.id) || { projects: 0, assets: 0 }),
         ...modelUsage,
@@ -247,6 +302,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
 
   const actorId = authResult.session.user.actorId || authResult.session.user.id
   const operatorRole = normalizeAccountRole(authResult.session.user.role)
+  if (operatorRole !== 'super_admin' && !canAccessTeamWorkspaceManagement(authResult.session.user)) {
+    return forbidden('仅管理账号或已开通 Studio 工作室的账号可创建子账号。')
+  }
   const body = await request.json().catch(() => ({})) as Record<string, unknown>
   const accountType = readAccountType(body)
   const username = readUsername(body.username ?? body.name)
@@ -255,13 +313,20 @@ export const POST = apiHandler(async (request: NextRequest) => {
   if (operatorRole === 'super_admin' && accountType !== 'manager') {
     return forbidden('平台 Admin 只负责创建管理账号。角色子账号由所属管理账号创建。')
   }
-  if (operatorRole === 'admin' && accountType !== 'subaccount') {
+  if (operatorRole !== 'super_admin' && accountType !== 'subaccount') {
     return forbidden('管理账号只能创建自己工作区的角色子账号。')
+  }
+  if (accountType === 'subaccount') {
+    requireTeamWorkspaceMode(authResult.session)
   }
 
   const managerId = actorId
   const role: AccountRole = accountType === 'manager' ? 'admin' : 'writer'
-  const permissions = effectiveAccountPermissions(role)
+  const accountLayer = accountType === 'manager' ? 'team_admin' : 'team_member'
+  const billingOrigin = accountType === 'manager'
+    ? 'b2b_managed'
+    : (authResult.session.user.billingOrigin === 'self_serve' ? 'self_serve' : 'b2b_managed')
+  const permissions = effectiveAccountPermissions(role, undefined, { accountLayer, billingOrigin })
   const roleLabel = accountType === 'subaccount' ? readRoleLabel(body.roleLabel) : null
   const projectLeader = body.projectLeader === true && accountType === 'subaccount'
   if (body.projectLeader !== undefined && typeof body.projectLeader !== 'boolean') {
@@ -285,11 +350,90 @@ export const POST = apiHandler(async (request: NextRequest) => {
   const passwordHash = await bcrypt.hash(password, 12)
   try {
     const account = await prisma.$transaction(async (tx) => {
+      if (accountType === 'subaccount' && typeof tx.$queryRaw === 'function') {
+        const lockedProfiles = await tx.$queryRaw<Array<{
+          id: string
+          mode: string
+          seatLimit: number
+          teamSeatsFrozen: number | boolean
+        }>>(Prisma.sql`
+          SELECT id, mode, seatLimit, teamSeatsFrozen
+          FROM workspace_team_profiles
+          WHERE userId = ${managerId}
+          FOR UPDATE
+        `)
+        const profile = lockedProfiles[0]
+        if (profile) {
+          if (profile.mode !== 'team') {
+            throw new ApiError('FORBIDDEN', {
+              code: 'TEAM_MODE_REQUIRED',
+              message: '该功能仅支持团队版，请升级 Studio 团队版解锁多人协作。',
+            })
+          }
+          if (Boolean(profile.teamSeatsFrozen)) {
+            throw new ApiError('FORBIDDEN', {
+              code: 'TEAM_SUBSCRIPTION_EXPIRED',
+              message: '团队版订阅已到期，协作席位已冻结，请续费后添加成员。',
+            })
+          }
+          // BILL-059: Also verify live subscription expiry & locking seat count inside transaction
+          const ownerRows = await tx.$queryRaw<Array<{
+            role: string | null
+            accountLayer: string | null
+            billingOrigin: string | null
+          }>>(Prisma.sql`
+            SELECT role, accountLayer, billingOrigin
+            FROM user
+            WHERE id = ${managerId}
+            FOR UPDATE
+          `)
+          const subRows = await tx.$queryRaw<Array<{
+            status: string
+            currentPeriodEnd: Date | string
+          }>>(Prisma.sql`
+            SELECT status, currentPeriodEnd
+            FROM membership_subscriptions
+            WHERE workspaceOwnerId = ${managerId}
+            FOR UPDATE
+          `)
+          if (ownerRows[0] && isTeamWorkspaceSubscriptionExpired({
+            ...ownerRows[0],
+            membershipSubscription: subRows[0]
+              ? { status: subRows[0].status, currentPeriodEnd: new Date(subRows[0].currentPeriodEnd) }
+              : null,
+          })) {
+            throw new ApiError('FORBIDDEN', {
+              code: 'TEAM_SUBSCRIPTION_EXPIRED',
+              message: '团队版订阅已到期，协作席位已冻结，请续费后添加成员。',
+            })
+          }
+          const seatLimit = Math.max(1, Number(profile.seatLimit || 1))
+          const countRows = await tx.$queryRaw<Array<{ cnt: bigint | number }>>(Prisma.sql`
+            SELECT COUNT(*) AS cnt
+            FROM user
+            WHERE workspaceOwnerId = ${managerId}
+              AND id <> ${managerId}
+              AND status <> ${DELETED_ACCOUNT_STATUS}
+            FOR UPDATE
+          `)
+          const activeSubCount = Number(countRows[0]?.cnt || 0)
+          // Owner occupies 1 seat, so activeSubCount + 1 (owner) + 1 (new member) must be <= seatLimit.
+          if (activeSubCount + 2 > seatLimit) {
+            throw new ApiError('CONFLICT', {
+              code: 'TEAM_SEAT_LIMIT_REACHED',
+              message: `当前团队席位已满（上限 ${seatLimit} 人，含主账号），请先清理闲置成员或扩容席位。`,
+            })
+          }
+        }
+      }
+
       const created = await tx.user.create({
         data: {
           name: username,
           password: passwordHash,
           role,
+          accountLayer,
+          billingOrigin,
           projectLeader,
           roleLabel,
           status: 'active',
@@ -311,6 +455,16 @@ export const POST = apiHandler(async (request: NextRequest) => {
           totalSpent: 0,
         },
       })
+      if (accountType === 'manager') {
+        await tx.workspaceTeamProfile.create({
+          data: {
+            userId: created.id,
+            mode: 'team',
+            displayName: created.name || username,
+            seatLimit: 10,
+          },
+        })
+      }
       return created
     })
 

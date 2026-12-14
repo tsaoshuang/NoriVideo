@@ -8,6 +8,7 @@ type AccountRequestContext = {
   workspaceOwnerId?: string
   routeProjectId?: string
   routePathname?: string
+  routeMethod?: string
 }
 const accountPermissionStorage = new AsyncLocalStorage<AccountRequestContext>()
 
@@ -16,8 +17,9 @@ export function withAccountPermissionContext<T>(
   callback: () => T,
   routeProjectId?: string,
   routePathname?: string,
+  routeMethod?: string,
 ): T {
-  return accountPermissionStorage.run({ permissions, routeProjectId, routePathname }, callback)
+  return accountPermissionStorage.run({ permissions, routeProjectId, routePathname, routeMethod }, callback)
 }
 
 export function getAccountPermissionContext(): readonly AccountPermission[] {
@@ -31,6 +33,10 @@ export function getRouteProjectIdContext(): string | undefined {
 
 export function getRoutePathnameContext(): string | undefined {
   return accountPermissionStorage.getStore()?.routePathname
+}
+
+export function getRouteMethodContext(): string | undefined {
+  return accountPermissionStorage.getStore()?.routeMethod
 }
 
 /** Set only after the session principal has been checked against the database. */
@@ -62,6 +68,37 @@ export function resolveGenerationPayerId(walletUserId: string) {
   return context.workspaceOwnerId === walletUserId && context.actorId ? context.actorId : walletUserId
 }
 
+function toPayloadRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  return value as Record<string, unknown>
+}
+
+function readValidActorId(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 191) return null
+  return trimmed
+}
+
+/**
+ * Resolve the effective task actor ID from server-persisted or internal task payload.
+ * Precedence:
+ * 1. `payload.meta.quotaUserId`
+ * 2. `payload.actorId`
+ * 3. `payload.personalOwnerId`
+ * 4. `workspaceOwnerId`
+ */
+export function resolveTaskActorId(workspaceOwnerId: string, taskPayload: unknown): string {
+  const payload = toPayloadRecord(taskPayload)
+  const meta = toPayloadRecord(payload.meta)
+  return (
+    readValidActorId(meta.quotaUserId)
+    || readValidActorId(payload.actorId)
+    || readValidActorId(payload.personalOwnerId)
+    || workspaceOwnerId
+  )
+}
+
 /** Never accept quota ownership from a browser-supplied task payload. */
 export function buildTrustedTaskQuotaMeta(walletUserId: string, meta: Record<string, unknown>) {
   const trusted = { ...meta }
@@ -71,13 +108,41 @@ export function buildTrustedTaskQuotaMeta(walletUserId: string, meta: Record<str
   return trusted
 }
 
+/**
+ * Strip untrusted `actorId` / `personalOwnerId` fields supplied during an authenticated
+ * request context while preserving fields that match the verified actor/payer and
+ * keeping internal non-ALS caller fields intact.
+ */
+export function sanitizeTaskPayloadActorFields<T extends Record<string, unknown>>(
+  walletUserId: string,
+  payloadBase: T,
+  hasActorContext: boolean,
+): T {
+  if (!hasActorContext) {
+    return { ...payloadBase }
+  }
+  const payerId = resolveGenerationPayerId(walletUserId)
+  const sanitized = { ...payloadBase } as Record<string, unknown>
+
+  const actorField = readValidActorId(sanitized.actorId)
+  if (actorField !== payerId) {
+    delete sanitized.actorId
+  } else {
+    sanitized.actorId = payerId
+  }
+
+  const personalOwnerField = readValidActorId(sanitized.personalOwnerId)
+  if (personalOwnerField !== payerId) {
+    delete sanitized.personalOwnerId
+  } else {
+    sanitized.personalOwnerId = payerId
+  }
+
+  return sanitized as T
+}
+
 /** Restore only server-persisted task metadata inside its isolated worker turn. */
 export function withTaskQuotaContext<T>(walletUserId: string, taskPayload: unknown, callback: () => T) {
-  const payload = taskPayload && typeof taskPayload === 'object' && !Array.isArray(taskPayload)
-    ? taskPayload as Record<string, unknown> : {}
-  const meta = payload.meta && typeof payload.meta === 'object' && !Array.isArray(payload.meta)
-    ? payload.meta as Record<string, unknown> : {}
-  const actor = typeof meta.quotaUserId === 'string' && meta.quotaUserId.trim() && meta.quotaUserId.length <= 191
-    ? meta.quotaUserId : walletUserId
+  const actor = resolveTaskActorId(walletUserId, taskPayload)
   return accountPermissionStorage.run({ permissions: [], actorId: actor, workspaceOwnerId: walletUserId }, callback)
 }

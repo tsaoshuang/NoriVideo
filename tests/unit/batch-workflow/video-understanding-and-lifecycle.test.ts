@@ -61,7 +61,8 @@ describe('Dual-engine S1 video understanding contract', () => {
     expect(normalizeVideoUnderstandingModel('ark::doubao-seed-2-1-pro-260628')).toBe('doubao-seed-2-1-pro')
     expect(normalizeVideoUnderstandingModel(undefined)).toBe(DEFAULT_WORKFLOW_MODEL_CONFIG.videoUnderstandingModel)
 
-    expect(resolveVideoUnderstandingModelLabel('openlux::gemini-3.8-flash')).toBe('Gemini 3.8 Flash')
+    expect(resolveVideoUnderstandingModelLabel('openlux::gemini-3.8-flash')).toBe('Gemini 3.6 Flash')
+    expect(resolveVideoUnderstandingModelLabel('openlux::gemini-3.6-flash')).toBe('Gemini 3.6 Flash')
     expect(resolveVideoUnderstandingModelLabel('doubao-seed-2-1-pro-260628')).toBe('豆包 Seed 2.1 Pro')
 
     const cfg = normalizeWorkflowModelConfig({ videoUnderstandingModel: 'gemini-3.8-flash' })
@@ -70,13 +71,13 @@ describe('Dual-engine S1 video understanding contract', () => {
 
   it('builds the OpenLux native Gemini v1beta generateContent endpoint cleanly', () => {
     expect(resolveOpenLuxGeminiVideoEndpoint('https://api.openlux.ai/v1')).toBe(
-      'https://api.openlux.ai/v1beta/models/gemini-3.8-flash:generateContent',
+      'https://api.openlux.ai/v1beta/models/gemini-3.6-flash:generateContent',
     )
     expect(resolveOpenLuxGeminiVideoEndpoint('https://api.openlux.ai/v1/')).toBe(
-      'https://api.openlux.ai/v1beta/models/gemini-3.8-flash:generateContent',
+      'https://api.openlux.ai/v1beta/models/gemini-3.6-flash:generateContent',
     )
     expect(resolveOpenLuxGeminiVideoEndpoint('https://custom.proxy.example')).toBe(
-      'https://custom.proxy.example/v1beta/models/gemini-3.8-flash:generateContent',
+      'https://custom.proxy.example/v1beta/models/gemini-3.6-flash:generateContent',
     )
   })
 
@@ -130,7 +131,7 @@ describe('Dual-engine S1 video understanding contract', () => {
 
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     const [calledUrl, calledInit] = (fetchImpl as unknown as ReturnType<typeof vi.fn>).mock.calls[0]
-    expect(calledUrl).toBe('https://api.openlux.ai/v1beta/models/gemini-3.8-flash:generateContent')
+    expect(calledUrl).toBe('https://api.openlux.ai/v1beta/models/gemini-3.6-flash:generateContent')
     expect((calledInit.headers as Record<string, string>)['x-goog-api-key']).toBe('sk-test-openlux-key')
 
     const body = JSON.parse(String(calledInit.body))
@@ -143,14 +144,14 @@ describe('Dual-engine S1 video understanding contract', () => {
     expect(body.contents[0].parts[1].text).toContain('12.50 秒')
     expect(body.contents[0].parts[1].text).toContain('00:03.2')
 
-    expect(result.model).toBe('openlux::gemini-3.8-flash')
+    expect(result.model).toBe('openlux::gemini-3.6-flash')
     expect(result.durationSeconds).toBe(12.5)
     expect(result.cutHints).toEqual([3.2, 7.8])
     expect(result.json).toMatchObject({ title: '测试短片' })
     expect(result.usage).toEqual({ inputTokens: 320, outputTokens: 110 })
     expect(dispose).toHaveBeenCalledTimes(1)
     expect(openLuxMocks.recordTextUsage).toHaveBeenCalledWith({
-      model: 'openlux::gemini-3.8-flash',
+      model: 'openlux::gemini-3.6-flash',
       inputTokens: 320,
       outputTokens: 110,
     })
@@ -181,8 +182,12 @@ describe('Workflow navigation 404 prevention & lifecycle guards', () => {
 
   it('provides back-to-project navigation, work actions, and deleted-project guard in BatchWorkflowClient', () => {
     const client = readSource('src/components/batch-workflow/BatchWorkflowClient.tsx')
+    const moreMenu = readSource('src/components/batch-workflow/WorkflowMoreMenu.tsx')
     expect(client).toContain('data-testid="wf-back-to-project"')
-    expect(client).toContain('data-testid="wf-work-actions-trigger"')
+    expect(client).toContain('<WorkflowMoreMenu entries={moreMenuEntries} />')
+    expect(moreMenu).toContain('data-testid="wf-more-menu-trigger"')
+    expect(client).toContain("id: 'rename'")
+    expect(client).toContain("id: 'delete'")
     expect(client).toContain('data-testid="wf-project-unavailable"')
     expect(client).toContain("openModelPopover === 'video_understanding'")
     expect(client).toContain('rememberProjectCreationMode(projectId, \'batch_workflow\')')

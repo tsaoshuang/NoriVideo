@@ -6,8 +6,20 @@ type AsyncStorageLike<T> = {
 }
 
 function createLogContextStorage(): AsyncStorageLike<LogContext> | null {
-  if (typeof window !== 'undefined') return null
+  if (typeof window !== 'undefined' && typeof process === 'undefined') return null
   try {
+    const getBuiltin = (process as typeof process & {
+      getBuiltinModule?: (id: string) => unknown
+    }).getBuiltinModule
+    if (typeof getBuiltin === 'function') {
+      const builtin = getBuiltin('node:async_hooks') as {
+        AsyncLocalStorage?: new <T>() => AsyncStorageLike<T>
+      } | undefined
+      if (builtin?.AsyncLocalStorage) {
+        return new builtin.AsyncLocalStorage<LogContext>()
+      }
+    }
+
     const runtime = globalThis as typeof globalThis & {
       __non_webpack_require__?: (id: string) => unknown
     }
@@ -27,10 +39,11 @@ function createLogContextStorage(): AsyncStorageLike<LogContext> | null {
 }
 
 const logContextStorage = createLogContextStorage()
-let fallbackContext: LogContext = {}
 
 function getCurrentContext(): LogContext {
-  return logContextStorage?.getStore() || fallbackContext
+  // Never share a module-global mutable fallback across concurrent tasks:
+  // when AsyncLocalStorage is unavailable, return an isolated empty context.
+  return logContextStorage?.getStore() || {}
 }
 
 export function withLogContext<T>(context: LogContext, fn: () => Promise<T>): Promise<T>
@@ -40,17 +53,7 @@ export function withLogContext<T>(context: LogContext, fn: () => T | Promise<T>)
   if (logContextStorage) {
     return logContextStorage.run(merged, fn)
   }
-
-  const previous = fallbackContext
-  fallbackContext = merged
-  const result = fn()
-  if (result && typeof (result as PromiseLike<T>).then === 'function') {
-    return (result as Promise<T>).finally(() => {
-      fallbackContext = previous
-    })
-  }
-  fallbackContext = previous
-  return result
+  return fn()
 }
 
 export function getLogContext(): LogContext {
@@ -65,8 +68,5 @@ export function setLogContext(context: Partial<LogContext>): void {
 
   if (logContextStorage) {
     logContextStorage.enterWith(merged)
-    return
   }
-
-  fallbackContext = merged
 }

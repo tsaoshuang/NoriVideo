@@ -49,8 +49,8 @@ export async function createChannel(input: CreateChannelInput): Promise<MpChanne
   if (!name || [...name].length > 20) throw new MpApiError('MP_VALIDATION', { message: '渠道名称需要 1–20 字' })
   const mpWorkId = input.mpWorkId ?? null
   const topicId = mpWorkId ? null : (input.topicId ?? null)
-  if (mpWorkId) {
-    const active = await prisma.mpChannel.count({ where: { mpWorkId, archived: false } })
+  if (mpWorkId && input.kind === 'creator') {
+    const active = await prisma.mpChannel.count({ where: { mpWorkId, kind: 'creator', archived: false } })
     if (active >= MP_CHANNEL_MAX_ACTIVE) throw new MpApiError('MP_INVALID_STATE', { message: `未归档渠道不能超过 ${MP_CHANNEL_MAX_ACTIVE} 个` })
   }
   for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -123,7 +123,7 @@ export async function listChannels(workId: string): Promise<ChannelsOverview> {
   const work = await prisma.mpWork.findUnique({ where: { workId }, select: { id: true, slug: true, status: true } })
   const available = !!work && (work.status === 'live' || work.status === 'scheduled')
   if (!work || !available) return { available: false, slug: work?.slug ?? null, urlLinkEnabled: urlLinkEnabled(), channels: [] }
-  const rows = await prisma.mpChannel.findMany({ where: { mpWorkId: work.id, archived: false }, orderBy: { createdAt: 'desc' } })
+  const rows = await prisma.mpChannel.findMany({ where: { mpWorkId: work.id, kind: 'creator', archived: false }, orderBy: { createdAt: 'desc' } })
   const ids = rows.map((row) => row.id)
   const since = new Date(Date.now() - STATS_WINDOW_MS)
   const [newUserGroups, playEvents] = ids.length
@@ -162,7 +162,7 @@ async function freshOrRenewLink(channel: MpChannel): Promise<{ urlLink: string; 
 export async function renewChannelUrlLink(workId: string, channelId: string): Promise<{ urlLink: string; urlLinkExpiresAt: string }> {
   if (!urlLinkEnabled()) throw new MpApiError('MP_INVALID_STATE', { message: '外链功能未开启' })
   const work = await prisma.mpWork.findUnique({ where: { workId }, select: { id: true } })
-  const channel = work ? await prisma.mpChannel.findFirst({ where: { id: channelId, mpWorkId: work.id } }) : null
+  const channel = work ? await prisma.mpChannel.findFirst({ where: { id: channelId, mpWorkId: work.id, kind: 'creator' } }) : null
   if (!channel) throw new MpApiError('MP_VALIDATION', { message: '渠道不存在' })
   if (channel.archived) throw new MpApiError('MP_INVALID_STATE', { message: '渠道已归档' })
   return freshOrRenewLink(channel)
@@ -179,7 +179,7 @@ export async function renewOpsChannelUrlLink(channelId: string): Promise<{ urlLi
 export async function archiveChannel(workId: string, channelId: string): Promise<{ ok: true }> {
   const work = await prisma.mpWork.findUnique({ where: { workId }, select: { id: true } })
   const result = work
-    ? await prisma.mpChannel.updateMany({ where: { id: channelId, mpWorkId: work.id, archived: false }, data: { archived: true } })
+    ? await prisma.mpChannel.updateMany({ where: { id: channelId, mpWorkId: work.id, kind: 'creator', archived: false }, data: { archived: true } })
     : { count: 0 }
   if (result.count === 0) throw new MpApiError('MP_VALIDATION', { message: '渠道不存在' })
   return { ok: true }

@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
-import { forbidden, isErrorResponse, notFound, requireAdminAuth } from '@/lib/api-auth'
+import { forbidden, isErrorResponse, notFound, requireTeamManagerAuth } from '@/lib/api-auth'
 import { logInfo } from '@/lib/logging/core'
-import { normalizeAccountRole } from '@/lib/account/permissions'
 import { getActivityDetail } from '@/lib/account/activity-stats'
 import { parseActivityRange } from '@/lib/account/activity-stats-shared'
 
@@ -15,11 +14,11 @@ export const GET = apiHandler(async (
   request: NextRequest,
   context: { params: Promise<{ userId: string }> },
 ) => {
-  const authResult = await requireAdminAuth()
+  const authResult = await requireTeamManagerAuth()
   if (isErrorResponse(authResult)) return authResult
 
-  if (normalizeAccountRole(authResult.session.user.role) !== 'admin') {
-    return forbidden('仅管理员可以查看工作监督。')
+  if (authResult.session.user.role === 'super_admin') {
+    return forbidden('仅团队管理员可以查看工作监督。')
   }
 
   const managerId = authResult.session.user.actorId || authResult.session.user.id

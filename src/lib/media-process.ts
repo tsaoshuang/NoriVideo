@@ -1,4 +1,5 @@
 import { downloadAndUploadVideo, generateUniqueKey, toFetchableUrl, uploadObject } from '@/lib/storage'
+import { remuxMp4Faststart } from '@/lib/media/mp4-faststart'
 
 export interface ProcessMediaOptions {
   source: string | Buffer
@@ -88,8 +89,11 @@ export async function processMediaResult(options: ProcessMediaOptions): Promise<
       if (base64Start === -1) throw new Error('无法解析 data: URL')
       const declaredContentType = source.slice(5, base64Start)
       const base64Data = source.substring(base64Start + 8)
-      const buffer = Buffer.from(base64Data, 'base64') as Buffer
-      const ext = resolveExtFromBuffer(buffer, type, declaredContentType)
+      const rawBuffer = Buffer.from(base64Data, 'base64') as Buffer
+      const ext = resolveExtFromBuffer(rawBuffer, type, declaredContentType)
+      const buffer = type === 'video' && ext === 'mp4'
+        ? await remuxMp4Faststart(rawBuffer)
+        : rawBuffer
       const key = generateUniqueKey(`${keyPrefix}-${targetId}`, ext)
       const contentType = resolveContentType(ext)
       return await uploadObject(buffer, key, undefined, contentType)
@@ -113,7 +117,10 @@ export async function processMediaResult(options: ProcessMediaOptions): Promise<
   }
 
   const ext = resolveExtFromBuffer(source, type)
+  const payload = type === 'video' && ext === 'mp4'
+    ? await remuxMp4Faststart(source)
+    : source
   const key = generateUniqueKey(`${keyPrefix}-${targetId}`, ext)
   const contentType = resolveContentType(ext)
-  return await uploadObject(source, key, undefined, contentType)
+  return await uploadObject(payload, key, undefined, contentType)
 }

@@ -86,7 +86,7 @@ export function useEditorState({ episodeId, initialProject }: UseEditorStateProp
 
     const splitClip = useCallback((clipId: string, offsetFrames: number) => {
         const newClipId = generateClipId()
-        commitProject(current => {
+        const changed = commitProject(current => {
             const index = current.timeline.findIndex(clip => clip.id === clipId)
             if (index < 0) return current
             const clip = current.timeline[index]
@@ -110,7 +110,7 @@ export function useEditorState({ episodeId, initialProject }: UseEditorStateProp
                         ...(movedStart === undefined ? {} : { timelineStartFrame: movedStart }),
                     }] : []
                 }),
-            } : sourceAudio
+            } : sourceAudio ? { ...sourceAudio } : sourceAudio
             const secondAudio = sourceAudio?.segments ? {
                 ...sourceAudio,
                 segments: sourceAudio.segments.flatMap(segment => {
@@ -127,38 +127,61 @@ export function useEditorState({ episodeId, initialProject }: UseEditorStateProp
                         ...(movedStart === undefined ? {} : { timelineStartFrame: movedStart }),
                     }] : []
                 }),
-            } : sourceAudio
+            } : sourceAudio ? { ...sourceAudio } : sourceAudio
             const first: VideoClip = {
                 ...clip,
                 durationInFrames: splitAt,
                 trim: { from: sourceFrom, to: sourceFrom + splitAt },
                 transition: undefined,
                 sourceAudio: firstAudio,
+                metadata: clip.metadata ? { ...clip.metadata } : clip.metadata,
             }
             const second: VideoClip = {
                 ...clip,
                 id: newClipId,
                 durationInFrames: clip.durationInFrames - splitAt,
                 trim: { from: sourceFrom + splitAt, to: sourceTo },
+                transition: clip.transition ? { ...clip.transition } : clip.transition,
                 sourceAudio: secondAudio,
+                metadata: clip.metadata ? { ...clip.metadata } : clip.metadata,
             }
             const timeline = [...current.timeline]
             timeline.splice(index, 1, first, second)
             return { ...current, timeline }
         })
-        return newClipId
+        return changed ? newClipId : null
     }, [commitProject])
 
     const duplicateClip = useCallback((clipId: string) => {
         const newClipId = generateClipId()
-        commitProject(current => {
+        const changed = commitProject(current => {
             const index = current.timeline.findIndex(clip => clip.id === clipId)
             if (index < 0) return current
+            const original = current.timeline[index]
+            const cloned: VideoClip = {
+                ...original,
+                id: newClipId,
+                trim: original.trim ? { ...original.trim } : undefined,
+                transition: original.transition ? { ...original.transition } : undefined,
+                metadata: { ...original.metadata },
+                sourceAudio: original.sourceAudio
+                    ? {
+                        ...original.sourceAudio,
+                        segments: original.sourceAudio.segments?.map((segment) => ({
+                            ...segment,
+                            id: `${segment.id}:dup:${newClipId}`,
+                            ...(Number.isFinite(segment.timelineStartFrame)
+                                ? { timelineStartFrame: Math.max(0, Math.round(segment.timelineStartFrame!) + original.durationInFrames) }
+                                : {}),
+                        })),
+                    }
+                    : undefined,
+            }
             const timeline = [...current.timeline]
-            timeline.splice(index + 1, 0, { ...current.timeline[index], id: newClipId })
+            timeline.splice(index + 1, 0, cloned)
             return { ...current, timeline }
         })
-        return newClipId
+        return changed ? newClipId : null
     }, [commitProject])
 
     const addBgm = useCallback((bgm: Omit<BgmClip, 'id'>) => {

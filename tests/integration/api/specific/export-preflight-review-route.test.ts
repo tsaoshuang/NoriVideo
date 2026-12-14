@@ -43,6 +43,13 @@ vi.mock('@/lib/workers/handlers/resolve-analysis-model', () => ({
 vi.mock('@/lib/novel-promotion/export-preflight-review', () => ({
   runExportPreflightReview: runExportPreflightReviewMock,
 }))
+vi.mock('@/lib/platform-services/config', () => ({
+  getPlatformServiceConfigResponse: vi.fn(() => ({ models: [], catalogRoutes: [] })),
+}))
+vi.mock('@/lib/platform-services/model-selection', () => ({
+  viewerContextFromSession: vi.fn(() => ({ userId: 'user-1' })),
+  resolveModelKeyForViewer: vi.fn((_cfg: unknown, key: string) => ({ allowed: true, modelKey: key, runtimeModelKey: key })),
+}))
 
 describe('api specific - export preflight review route', () => {
   beforeEach(() => {

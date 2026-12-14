@@ -85,9 +85,13 @@ const prismaMock = vi.hoisted(() => ({
     update: vi.fn<(input: { data?: Record<string, unknown>; where?: Record<string, unknown> }) => Promise<Record<string, never>>>(
       async () => ({}),
     ),
+    updateMany: vi.fn<(input: { data?: Record<string, unknown>; where?: Record<string, unknown> }) => Promise<{ count: number }>>(
+      async () => ({ count: 1 }),
+    ),
   },
   characterAppearance: {
     update: vi.fn(async () => ({})),
+    updateMany: vi.fn(async () => ({ count: 1 })),
   },
 }))
 
@@ -204,12 +208,15 @@ describe('worker reference-to-character', () => {
     ])
     expect(options.aspectRatio).toBe(CHARACTER_IMAGE_BANANA_RATIO)
 
-    const updateArg = prismaMock.globalCharacterAppearance.update.mock.calls[0]?.[0] as {
+    const updateArg = prismaMock.globalCharacterAppearance.updateMany.mock.calls[0]?.[0] as {
       data?: Record<string, unknown>
       where?: Record<string, unknown>
     } | undefined
     const updateData = updateArg?.data || {}
-    expect(updateArg?.where).toEqual({ id: 'appearance-1' })
+    expect(updateArg?.where).toEqual({
+      id: 'appearance-1',
+      character: { userId: 'user-1' },
+    })
     expect(updateData.description).toBe('AI_EXTRACTED_DESCRIPTION')
     expect(typeof updateData.imageUrls).toBe('string')
     expect(updateData.imageUrl).toMatch(/^cos\/reference-key-\d+\.jpg$/)

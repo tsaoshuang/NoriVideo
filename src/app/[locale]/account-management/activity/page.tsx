@@ -2,6 +2,7 @@ import type { Session } from 'next-auth'
 import { getServerSession } from 'next-auth/next'
 import { redirect } from 'next/navigation'
 import { FosStaffActivityClient } from '@/components/frameos/FosStaffActivityClient'
+import { canAccessTeamWorkspaceManagement } from '@/lib/account/hierarchy'
 import { authOptions } from '@/lib/auth'
 
 export default async function StaffActivityPage({
@@ -14,7 +15,7 @@ export default async function StaffActivityPage({
 
   if (!session?.user) redirect(`/${locale}/auth/signin`)
   if (session.user.role === 'super_admin') redirect(`/${locale}/admin/accounts`)
-  if (session.user.role !== 'admin') redirect(`/${locale}/projects`)
+  if (!canAccessTeamWorkspaceManagement(session.user)) redirect(`/${locale}/works`)
 
   return <FosStaffActivityClient />
 }

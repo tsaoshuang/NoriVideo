@@ -15,7 +15,7 @@ export const CANVAS_LEGACY_PANORAMA_ASPECT_RATIO = '2:1' as const
 export const CANVAS_VIDEO_ASPECT_RATIOS = ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9', 'adaptive'] as const
 export const CANVAS_VIDEO_RESOLUTIONS = ['480p', '720p', '1080p', '4k'] as const
 export const CANVAS_VIDEO_DURATION_MIN = 4
-export const CANVAS_VIDEO_DURATION_MAX = 30
+export const CANVAS_VIDEO_DURATION_MAX = 45
 export const CANVAS_VIDEO_FPS_MIN = 1
 export const CANVAS_VIDEO_FPS_MAX = 120
 
@@ -41,7 +41,10 @@ export function resolveCanvasSuperresolveGenerationResolution(
   return lower[lower.length - 1]
 }
 
-export type CanvasImageAspectRatio = (typeof CANVAS_IMAGE_ASPECT_RATIOS)[number]
+export type CanvasImageAspectRatio =
+  | (typeof CANVAS_IMAGE_ASPECT_RATIOS)[number]
+  | '3:2'
+  | '2:3'
 export type CanvasImageGenerationAspectRatio = CanvasImageAspectRatio
 export type CanvasImageResolution = (typeof CANVAS_IMAGE_RESOLUTIONS)[number]
 export type CanvasImageQuality = (typeof CANVAS_IMAGE_QUALITIES)[number]
@@ -49,6 +52,71 @@ export type CanvasVideoAspectRatio = (typeof CANVAS_VIDEO_ASPECT_RATIOS)[number]
 export type CanvasVideoResolution = (typeof CANVAS_VIDEO_RESOLUTIONS)[number]
 export type CanvasVideoInputMode = 'text' | 'image' | 'firstlastframe'
 export type CanvasVideoEditorMode = CanvasVideoInputMode
+
+export const BOPBOP_GPT_IMAGE_ASPECT_RATIOS = [
+  '1:1',
+  '3:2',
+  '2:3',
+  '16:9',
+  '9:16',
+  '4:3',
+  '3:4',
+] as const
+
+const ALL_CANVAS_IMAGE_ASPECT_RATIOS: readonly CanvasImageAspectRatio[] = [
+  '16:9',
+  '9:16',
+  '21:9',
+  '4:3',
+  '3:4',
+  '1:1',
+  '3:2',
+  '2:3',
+]
+
+function normalizeModelKeyText(value: unknown): string {
+  return typeof value === 'string' ? value.trim().toLowerCase() : ''
+}
+
+export function isBopbopModelKey(value: unknown): boolean {
+  return normalizeModelKeyText(value).startsWith('bopbop::')
+}
+
+export function isBopbopGptImageModelKey(value: unknown): boolean {
+  const modelKey = normalizeModelKeyText(value)
+  return modelKey === 'bopbop::gpt-image-2.5' || modelKey === 'bopbop::gpt-image-2.5-sunburst'
+}
+
+export function isBopbopSeedanceVideoModelKey(value: unknown): boolean {
+  return normalizeModelKeyText(value).startsWith('bopbop::seedance')
+}
+
+export function isBopbopHappywanVideoModelKey(value: unknown): boolean {
+  return normalizeModelKeyText(value).startsWith('bopbop::happywan')
+}
+
+// Reference audio and the output-audio switch are independent capabilities.
+export function videoSoundPolicy(runtimeKey: unknown): 'default-on' | 'provider' | null {
+  if (isBopbopHappywanVideoModelKey(runtimeKey)) return 'default-on'
+  return isBopbopSeedanceVideoModelKey(runtimeKey) ? 'provider' : null
+}
+
+export function isBopbopSeedance25VideoModelKey(value: unknown): boolean {
+  const modelKey = normalizeModelKeyText(value)
+  return modelKey === 'bopbop::seedance2.5' || modelKey === 'bopbop::seedance2.5-flash'
+}
+
+export function isBytestreamHappywanVideoModelKey(value: unknown): boolean {
+  return normalizeModelKeyText(value).startsWith('bytestream::happywan')
+}
+
+export function isBytestreamSeedance20VideoModelKey(value: unknown): boolean {
+  return /^bytestream::doubao-seedance-2-0(?:-|$)/.test(normalizeModelKeyText(value))
+}
+
+export function isBytestreamWanVideoModelKey(value: unknown): boolean {
+  return /^bytestream::wan3\.0-video(?:-|$)/.test(normalizeModelKeyText(value))
+}
 
 export function isSeedance25VideoModelKey(value: unknown): boolean {
   if (typeof value !== 'string') return false
@@ -62,15 +130,126 @@ export function isSeedance25VideoModelKey(value: unknown): boolean {
     || modelKey === 'ailink::doubao-seedance-2-5-flash'
     || modelKey === 'topenrouter::doubao-seedance-2-5-260628'
     || modelKey === 'topenrouter::doubao-seedance-2-5-260628-exp'
+    || modelKey === 'bytestream::doubao-seedance-2-5'
+    || modelKey === 'bytestream::doubao-seedance-2-5-flash'
     || modelKey === 'doubao-seedance-2-5-260628'
     || modelKey === 'doubao-seedance-2-5-260628-intl'
+}
+
+export type VideoModelSurfaceFlags = {
+  supportsOmniReferenceTaskMode: boolean
+  omniReferenceTaskModes: readonly CanvasVideoOmniReferenceTaskType[]
+  supportsAdaptiveAspectRatio: boolean
+  supportsAudioOnlyReference: boolean
+  supportsFirstFrame: boolean
+}
+
+function buildVideoModelSurfaceFlags(
+  overrides: Partial<VideoModelSurfaceFlags> = {},
+): VideoModelSurfaceFlags {
+  return {
+    supportsOmniReferenceTaskMode: false,
+    omniReferenceTaskModes: [],
+    supportsAdaptiveAspectRatio: false,
+    supportsAudioOnlyReference: false,
+    supportsFirstFrame: false,
+    ...overrides,
+  }
+}
+
+export function resolveVideoModelSurfaceFlags(modelKey: unknown): VideoModelSurfaceFlags {
+  const normalized = normalizeModelKeyText(modelKey)
+  if (normalized === 'bopbop::seedance2.5') {
+    return buildVideoModelSurfaceFlags({
+      supportsOmniReferenceTaskMode: true,
+      omniReferenceTaskModes: ['auto', 'edit'],
+    })
+  }
+  if (normalized === 'bopbop::seedance2.5-flash' || isBopbopHappywanVideoModelKey(normalized)) {
+    return buildVideoModelSurfaceFlags()
+  }
+  if (isBopbopSeedanceVideoModelKey(normalized)) {
+    return buildVideoModelSurfaceFlags({
+      supportsAdaptiveAspectRatio: true,
+    })
+  }
+  if (isBytestreamHappywanVideoModelKey(normalized) || normalized === 'nori::happywan-prime') {
+    return buildVideoModelSurfaceFlags({
+      supportsOmniReferenceTaskMode: true,
+      omniReferenceTaskModes: ['auto', 'reference', 'edit', 'extend'],
+      supportsAdaptiveAspectRatio: true,
+      supportsAudioOnlyReference: true,
+      supportsFirstFrame: true,
+    })
+  }
+  if (isBytestreamSeedance20VideoModelKey(normalized) || isBytestreamWanVideoModelKey(normalized)) {
+    return buildVideoModelSurfaceFlags({
+      supportsAdaptiveAspectRatio: true,
+      supportsAudioOnlyReference: true,
+      supportsFirstFrame: true,
+    })
+  }
+  const isLegacySeedance25 = isSeedance25VideoModelKey(normalized)
+  return buildVideoModelSurfaceFlags({
+    supportsOmniReferenceTaskMode: isLegacySeedance25,
+    omniReferenceTaskModes: isLegacySeedance25 ? ['auto', 'edit', 'extend'] : [],
+    supportsAdaptiveAspectRatio: isLegacySeedance25,
+    supportsAudioOnlyReference: isLegacySeedance25,
+    supportsFirstFrame: true,
+  })
+}
+
+export function omniReferenceTaskModesForVideoModel(
+  modelKey: unknown,
+): readonly CanvasVideoOmniReferenceTaskType[] {
+  return resolveVideoModelSurfaceFlags(modelKey).omniReferenceTaskModes
+}
+
+export function supportsOmniReferenceTaskModeForVideoModel(modelKey: unknown): boolean {
+  return resolveVideoModelSurfaceFlags(modelKey).supportsOmniReferenceTaskMode
+}
+
+export function supportsAdaptiveAspectRatioForVideoModel(modelKey: unknown): boolean {
+  return resolveVideoModelSurfaceFlags(modelKey).supportsAdaptiveAspectRatio
+}
+
+export function supportsAudioOnlyReferenceForVideoModel(modelKey: unknown): boolean {
+  return resolveVideoModelSurfaceFlags(modelKey).supportsAudioOnlyReference
+}
+
+export function supportsFirstFrameForVideoModel(modelKey: unknown): boolean {
+  return resolveVideoModelSurfaceFlags(modelKey).supportsFirstFrame
+}
+
+export function canvasImageAspectRatioOptions(
+  modelKey?: unknown,
+  explicitOptions?: unknown,
+): readonly CanvasImageAspectRatio[] {
+  if (Array.isArray(explicitOptions)) {
+    const valid = new Set<string>(ALL_CANVAS_IMAGE_ASPECT_RATIOS)
+    const parsed = Array.from(new Set(
+      explicitOptions
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter((item): item is CanvasImageAspectRatio => valid.has(item)),
+    ))
+    if (parsed.length > 0) return parsed
+  }
+  if (isBopbopGptImageModelKey(modelKey)) {
+    return BOPBOP_GPT_IMAGE_ASPECT_RATIOS
+  }
+  return CANVAS_IMAGE_ASPECT_RATIOS
 }
 
 export function canvasVideoAspectRatioOptions(
   modelKey: unknown,
   inputMode: CanvasVideoInputMode,
+  supportsAdaptiveAspectRatio?: boolean,
 ): readonly CanvasVideoAspectRatio[] {
-  if (isSeedance25VideoModelKey(modelKey)) {
+  const allowAdaptive = typeof supportsAdaptiveAspectRatio === 'boolean'
+    ? supportsAdaptiveAspectRatio
+    : supportsAdaptiveAspectRatioForVideoModel(modelKey)
+  if (allowAdaptive) {
     return inputMode === 'firstlastframe' ? ['adaptive'] : CANVAS_VIDEO_ASPECT_RATIOS
   }
   return CANVAS_VIDEO_ASPECT_RATIOS.filter((value) => value !== 'adaptive')
@@ -167,15 +346,24 @@ export function canvasPanoramaEditorAspectRatio(value: unknown): typeof CANVAS_P
 
 export function normalizeCanvasImageGenerationOptions(
   value: unknown,
-  settings: { allowPanorama?: boolean } = {},
+  settings: { allowPanorama?: boolean; modelKey?: string; allowedAspectRatios?: readonly string[] } = {},
 ): CanvasImageGenerationOptions {
   const options = record(value)
+  const baseAspectRatios = settings.allowedAspectRatios?.length
+    ? canvasImageAspectRatioOptions(settings.modelKey, settings.allowedAspectRatios)
+    : settings.modelKey
+      ? canvasImageAspectRatioOptions(settings.modelKey)
+      : ALL_CANVAS_IMAGE_ASPECT_RATIOS
+  const candidateAspectRatios = settings.allowPanorama
+    ? [...baseAspectRatios, CANVAS_LEGACY_PANORAMA_ASPECT_RATIO]
+    : baseAspectRatios
+  const fallbackAspectRatio = candidateAspectRatios.includes('16:9')
+    ? '16:9'
+    : (candidateAspectRatios[0] as CanvasImageAspectRatio | typeof CANVAS_LEGACY_PANORAMA_ASPECT_RATIO) || '16:9'
   const selectedAspectRatio = choice({
     value: options.aspectRatio,
-    values: settings.allowPanorama
-      ? [...CANVAS_IMAGE_ASPECT_RATIOS, CANVAS_LEGACY_PANORAMA_ASPECT_RATIO]
-      : CANVAS_IMAGE_ASPECT_RATIOS,
-    fallback: '16:9',
+    values: candidateAspectRatios,
+    fallback: fallbackAspectRatio,
     label: '图片比例',
   })
   return {

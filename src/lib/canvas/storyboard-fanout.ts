@@ -7,6 +7,7 @@ import { composeCanvasGlobalStylePrompt } from '@/lib/canvas/global-style-prompt
 import { bindCanvasToolboxTaskToNode, projectCanvasToolboxTaskTerminal } from '@/lib/canvas/toolbox-node-binding'
 import { MAX_CANVAS_EDGES, MAX_CANVAS_NODES } from '@/lib/canvas/document'
 import { recordCanvasSnapshotInTransaction } from '@/lib/canvas/persistence'
+import { sortAndStripCreatedAt } from '@/lib/canvas/sort-rows'
 import type { CanvasStoryboardShot } from '@/lib/canvas/storyboard-plan'
 import { resolveProjectModelCapabilityGenerationOptions } from '@/lib/config-service'
 import { workspaceUserWhere } from '@/lib/collaboration/access'
@@ -458,10 +459,9 @@ async function prepareStoryboardGraph(input: {
         throw new Error('画布 revision 已变化，连续故事版建图已安全中止。')
       }
       canvasRevision += 1
-      const [snapshotNodes, snapshotEdges] = await Promise.all([
+      const [rawSnapshotNodes, rawSnapshotEdges] = await Promise.all([
         tx.canvasNode.findMany({
           where: { canvasId: input.payload.canvasId },
-          orderBy: { createdAt: 'asc' },
           select: {
             id: true,
             type: true,
@@ -473,11 +473,11 @@ async function prepareStoryboardGraph(input: {
             runId: true,
             mediaObjectId: true,
             parentNodeId: true,
+            createdAt: true,
           },
         }),
         tx.canvasEdge.findMany({
           where: { canvasId: input.payload.canvasId },
-          orderBy: { createdAt: 'asc' },
           select: {
             id: true,
             sourceNodeId: true,
@@ -485,9 +485,12 @@ async function prepareStoryboardGraph(input: {
             sourceHandle: true,
             targetHandle: true,
             role: true,
+            createdAt: true,
           },
         }),
       ])
+      const snapshotNodes = sortAndStripCreatedAt(rawSnapshotNodes)
+      const snapshotEdges = sortAndStripCreatedAt(rawSnapshotEdges)
       await recordCanvasSnapshotInTransaction(tx, {
         canvasId: input.payload.canvasId,
         revision: canvasRevision,

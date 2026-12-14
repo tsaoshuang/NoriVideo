@@ -9,6 +9,7 @@ import {
 } from './document'
 import { CANVAS_DOCUMENT_SCHEMA_VERSION } from './document-version'
 import type { CanvasOperation, CanvasOperationsSaveInput } from './operations'
+import { sortAndStripCreatedAt } from './sort-rows'
 import {
   createStudioDocumentCopiesInTransaction,
   prepareStudioDocumentCopiesInTransaction,
@@ -929,10 +930,9 @@ export async function applyCanvasOperationsInTransaction(
     }
   }
 
-  const [storedNodes, storedEdges] = await Promise.all([
+  const [rawStoredNodes, rawStoredEdges] = await Promise.all([
     tx.canvasNode.findMany({
       where: { canvasId },
-      orderBy: { createdAt: 'asc' },
       select: {
         id: true,
         canvasId: true,
@@ -945,11 +945,11 @@ export async function applyCanvasOperationsInTransaction(
         runId: true,
         mediaObjectId: true,
         parentNodeId: true,
+        createdAt: true,
       },
     }),
     tx.canvasEdge.findMany({
       where: { canvasId },
-      orderBy: { createdAt: 'asc' },
       select: {
         id: true,
         canvasId: true,
@@ -958,9 +958,12 @@ export async function applyCanvasOperationsInTransaction(
         sourceHandle: true,
         targetHandle: true,
         role: true,
+        createdAt: true,
       },
     }),
   ])
+  const storedNodes = sortAndStripCreatedAt(rawStoredNodes)
+  const storedEdges = sortAndStripCreatedAt(rawStoredEdges)
   const nodes = new Map(storedNodes.map((node) => [node.id, node as PersistedCanvasNode]))
   const edges = new Map(storedEdges.map((edge) => [edge.id, edge as PersistedCanvasEdge]))
   const initialNodeIds = new Set(nodes.keys())

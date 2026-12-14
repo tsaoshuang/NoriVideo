@@ -90,7 +90,7 @@ describe('createChannel (H.4)', () => {
   it('caps unarchived channels at 50 per work', async () => {
     prismaMock.mpChannel.count.mockResolvedValue(50)
     await expect(createChannel({ kind: 'creator', name: '推文', mpWorkId: 'mpw1', userId: 'u1' })).rejects.toMatchObject({ code: 'MP_INVALID_STATE' })
-    expect(prismaMock.mpChannel.count).toHaveBeenCalledWith({ where: { mpWorkId: 'mpw1', archived: false } })
+    expect(prismaMock.mpChannel.count).toHaveBeenCalledWith({ where: { mpWorkId: 'mpw1', kind: 'creator', archived: false } })
     expect(wxMock.getUnlimitedWxacode).not.toHaveBeenCalled()
   })
 
@@ -227,7 +227,7 @@ describe('archiveChannel', () => {
   it('archives an active channel of the work', async () => {
     expect(await archiveChannel('w1', 'ch1')).toEqual({ ok: true })
     expect(prismaMock.mpChannel.updateMany).toHaveBeenCalledWith({
-      where: { id: 'ch1', mpWorkId: 'mpw1', archived: false },
+      where: { id: 'ch1', mpWorkId: 'mpw1', kind: 'creator', archived: false },
       data: { archived: true },
     })
   })

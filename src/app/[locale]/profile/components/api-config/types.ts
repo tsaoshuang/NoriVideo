@@ -12,6 +12,7 @@ import {
     MODEL_PROVIDER_NAME_ZH,
     MODEL_PROVIDER_PRESETS,
 } from '@/lib/model-provider-contract'
+import type { UserConcurrencyPolicy } from '@/lib/workflow-concurrency'
 
 // 统一提供商接口
 export interface Provider {
@@ -79,6 +80,9 @@ export interface ApiConfig {
         image: number
         video: number
     }
+    workflowConcurrencyPolicy?: UserConcurrencyPolicy
+    canEditWorkspaceModels?: boolean
+    canEditWorkflowConcurrency?: boolean
     pricingDisplay?: PricingDisplayMap
 }
 

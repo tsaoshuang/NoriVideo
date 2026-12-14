@@ -156,4 +156,71 @@ describe('canvas batch node connections', () => {
     expect(isCanvasConnectionAllowed({ source: 'target', target: 'source', sourceHandle: 'input', targetHandle: 'output' }, nodes, [])).toBe(true)
     expect(isCanvasConnectionAllowed({ source: 'source', target: 'target', sourceHandle: 'input', targetHandle: 'input' }, nodes, [])).toBe(false)
   })
+  it('updates referenceSummary and unpauses re-connected or restored wires on closed generator nodes', () => {
+    const imgA = node('img-a', 'image', { title: '首帧图', contentUrl: '/a.png' })
+    const imgB = node('img-b', 'image', { title: '尾帧图', contentUrl: '/b.png' })
+    const imgC = node('img-c', 'image', { title: '保留暂停', contentUrl: '/c.png' })
+    const closedFirstLast = node('target', 'video', {
+      generation: {
+        inputMode: 'firstlastframe',
+        referenceNodeIds: [],
+        pausedReferenceNodeIds: ['img-a', 'img-c'],
+      },
+    })
+    const addedResult = plan([imgA, imgB, imgC, closedFirstLast], ['img-a', 'img-b'])
+    const addedGen = addedResult.nodes.find((item) => item.id === 'target')?.data.generation
+    expect(addedGen?.referenceNodeIds).toEqual(['img-a', 'img-b'])
+    expect(addedGen?.pausedReferenceNodeIds).toEqual(['img-c'])
+    expect(addedGen?.referenceSummary).toEqual([
+      { id: 'img-a', title: '首帧图', type: 'image', previewUrl: '/a.png', role: 'FIRST_FRAME' },
+      { id: 'img-b', title: '尾帧图', type: 'image', previewUrl: '/b.png', role: 'LAST_FRAME' },
+    ])
+
+    const wiredTarget = node('target', 'video', {
+      generation: {
+        referenceNodeIds: [],
+        pausedReferenceNodeIds: ['img-a', 'img-c'],
+      },
+    })
+    const restoredResult = planCanvasBatchConnections({
+      nodes: [imgA, imgC, wiredTarget],
+      edges: [edge('img-a', 'target'), edge('img-c', 'target')],
+      sourceNodeIds: ['img-a'],
+      targetNodeId: 'target',
+      validateReferences: () => true,
+    })
+    expect(restoredResult.restored).toBe(1)
+    const restoredGen = restoredResult.nodes.find((item) => item.id === 'target')?.data.generation
+    expect(restoredGen?.referenceNodeIds).toEqual(['img-a'])
+    expect(restoredGen?.pausedReferenceNodeIds).toEqual(['img-c'])
+    expect(restoredGen?.referenceSummary).toEqual([
+      { id: 'img-a', title: '首帧图', type: 'image', previewUrl: '/a.png', role: 'REF' },
+    ])
+  })
+  it('tracks detailed skippedReasons for limit, duplicate, cycle, incompatible, and capacity rejections', () => {
+    const flfTarget = node('target', 'video', { generation: { inputMode: 'firstlastframe', referenceNodeIds: ['a', 'b'] } })
+    const limitResult = plan([node('a'), node('b'), node('c'), flfTarget], ['c'], 'target', [edge('a', 'target'), edge('b', 'target')])
+    expect(limitResult.added).toBe(0)
+    expect(limitResult.skipped).toBe(1)
+    expect(limitResult.skippedReasons).toEqual({
+      duplicate: 0,
+      incompatible: 0,
+      cycle: 0,
+      limit: 1,
+      capacity: 0,
+      limitDetails: [{ mediaType: 'image', max: 2 }],
+    })
+
+    const dupResult = plan([node('a'), node('target', 'video')], ['a'], 'target', [edge('a', 'target')])
+    expect(dupResult.skippedReasons).toMatchObject({ duplicate: 1, limit: 0, cycle: 0, incompatible: 0, capacity: 0 })
+
+    const cycleResult = plan([node('a', 'video'), node('via', 'video'), node('target', 'video')], ['a'], 'target', [edge('target', 'via'), edge('via', 'a')])
+    expect(cycleResult.skippedReasons).toMatchObject({ cycle: 1, duplicate: 0, limit: 0, incompatible: 0, capacity: 0 })
+
+    const incompatResult = plan([node('v', 'video'), node('target', 'image')], ['v'])
+    expect(incompatResult.skippedReasons).toMatchObject({ incompatible: 1, duplicate: 0, cycle: 0, limit: 0, capacity: 0 })
+
+    const capResult = plan([node('a'), node('b'), node('target', 'video')], ['b'], 'target', [edge('a', 'target')], 1)
+    expect(capResult.skippedReasons).toMatchObject({ capacity: 1, incompatible: 0, duplicate: 0, cycle: 0, limit: 0 })
+  })
 })

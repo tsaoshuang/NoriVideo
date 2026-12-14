@@ -1,6 +1,7 @@
 import { executeAiTextStep } from '@/lib/ai-runtime'
 import { withTextBilling } from '@/lib/billing'
 import { safeParseJsonObject } from '@/lib/json-repair'
+import { ApiError } from '@/lib/api-errors'
 import { buildPrompt, PROMPT_IDS } from '@/lib/prompt-i18n'
 import type { Locale } from '@/i18n/routing'
 import { readPanelFrameOSMetadataFromActingNotes } from './panel-frameos-metadata'
@@ -287,7 +288,7 @@ export function buildExportPreflightPromptPayload(input: ExportPreflightInput): 
   }
 
   return {
-    export_target: input.exportTarget,
+    export_target: String(input.exportTarget || '').slice(0, 200),
     episodes_json: compactJson({ episodes }),
     assets_json: compactJson(assets),
     storyboard_json: compactJson({ panels: storyboardPanels }),
@@ -334,17 +335,21 @@ export async function runExportPreflightReview(params: {
       stepTotal: 1,
     },
   })
+  const estimatedInputTokens = Math.max(4_000, Math.ceil(prompt.length * 1.5))
+  if (!params.executeTextStep && estimatedInputTokens > 256_000) {
+    throw new ApiError('INVALID_PARAMS', { message: '质检上下文过长，请按单集分别质检。' })
+  }
   const completion = params.executeTextStep
     ? await runReview()
     : await withTextBilling(
         params.userId,
         params.model,
-        Math.min(256_000, Math.max(4_000, Math.ceil(prompt.length * 1.5))),
+        estimatedInputTokens,
         4_096,
         {
           projectId: params.projectId,
           action: 'export_preflight_review',
-          metadata: { exportTarget: params.input.exportTarget },
+          metadata: { exportTarget: promptPayload.export_target },
         },
         runReview,
       )

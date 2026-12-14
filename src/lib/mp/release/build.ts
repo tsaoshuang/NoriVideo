@@ -8,6 +8,7 @@ import sharp from 'sharp'
 import { loadStoryForRelease } from '@/lib/interactive/service'
 import type { StoryIssue, StoryProgram } from '@/lib/interactive/types'
 import { getMediaObjectByPublicId } from '@/lib/media/service'
+import { safeFetch } from '@/lib/security/safe-fetch'
 import { createScopedLogger } from '@/lib/logging/core'
 import { prisma } from '@/lib/prisma'
 import { redis } from '@/lib/redis'
@@ -67,18 +68,30 @@ function mediaKindAtPointer(program: StoryProgram, pointer: string): 'video' | '
   return parent && typeof parent === 'object' && (parent as { kind?: unknown }).kind === 'video' ? 'video' : 'image'
 }
 
-async function downloadSource(raw: string, releaseId: string, mediaId: string): Promise<{ key: string; kind: 'video' | 'image' }> {
+async function downloadSource(
+  raw: string,
+  releaseId: string,
+  mediaId: string,
+  workspaceOwnerId: string | null,
+  workId: string,
+): Promise<{ key: string; kind: 'video' | 'image' }> {
   const publicId = mediaShortLinkId(raw)
   if (publicId) {
     const media = await getMediaObjectByPublicId(publicId)
     if (!media?.storageKey) throw new Error('媒体短链对应的素材不存在')
+    if (workspaceOwnerId) {
+      const { assertStorageKeyOwnedByWorkspace } = await import('@/lib/storage/access-guard')
+      await assertStorageKeyOwnedByWorkspace(media.storageKey, workspaceOwnerId, {
+        allowReleasePrefixForWorkId: workId,
+      })
+    }
     const kind = media.mimeType?.startsWith('video/') || /\.(mp4|mov|webm|m4v|avi|mkv)$/i.test(media.storageKey) ? 'video' : 'image'
     return { key: media.storageKey, kind }
   }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
   try {
-    const response = await fetch(raw, { signal: controller.signal })
+    const response = await safeFetch(raw, { signal: controller.signal, timeoutMs: FETCH_TIMEOUT_MS })
     if (!response.ok) throw new Error(`素材下载失败：HTTP ${response.status}`)
     const declared = Number(response.headers.get('content-length') ?? 0)
     if (declared > MAX_SOURCE_BYTES) throw new Error('素材超过 1GB')
@@ -200,6 +213,12 @@ export async function handleStoryReleaseBuildTask(job: Job<TaskJobData>) {
   const report = async (progress: number, stage: string, message: string) => {
     currentProgress = progress
     await reportTaskProgress(job, progress, { stage, message })
+    if (typeof prisma.storyRelease.updateMany === 'function') {
+      await prisma.storyRelease.updateMany({
+        where: { id: releaseId, status: 'building' },
+        data: { progress: Math.max(0, Math.min(99, Math.round(progress))) },
+      }).catch(() => undefined)
+    }
   }
 
   try {
@@ -264,6 +283,11 @@ export async function handleStoryReleaseBuildTask(job: Job<TaskJobData>) {
       return true
     })
 
+    const workOwner = typeof prisma.work?.findUnique === 'function'
+      ? (await prisma.work.findUnique({ where: { id: workId }, select: { workspaceOwnerId: true } }))?.workspaceOwnerId ?? null
+      : null
+    const { assertStorageKeyOwnedByWorkspace } = await import('@/lib/storage/access-guard')
+
     for (const [index, ref] of pending.entries()) {
       await report(Math.round(5 + (80 * index) / Math.max(pending.length, 1)), 'mp_release_media', `处理素材 ${index + 1}/${pending.length}`)
       await assertTaskActive(job, 'mp_release_media')
@@ -272,9 +296,13 @@ export async function handleStoryReleaseBuildTask(job: Job<TaskJobData>) {
         let key = ref.key
         let kind = mediaKindAtPointer(program, ref.pointer)
         if (!key) {
-          const downloaded = await downloadSource(ref.raw, releaseId, mediaId)
+          const downloaded = await downloadSource(ref.raw, releaseId, mediaId, workOwner, workId)
           key = downloaded.key
           kind = downloaded.kind
+        } else if (workOwner) {
+          key = await assertStorageKeyOwnedByWorkspace(key, workOwner, {
+            allowReleasePrefixForWorkId: workId,
+          })
         }
         const processed: { files: ReleaseMediaFiles; w: number; h: number; bytes: number; durationSec?: number; hasAudio?: boolean } = kind === 'video'
           ? await processVideo(key, { releaseId, mediaId, tmpDir })
@@ -301,17 +329,23 @@ export async function handleStoryReleaseBuildTask(job: Job<TaskJobData>) {
     await assertTaskActive(job, 'mp_release_listing')
     const listing = await readListing(workId)
     if (!listing) throw new ReleaseBuildError('上架信息不存在，请先保存上架信息')
+    if (workOwner && listing.coverKey) {
+      await assertStorageKeyOwnedByWorkspace(listing.coverKey, workOwner, { allowReleasePrefixForWorkId: workId })
+    }
+    if (workOwner && listing.shareCoverKey) {
+      await assertStorageKeyOwnedByWorkspace(listing.shareCoverKey, workOwner, { allowReleasePrefixForWorkId: workId })
+    }
     const coverSourceKey = listing.coverKey ?? firstVideoPosterKey(program, manifest, idByRaw)
       ?? Object.values(manifest.media).find((entry) => entry.kind === 'image')?.files.img
       ?? null
     const coverInput = coverSourceKey ? await getObjectBuffer(coverSourceKey) : placeholderCover(listing.title, 720, 960)
-    const coverBuffer = await sharp(coverInput).resize(720, 960, { fit: 'cover', position: 'attention' }).jpeg({ quality: 85 }).toBuffer()
+    const coverBuffer = await sharp(coverInput, { limitInputPixels: 40_000_000 }).resize(720, 960, { fit: 'cover', position: 'attention' }).jpeg({ quality: 85 }).toBuffer()
     const coverKey = `mp/releases/${releaseId}/cover.jpg`
     await uploadObject(await withAigcExif(coverBuffer), coverKey, undefined, 'image/jpeg')
 
     const shareSourceKey = listing.shareCoverKey ?? coverSourceKey
     const shareInput = shareSourceKey ? await getObjectBuffer(shareSourceKey) : placeholderCover(listing.title, 1000, 800)
-    const shareBase = await sharp(shareInput).resize(1000, 800, { fit: 'cover' }).jpeg({ quality: 85 }).toBuffer()
+    const shareBase = await sharp(shareInput, { limitInputPixels: 40_000_000 }).resize(1000, 800, { fit: 'cover' }).jpeg({ quality: 85 }).toBuffer()
     const shareMark = Buffer.from('<svg width="1000" height="800" xmlns="http://www.w3.org/2000/svg"><text x="980" y="780" text-anchor="end" font-family="sans-serif" font-size="20" fill="#ffffff" fill-opacity="0.7">AI 生成</text></svg>')
     const shareBuffer = await sharp(shareBase).composite([{ input: shareMark, top: 0, left: 0 }]).jpeg({ quality: 85 }).toBuffer()
     const shareCoverKey = `mp/releases/${releaseId}/share.jpg`

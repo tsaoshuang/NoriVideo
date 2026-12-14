@@ -1,6 +1,7 @@
 import { prisma } from '@/lib/prisma'
 import { logWarn } from '@/lib/logging/core'
 import { getLogContext } from '@/lib/logging/context'
+import { getAccountActorContext } from '@/lib/account/request-context'
 import { summarizeUsageRowsByType } from '@/lib/platform-services/model-type-usage'
 import { summarizeUsageRowsByProvider } from '@/lib/platform-services/provider-usage'
 import { calculateUsageCost } from '@/lib/platform-services/usage-cost'
@@ -53,9 +54,25 @@ function compact(value: unknown, max = 255): string {
   return typeof value === 'string' ? value.trim().slice(0, max) : ''
 }
 
+function resolveServiceUsageUserId(explicitUserId: string, contextUserId: string): string | null {
+  const actorContext = getAccountActorContext()
+  const actorId = compact(actorContext?.actorId, 191)
+  const workspaceOwnerId = compact(actorContext?.workspaceOwnerId, 191)
+  if (explicitUserId) {
+    if (actorId && workspaceOwnerId && explicitUserId === workspaceOwnerId && actorId !== workspaceOwnerId) {
+      return actorId
+    }
+    return explicitUserId
+  }
+  return actorId || contextUserId || null
+}
+
 export async function recordServiceUsage(input: ServiceUsageInput): Promise<void> {
   try {
-    const actorUserId = compact(getLogContext().userId, 191)
+    const logContext = getLogContext()
+    const explicitUserId = compact(input.userId, 191)
+    const contextUserId = compact(getLogContext().userId, 191)
+    const contextProjectId = compact(logContext.projectId, 191)
     await serviceUsageModel.create({
       data: {
         provider: compact(input.provider, 128) || 'unknown',
@@ -63,10 +80,10 @@ export async function recordServiceUsage(input: ServiceUsageInput): Promise<void
         serviceType: compact(input.serviceType, 32) || 'unknown',
         operation: compact(input.operation, 128) || 'unknown',
         status: input.status === 'failed' ? 'failed' : 'success',
-        // API 鉴权会把 session.user.id 切换为工作区所有者；日志上下文保留真实登录账号。
-        // 优先记录 actor，既能按子账号核算，也能继续按管理账号工作区汇总。
-        userId: actorUserId || compact(input.userId, 191) || null,
-        projectId: compact(input.projectId, 191) || null,
+        // Explicit caller userId takes precedence over ambient logContext, while a verified subaccount actor context
+        // prevents workspaceOwnerId (session.user.id / job.data.userId) from overriding the acting member.
+        userId: resolveServiceUsageUserId(explicitUserId, contextUserId),
+        projectId: compact(input.projectId, 191) || contextProjectId || null,
         inputTokens: nonNegativeInteger(input.inputTokens),
         outputTokens: nonNegativeInteger(input.outputTokens),
         units: Number.isFinite(Number(input.units)) ? Math.max(0, Number(input.units)) : 1,
@@ -86,8 +103,16 @@ export async function recordServiceUsage(input: ServiceUsageInput): Promise<void
 
 export function recordServiceUsageInBackground(input: ServiceUsageInput): void {
   if (process.env.NODE_ENV === 'test' && process.env.NORI_TEST_SERVICE_USAGE !== 'true') return
-  const actorUserId = compact(getLogContext().userId, 191)
-  void recordServiceUsage(actorUserId ? { ...input, userId: actorUserId } : input)
+  const logContext = getLogContext()
+  const contextUserId = compact(logContext.userId, 191)
+  const contextProjectId = compact(logContext.projectId, 191)
+  const resolvedUserId = resolveServiceUsageUserId(compact(input.userId, 191), contextUserId)
+  const nextInput: ServiceUsageInput = {
+    ...input,
+    ...(resolvedUserId ? { userId: resolvedUserId } : {}),
+    ...(!compact(input.projectId, 191) && contextProjectId ? { projectId: contextProjectId } : {}),
+  }
+  void recordServiceUsage(nextInput)
 }
 
 export async function getPlatformServiceUsageOverview(days = 30) {

@@ -44,6 +44,7 @@ const loggingMock = vi.hoisted(() => ({
 const prismaMock = vi.hoisted(() => ({
   characterAppearance: {
     findUnique: vi.fn(),
+    findFirst: vi.fn(),
     update: vi.fn(async () => ({})),
   },
   locationImage: {
@@ -114,7 +115,7 @@ describe('modify image syncs descriptions after edit', () => {
   beforeEach(() => {
     vi.clearAllMocks()
 
-    prismaMock.characterAppearance.findUnique.mockResolvedValue({
+    const appearanceRow = {
       id: 'appearance-1',
       imageUrls: JSON.stringify(['cos/original-image.png', 'cos/original-image-2.png']),
       imageUrl: 'cos/original-image.png',
@@ -123,7 +124,9 @@ describe('modify image syncs descriptions after edit', () => {
       description: 'old primary description',
       descriptions: JSON.stringify(['old primary description', 'old variant description']),
       character: { name: 'Hero' },
-    })
+    }
+    prismaMock.characterAppearance.findUnique.mockResolvedValue(appearanceRow)
+    prismaMock.characterAppearance.findFirst.mockResolvedValue(appearanceRow)
 
     prismaMock.locationImage.findFirst.mockResolvedValue({
       id: 'location-image-1',

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler } from '@/lib/api-errors'
+import { getDyApp } from '@/lib/mp/dy/apps'
 import { assertUserApp, DY_SAVE_LIMIT, dyAppIdOf, requireDyUser, withDyTokenHeader } from '@/lib/mp/dy/auth'
 import { getDySave, putDySave } from '@/lib/mp/dy/saves'
 import { MP_SAVE_MAX_BYTES } from '@/lib/mp/constants'
@@ -11,6 +12,7 @@ export const runtime = 'nodejs'
 
 export const GET = apiHandler(async (request: NextRequest) => {
   const appId = dyAppIdOf(request)
+  await getDyApp(appId)
   const auth = await requireDyUser(request)
   assertUserApp(auth.user, appId)
   const rate = await checkRateLimit('mp:rl:dysave', auth.user.id, DY_SAVE_LIMIT)
@@ -21,6 +23,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
 
 export const PUT = apiHandler(async (request: NextRequest) => {
   const appId = dyAppIdOf(request)
+  await getDyApp(appId)
   const auth = await requireDyUser(request)
   assertUserApp(auth.user, appId)
   const rate = await checkRateLimit('mp:rl:dysave', auth.user.id, DY_SAVE_LIMIT)

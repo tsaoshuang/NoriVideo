@@ -8,6 +8,7 @@ import { getBatchRunById } from '@/lib/batch-workflow/service'
 import {
   bindBatchItemAssetMaterial,
   generateBatchItemAssets,
+  generateBatchItemReverseAngleAsset,
 } from '@/lib/batch-workflow/executor'
 import type { ImageQualityLevel } from '@/lib/batch-workflow/types'
 
@@ -105,6 +106,61 @@ export const POST = apiHandler(async (
     })
   }
 
+  if (body.action === 'generate_reverse_angle') {
+    const sourceAssetItemId = typeof body.sourceAssetItemId === 'string' ? body.sourceAssetItemId.trim() : ''
+    if (!sourceAssetItemId) {
+      throw new ApiError('INVALID_PARAMS', { message: '缺少原场景资产标识（sourceAssetItemId）。' })
+    }
+    if (body.promptOverride !== undefined && body.promptOverride !== null && typeof body.promptOverride !== 'string') {
+      throw new ApiError('INVALID_PARAMS', { message: 'promptOverride 必须为字符串或 null。' })
+    }
+    if (body.imageModelKeyOverride !== undefined && body.imageModelKeyOverride !== null && typeof body.imageModelKeyOverride !== 'string') {
+      throw new ApiError('INVALID_PARAMS', { message: 'imageModelKeyOverride 必须为字符串或 null。' })
+    }
+    if (body.resolutionOverride !== undefined && body.resolutionOverride !== null && typeof body.resolutionOverride !== 'string') {
+      throw new ApiError('INVALID_PARAMS', { message: 'resolutionOverride 必须为字符串或 null。' })
+    }
+    if (
+      body.qualityOverride !== undefined
+      && body.qualityOverride !== null
+      && (typeof body.qualityOverride !== 'string' || !ALLOWED_IMAGE_QUALITIES.has(body.qualityOverride as ImageQualityLevel))
+    ) {
+      throw new ApiError('INVALID_PARAMS', { message: 'qualityOverride 必须为 low、medium、high 或 null。' })
+    }
+
+    const locale = resolveTaskLocale(request, body) ?? 'zh'
+    const result = await generateBatchItemReverseAngleAsset({
+      workspaceOwnerId: actor.workspaceOwnerId,
+      actorId: actor.actorId,
+      batchRunId: trimmedRunId,
+      itemId: trimmedItemId,
+      sourceAssetItemId,
+      ...(body.promptOverride !== undefined
+        ? { promptOverride: typeof body.promptOverride === 'string' ? body.promptOverride.trim() || null : null }
+        : {}),
+      ...(body.imageModelKeyOverride !== undefined
+        ? { imageModelKeyOverride: typeof body.imageModelKeyOverride === 'string' ? body.imageModelKeyOverride.trim() || null : null }
+        : {}),
+      ...(body.resolutionOverride !== undefined
+        ? { resolutionOverride: typeof body.resolutionOverride === 'string' ? body.resolutionOverride.trim() || null : null }
+        : {}),
+      ...(body.qualityOverride !== undefined
+        ? { qualityOverride: (body.qualityOverride as ImageQualityLevel | null) ?? null }
+        : {}),
+      ...(typeof body.expectedRevision === 'number' ? { expectedRevision: body.expectedRevision } : {}),
+      locale,
+    })
+
+    return NextResponse.json({
+      run: result.run,
+      item: result.item,
+      createdAsset: result.createdAsset,
+      submittedCount: result.submittedCount,
+      failedCount: result.failedCount,
+      taskIds: result.taskIds,
+    })
+  }
+
   if (body.action === 'bind') {
     const assetItemId = typeof body.assetItemId === 'string' ? body.assetItemId.trim() : ''
     if (!assetItemId) {
@@ -151,5 +207,5 @@ export const POST = apiHandler(async (
     })
   }
 
-  throw new ApiError('INVALID_PARAMS', { message: 'action 必须为 generate 或 bind。' })
+  throw new ApiError('INVALID_PARAMS', { message: 'action 必须为 generate、generate_reverse_angle 或 bind。' })
 })

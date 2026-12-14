@@ -1,5 +1,5 @@
 import type { DeleteObjectsResult, SignedUrlParams, StorageProvider, UploadObjectParams, UploadObjectResult } from '@/lib/storage/types'
-import { requireEnv, streamToBuffer, toFetchableUrl } from '@/lib/storage/utils'
+import { normalizeKey, requireEnv, streamToBuffer, toFetchableUrl } from '@/lib/storage/utils'
 
 const DEFAULT_MINIO_REGION = 'us-east-1'
 
@@ -161,22 +161,55 @@ export class MinioStorageProvider implements StorageProvider {
 
   extractStorageKey(input: string | null | undefined): string | null {
     if (!input) return null
+    const trimmed = input.trim()
+    if (!trimmed) return null
+    if (trimmed.startsWith('/')) return null
 
-    if (!input.startsWith('http') && !input.startsWith('/')) {
-      return input
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      try {
+        return normalizeKey(trimmed) || null
+      } catch {
+        return null
+      }
+    }
+
+    if (!/^https?:\/\//i.test(trimmed)) {
+      return null
     }
 
     try {
-      const parsed = new URL(input)
-      let pathname = parsed.pathname.replace(/^\/+/, '')
+      const parsed = new URL(trimmed)
+      const host = parsed.host.toLowerCase()
+      const endpointHosts = [this.endpoint, this.publicEndpoint]
+        .filter((value): value is string => Boolean(value))
+        .map((raw) => {
+          try {
+            return new URL(raw).host.toLowerCase()
+          } catch {
+            return raw.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase()
+          }
+        })
+        .filter(Boolean)
+
+      const decodedPath = parsed.pathname
+        .replace(/^\/+/, '')
+        .split('/')
+        .map((segment) => decodeURIComponent(segment))
+        .join('/')
+      const bucketLower = this.bucket.toLowerCase()
       const bucketPrefix = `${this.bucket}/`
-      if (pathname.startsWith(bucketPrefix)) {
-        pathname = pathname.slice(bucketPrefix.length)
+
+      for (const epHost of endpointHosts) {
+        if (host === `${bucketLower}.${epHost}`) {
+          return decodedPath ? normalizeKey(decodedPath) || null : null
+        }
+        if (host === epHost) {
+          if (!decodedPath.startsWith(bucketPrefix)) return null
+          const keyPart = decodedPath.slice(bucketPrefix.length)
+          return keyPart ? normalizeKey(keyPart) || null : null
+        }
       }
-      if (parsed.hostname.startsWith(`${this.bucket}.`) && pathname) {
-        return pathname
-      }
-      return pathname || null
+      return null
     } catch {
       return null
     }

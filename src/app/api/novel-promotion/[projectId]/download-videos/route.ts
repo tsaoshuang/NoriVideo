@@ -1,16 +1,22 @@
 import { logInfo as _ulogInfo, logError as _ulogError } from '@/lib/logging/core'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { NextRequest } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import archiver from 'archiver'
-import { getObjectBuffer, toFetchableUrl } from '@/lib/storage'
-import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
+import { downloadOwnedExportMediaToFile } from '@/lib/media/storage-ownership'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { resolveExportScope } from '@/lib/novel-promotion/export-scope'
 import { buildNovelVideoExportFileName } from '@/lib/novel-promotion/video-export-name'
 import { resolveGenerationExportMetadata } from '@/lib/novel-promotion/generation-export-metadata'
 
+const MAX_EXPORT_VIDEO_BYTES = 250 * 1024 * 1024
+const MAX_EXPORT_VIDEO_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+
 interface PanelData {
+  id?: string
   panelIndex: number | null
   description: string | null
   videoUrl: string | null
@@ -119,6 +125,7 @@ export const POST = apiHandler(async (
 
   // 收集所有有视频的 panel
   interface VideoItem {
+    panelId?: string
     description: string
     videoUrl: string
     clipIndex: number  // 使用 clip 在数组中的索引
@@ -172,6 +179,7 @@ export const POST = apiHandler(async (
 
       if (videoUrl) {
         videos.push({
+          panelId: panel.id,
           description: panel.description || `镜头`,
           videoUrl: videoUrl,
           clipIndex: clipIndex >= 0 ? clipIndex : 999,  // 找不到时排最后
@@ -203,82 +211,85 @@ export const POST = apiHandler(async (
 
   _ulogInfo(`Preparing to download ${indexedVideos.length} videos for project ${projectId}`)
 
-  const archive = archiver('zip', { zlib: { level: 9 } })
+  // MP4 视频本身已高度压缩，使用 level 0 流式归档，避免整包驻留内存导致 OOM
+  const archive = archiver('zip', { zlib: { level: 0 } })
+  const workspaceOwnerId = authResult.session.user.id
+  const workDir = await mkdtemp(path.join(tmpdir(), 'nori-video-zip-'))
+  let cleanedUp = false
+  const cleanupWorkDir = async () => {
+    if (cleanedUp) return
+    cleanedUp = true
+    await rm(workDir, { recursive: true, force: true }).catch(() => undefined)
+  }
 
-  // 创建一个 Promise 来追踪归档完成状态
-  const archiveFinished = new Promise<void>((resolve, reject) => {
-    archive.on('end', () => resolve())
-    archive.on('error', (err) => {
-      reject(err)
-    })
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      archive.on('data', (chunk) => {
+        controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk))
+      })
+      archive.on('end', () => {
+        void cleanupWorkDir()
+        controller.close()
+      })
+      archive.on('error', (err) => {
+        void cleanupWorkDir()
+        controller.error(err)
+      })
+      void processVideos()
+    },
+    cancel() {
+      archive.abort()
+      void cleanupWorkDir()
+    },
   })
 
-  // 使用 PassThrough 流来收集数据
-  const chunks: Uint8Array[] = []
-  archive.on('data', (chunk) => {
-    chunks.push(chunk)
-  })
-
-  // 处理视频并打包
-  for (const video of indexedVideos) {
+  async function processVideos() {
+    let totalBytes = 0
     try {
-      _ulogInfo(`Downloading video ${video.index}`)
+      for (const video of indexedVideos) {
+        try {
+          _ulogInfo(`Downloading video ${video.index}`)
+          const tmpFile = path.join(workDir, `video_${String(video.index).padStart(4, '0')}.mp4`)
+          const sizeBytes = await downloadOwnedExportMediaToFile({
+            rawUrl: video.videoUrl,
+            destPath: tmpFile,
+            workspaceOwnerId,
+            projectId,
+            panelId: video.panelId,
+            maxBytes: MAX_EXPORT_VIDEO_BYTES,
+            timeoutMs: 120_000,
+            signal: request.signal,
+          })
+          totalBytes += sizeBytes
+          if (totalBytes > MAX_EXPORT_VIDEO_ARCHIVE_BYTES) {
+            throw new Error('ARCHIVE_SIZE_LIMIT_EXCEEDED')
+          }
 
-      let videoData: Buffer
-      const storageKey = await resolveStorageKeyFromMediaValue(video.videoUrl)
-
-      if (video.videoUrl.startsWith('http://') || video.videoUrl.startsWith('https://')) {
-        const response = await fetch(toFetchableUrl(video.videoUrl))
-        if (!response.ok) {
-          throw new Error(`Failed to fetch: ${response.statusText}`)
+          // 文件名使用描述，清理非法字符
+          const safeDesc = video.description.slice(0, 50).replace(/[\\/:*?"<>|]/g, '_')
+          const fileName = buildNovelVideoExportFileName({
+            projectName: exportProject?.work.name || project.name,
+            episodeName: video.episodeName,
+            sequence: video.index,
+            generationName: safeDesc,
+            ...await resolveGenerationExportMetadata(projectId, video.videoUrl),
+            template: exportSettings?.exportNamingTemplate,
+          })
+          archive.file(tmpFile, { name: fileName })
+          _ulogInfo(`Added ${fileName} to archive`)
+        } catch (error) {
+          _ulogError(`Failed to download video ${video.index}:`, error)
         }
-        const arrayBuffer = await response.arrayBuffer()
-        videoData = Buffer.from(arrayBuffer)
-      } else if (storageKey) {
-        videoData = await getObjectBuffer(storageKey)
-      } else {
-        const response = await fetch(toFetchableUrl(video.videoUrl))
-        if (!response.ok) {
-          throw new Error(`Failed to fetch: ${response.statusText}`)
-        }
-        const arrayBuffer = await response.arrayBuffer()
-        videoData = Buffer.from(arrayBuffer)
       }
 
-      // 文件名使用描述，清理非法字符
-      const safeDesc = video.description.slice(0, 50).replace(/[\\/:*?"<>|]/g, '_')
-      const fileName = buildNovelVideoExportFileName({
-        projectName: exportProject?.work.name || project.name,
-        episodeName: video.episodeName,
-        sequence: video.index,
-        generationName: safeDesc,
-        ...await resolveGenerationExportMetadata(projectId, video.videoUrl),
-        template: exportSettings?.exportNamingTemplate,
-      })
-      archive.append(videoData, { name: fileName })
-      _ulogInfo(`Added ${fileName} to archive`)
+      await archive.finalize()
+      _ulogInfo('Archive finalized')
     } catch (error) {
-      _ulogError(`Failed to download video ${video.index}:`, error)
+      archive.emit('error', error instanceof Error ? error : new Error(String(error)))
     }
   }
 
-  // 完成归档
-  await archive.finalize()
-  _ulogInfo('Archive finalized')
-
-  // 等待归档完成
-  await archiveFinished
-
-  // 合并所有数据块
-  const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0)
-  const result = new Uint8Array(totalLength)
-  let offset = 0
-  for (const chunk of chunks) {
-    result.set(chunk, offset)
-    offset += chunk.length
-  }
-
-  return new Response(result, {
+  return new Response(stream, {
     headers: {
       'Content-Type': 'application/zip',
       'Content-Disposition': `attachment; filename="${encodeURIComponent(project.name)}_videos.zip"`,

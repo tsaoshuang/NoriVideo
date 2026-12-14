@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client'
 import { createScopedLogger } from '@/lib/logging/core'
 import { prisma } from '@/lib/prisma'
 import { redis } from '@/lib/redis'
@@ -46,7 +47,12 @@ async function withJobLock(key: string, ttlSec: number, run: () => Promise<void>
 export async function runScheduledGoLive(): Promise<void> {
   await withJobLock('mp:job:golive', 60, async () => {
     const due = await prisma.mpWork.findMany({
-      where: { pendingReleaseId: { not: null }, scheduledAt: { lte: new Date() } },
+      where: {
+        pendingReleaseId: { not: null },
+        scheduledAt: { lte: new Date() },
+        status: { not: 'banned' },
+        work: { deletedAt: null },
+      },
       select: { id: true, pendingReleaseId: true },
       take: 20,
     })
@@ -66,7 +72,14 @@ interface NotifyItem { kind: MpNotifyKind; mpWorkId: string; releaseId: string }
 
 async function processNotifyItem(item: NotifyItem): Promise<void> {
   const template = templateOf(item.kind)
-  const work = await prisma.mpWork.findUnique({ where: { id: item.mpWorkId }, select: { id: true, slug: true, title: true } })
+  const work = await prisma.mpWork.findFirst({
+    where: {
+      id: item.mpWorkId,
+      status: { in: ['live', 'scheduled'] },
+      work: { deletedAt: null },
+    },
+    select: { id: true, slug: true, title: true },
+  })
   if (!template || !work) {
     logger.warn({ action: 'mp.notify.skipped', message: '订阅消息模板未配置或作品不存在', details: { kind: item.kind, mpWorkId: item.mpWorkId } })
     return
@@ -162,6 +175,14 @@ async function dueEvery(name: string, intervalMs: number): Promise<boolean> {
   }
 }
 
+function clampInt32(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.max(0, Math.min(2147483647, Math.trunc(value)))
+}
+
+const MAX_BRANCH_KEYS_PER_BATCH = 2000
+const BRANCH_UPSERT_CHUNK_SIZE = 200
+
 export async function aggregateEvents(): Promise<void> {
   await withJobLock('mp:job:agg', 300, async () => {
     const state = await prisma.mpJobState.findUnique({ where: { key: 'agg.lastEventId' } })
@@ -170,34 +191,42 @@ export async function aggregateEvents(): Promise<void> {
       where: { id: { gt: watermark } },
       orderBy: { id: 'asc' },
       take: AGG_BATCH_MAX,
-      select: { id: true, name: true, mpWorkId: true, nodeId: true, optionId: true, flag: true, shareId: true },
+      select: { id: true, name: true, consumerId: true, mpWorkId: true, nodeId: true, optionId: true, flag: true, shareId: true },
     })
     if (!rows.length) return
     const branches = new Map<string, { mpWorkId: string; nodeId: string; optionId: string; count: number }>()
     const addBranch = (mpWorkId: string, nodeId: string, optionId: string) => {
       const key = JSON.stringify([mpWorkId, nodeId, optionId])
       const entry = branches.get(key)
-      if (entry) entry.count += 1
-      else branches.set(key, { mpWorkId, nodeId, optionId, count: 1 })
+      if (entry) {
+        entry.count += 1
+      } else if (branches.size < MAX_BRANCH_KEYS_PER_BATCH) {
+        branches.set(key, { mpWorkId, nodeId, optionId, count: 1 })
+      }
     }
     const shareOpens = new Map<string, number>()
     for (const row of rows) {
-      if (row.name === 'choice_made' && row.mpWorkId && row.nodeId && row.optionId) {
+      if (row.consumerId && row.name === 'choice_made' && row.mpWorkId && row.nodeId && row.optionId) {
         addBranch(row.mpWorkId, row.nodeId, row.optionId)
-      } else if (row.name === 'ending_reached' && row.flag === true && row.mpWorkId && row.nodeId) {
+      } else if (row.consumerId && row.name === 'ending_reached' && row.flag === true && row.mpWorkId && row.nodeId) {
         addBranch(row.mpWorkId, row.nodeId, '')
       } else if (row.name === 'app_launch' && row.shareId) {
         shareOpens.set(row.shareId, (shareOpens.get(row.shareId) ?? 0) + 1)
       }
     }
     const lastEventId = String(rows[rows.length - 1].id)
-    // 累加与水位同事务：中途崩溃只会重算，不会丢计数。
+    const branchList = Array.from(branches.values())
+    // 累加与水位同事务：批量多行 UPSERT 避免 5s 事务超时与匿名垃圾键值锁死水位。
     await prisma.$transaction(async (tx) => {
-      for (const stat of branches.values()) {
-        await tx.$executeRaw`
+      for (let i = 0; i < branchList.length; i += BRANCH_UPSERT_CHUNK_SIZE) {
+        const chunk = branchList.slice(i, i + BRANCH_UPSERT_CHUNK_SIZE)
+        const tuples = chunk.map(
+          (stat) => Prisma.sql`(UUID(), ${stat.mpWorkId}, ${stat.nodeId}, ${stat.optionId}, ${stat.count})`,
+        )
+        await tx.$executeRaw(Prisma.sql`
           INSERT INTO mp_branch_stats (id, mpWorkId, nodeId, optionId, count)
-          VALUES (UUID(), ${stat.mpWorkId}, ${stat.nodeId}, ${stat.optionId}, ${stat.count})
-          ON DUPLICATE KEY UPDATE count = count + VALUES(count)`
+          VALUES ${Prisma.join(tuples)}
+          ON DUPLICATE KEY UPDATE count = count + VALUES(count)`)
       }
       for (const [shareId, opens] of shareOpens) {
         await tx.$executeRaw`UPDATE mp_shares SET opens = opens + ${opens} WHERE id = ${shareId}`
@@ -222,17 +251,15 @@ export async function aggregateDaily(): Promise<void> {
     for (const day of [new Date(today.getTime() - DAY_MS), today]) {
       const start = new Date(day.getTime() - BEIJING_OFFSET_MS)
       const end = new Date(start.getTime() + DAY_MS)
-      const [eventRows, newUserRows, shareOpenRows] = await Promise.all([
+      const [eventRows, newUserRows, shareOpenRows, favoriteRows, reserveRows] = await Promise.all([
         prisma.$queryRaw<Array<Record<string, unknown>>>`
           SELECT mpWorkId,
             SUM(name = 'work_view') AS views,
             SUM(name = 'play_start') AS starts,
             COUNT(DISTINCT CASE WHEN name = 'play_start' THEN COALESCE(consumerId, anonId) END) AS players,
-            SUM(name = 'ending_reached') AS completions,
-            SUM(name = 'share_click') AS shares,
-            SUM(CASE WHEN name = 'play_exit' THEN COALESCE(value, 0) ELSE 0 END) AS watchSec,
-            SUM(CASE WHEN name = 'favorite' THEN COALESCE(value, 0) ELSE 0 END) AS favorites,
-            SUM(CASE WHEN name = 'reserve' THEN COALESCE(value, 0) ELSE 0 END) AS reserves
+            SUM(name = 'ending_reached' AND consumerId IS NOT NULL) AS completions,
+            SUM(name = 'share_click' AND consumerId IS NOT NULL) AS shares,
+            SUM(CASE WHEN name = 'play_exit' THEN LEAST(GREATEST(COALESCE(value, 0), 0), 7200) ELSE 0 END) AS watchSec
           FROM mp_events
           WHERE createdAt >= ${start} AND createdAt < ${end} AND mpWorkId IS NOT NULL
           GROUP BY mpWorkId`,
@@ -246,6 +273,16 @@ export async function aggregateDaily(): Promise<void> {
           FROM mp_events e JOIN mp_shares s ON s.id = e.shareId
           WHERE e.name = 'app_launch' AND e.createdAt >= ${start} AND e.createdAt < ${end}
           GROUP BY s.mpWorkId`,
+        prisma.consumerFavorite.groupBy({
+          by: ['mpWorkId'],
+          where: { createdAt: { gte: start, lt: end } },
+          _count: { _all: true },
+        }),
+        prisma.mpReservation.groupBy({
+          by: ['mpWorkId'],
+          where: { createdAt: { gte: start, lt: end } },
+          _count: { _all: true },
+        }),
       ])
       const merged = new Map<string, DailyRow>()
       const rowOf = (mpWorkId: string): DailyRow => {
@@ -259,23 +296,31 @@ export async function aggregateDaily(): Promise<void> {
       for (const raw of eventRows) {
         const mpWorkId = String(raw.mpWorkId)
         const row = rowOf(mpWorkId)
-        row.views = num(raw.views)
-        row.starts = num(raw.starts)
-        row.players = num(raw.players)
-        row.completions = num(raw.completions)
-        row.shares = num(raw.shares)
-        row.watchSec = num(raw.watchSec)
-        row.favorites = num(raw.favorites)
-        row.reserves = num(raw.reserves)
+        row.views = clampInt32(num(raw.views))
+        row.starts = clampInt32(num(raw.starts))
+        row.players = clampInt32(num(raw.players))
+        row.completions = clampInt32(num(raw.completions))
+        row.shares = clampInt32(num(raw.shares))
+        row.watchSec = clampInt32(num(raw.watchSec))
       }
-      for (const raw of newUserRows) rowOf(raw.mpWorkId).newUsers = num(raw.n)
-      for (const raw of shareOpenRows) rowOf(raw.mpWorkId).shareOpens = num(raw.n)
+      for (const raw of newUserRows) rowOf(raw.mpWorkId).newUsers = clampInt32(num(raw.n))
+      for (const raw of shareOpenRows) rowOf(raw.mpWorkId).shareOpens = clampInt32(num(raw.n))
+      for (const fav of favoriteRows) rowOf(fav.mpWorkId).favorites = clampInt32(fav._count._all)
+      for (const res of reserveRows) rowOf(res.mpWorkId).reserves = clampInt32(res._count._all)
       for (const [mpWorkId, data] of merged) {
-        await prisma.mpWorkDailyStat.upsert({
-          where: { mpWorkId_date: { mpWorkId, date: day } },
-          create: { mpWorkId, date: day, ...data },
-          update: data,
-        })
+        try {
+          await prisma.mpWorkDailyStat.upsert({
+            where: { mpWorkId_date: { mpWorkId, date: day } },
+            create: { mpWorkId, date: day, ...data },
+            update: data,
+          })
+        } catch (error) {
+          logger.warn({
+            action: 'mp.daily.upsert_failed',
+            message: '日统计写入失败，已跳过该作品',
+            details: { mpWorkId, error: error instanceof Error ? error.message : String(error) },
+          })
+        }
       }
     }
   })
@@ -284,21 +329,22 @@ export async function aggregateDaily(): Promise<void> {
 export async function refreshWorkCounters(): Promise<void> {
   await withJobLock('mp:job:counters', 300, async () => {
     const since = new Date(Date.now() - 7 * DAY_MS)
-    const [works, saveGroups, eventRows] = await Promise.all([
+    const [works, saveGroups, fav7dGroups, eventRows] = await Promise.all([
       prisma.mpWork.findMany({ select: { id: true, firstLiveAt: true, ratingCount: true, ratingSum: true } }),
       prisma.consumerSave.groupBy({ by: ['mpWorkId'], _count: { _all: true } }),
-      prisma.$queryRaw<Array<{ mpWorkId: string; players: unknown; completions: unknown; shares: unknown; favorites: unknown }>>`
+      prisma.consumerFavorite.groupBy({ by: ['mpWorkId'], where: { createdAt: { gte: since } }, _count: { _all: true } }),
+      prisma.$queryRaw<Array<{ mpWorkId: string; players: unknown; completions: unknown; shares: unknown }>>`
         SELECT mpWorkId,
           COUNT(DISTINCT CASE WHEN name = 'play_start' THEN consumerId END) AS players,
           SUM(name = 'ending_reached') AS completions,
-          SUM(name = 'share_click') AS shares,
-          SUM(CASE WHEN name = 'favorite' THEN COALESCE(value, 0) ELSE 0 END) AS favorites
+          SUM(name = 'share_click') AS shares
         FROM mp_events
-        WHERE createdAt >= ${since} AND mpWorkId IS NOT NULL
+        WHERE createdAt >= ${since} AND mpWorkId IS NOT NULL AND consumerId IS NOT NULL
         GROUP BY mpWorkId`,
     ])
     const globalAvg = globalRatingAvg(works)
     const saves = new Map(saveGroups.map((group) => [group.mpWorkId, group._count._all]))
+    const favs7d = new Map(fav7dGroups.map((group) => [group.mpWorkId, group._count._all]))
     const events = new Map(eventRows.map((row) => [row.mpWorkId, row]))
     const now = Date.now()
     for (const work of works) {
@@ -310,7 +356,7 @@ export async function refreshWorkCounters(): Promise<void> {
         data: {
           playerCount: saves.get(work.id) ?? 0,
           players7d,
-          hotScore: hotScore(players7d, num(row?.completions), num(row?.shares), num(row?.favorites), daysSinceLive),
+          hotScore: hotScore(players7d, num(row?.completions), num(row?.shares), favs7d.get(work.id) ?? 0, daysSinceLive),
           ratingScore: bayesianRating(work.ratingCount, work.ratingSum, globalAvg),
         },
       })
@@ -325,18 +371,27 @@ export async function dailyMaintenance(): Promise<void> {
   const dayKey = beijingDate(new Date()).toISOString().slice(0, 10)
   const locked = await redis.set(`mp:job:maint:${dayKey}`, '1', 'EX', 24 * 3600, 'NX')
   if (locked !== 'OK') return
-  const [works, favoriteGroups, reserveGroups] = await Promise.all([
-    prisma.mpWork.findMany({ select: { id: true, favoriteCount: true, reserveCount: true } }),
+  const [works, favoriteGroups, reserveGroups, ratingGroups] = await Promise.all([
+    prisma.mpWork.findMany({ select: { id: true, favoriteCount: true, reserveCount: true, ratingCount: true, ratingSum: true } }),
     prisma.consumerFavorite.groupBy({ by: ['mpWorkId'], _count: { _all: true } }),
     prisma.mpReservation.groupBy({ by: ['mpWorkId'], _count: { _all: true } }),
+    prisma.consumerRating.groupBy({ by: ['mpWorkId'], _count: { _all: true }, _sum: { score: true } }),
   ])
   const favorites = new Map(favoriteGroups.map((group) => [group.mpWorkId, group._count._all]))
   const reserves = new Map(reserveGroups.map((group) => [group.mpWorkId, group._count._all]))
+  const ratings = new Map(ratingGroups.map((group) => [group.mpWorkId, { count: group._count._all, sum: group._sum.score ?? 0 }]))
   for (const work of works) {
     const favoriteCount = favorites.get(work.id) ?? 0
     const reserveCount = reserves.get(work.id) ?? 0
-    if (favoriteCount !== work.favoriteCount || reserveCount !== work.reserveCount) {
-      await prisma.mpWork.update({ where: { id: work.id }, data: { favoriteCount, reserveCount } })
+    const ratingCount = ratings.get(work.id)?.count ?? 0
+    const ratingSum = ratings.get(work.id)?.sum ?? 0
+    if (
+      favoriteCount !== work.favoriteCount
+      || reserveCount !== work.reserveCount
+      || ratingCount !== work.ratingCount
+      || ratingSum !== work.ratingSum
+    ) {
+      await prisma.mpWork.update({ where: { id: work.id }, data: { favoriteCount, reserveCount, ratingCount, ratingSum } })
     }
   }
   const cutoff = new Date(Date.now() - MP_EVENT_RETENTION_DAYS * DAY_MS)

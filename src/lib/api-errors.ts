@@ -489,6 +489,7 @@ export function apiHandler<TParams extends RouteParams>(handler: ApiHandler<TPar
             async () => await withInternalLLMStreamCallbacks(streamCallbacks, async () => await handler(req, ctx)),
             routeContext.projectId,
             req.nextUrl.pathname,
+            req.method,
           )
           await streamCallbacks?.flush?.()
           response.headers.set('x-request-id', requestId)

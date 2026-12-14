@@ -1,12 +1,12 @@
 'use client'
 
-import { Fragment, useRef } from 'react'
+import { Fragment, useContext, useRef, type ReactNode } from 'react'
 import { Link } from '@/i18n/navigation'
 import { AppIcon } from '@/components/ui/icons'
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { ViewportPopover } from '@/components/ui/viewport-popover'
 import { rememberProjectCreationMode } from '../FosShell'
-import { WorkCover } from './WorkCover'
+import { CoverAction, ShotCover } from './ProjectCovers'
 import type { WorkProject, WorkSummary } from './types'
 import { UNASSIGNED_WORK_ID } from './types'
 import { canMoveFromWork } from './FosWorksDialogs'
@@ -194,6 +194,7 @@ function ProjectCard({
   const collaborationLabel = ['Nori1.0', 'premium2'].includes(projectBudgetLevel(project))
     ? project.collaborationMode === 'team' ? '任务分工' : '自由协作'
     : null
+  const setMainCover = useContext(CoverAction)
   const canMove = Boolean(work.canMoveProjects && project.canMove)
   const canManage = Boolean(project.canManage)
   const canMembers = Boolean(project.canManageMembers)
@@ -253,7 +254,7 @@ function ProjectCard({
           rememberProjectCreationMode(project.id, project.creationMode || 'workflow')
         }}
       >
-        <WorkCover project={project} />
+        <ShotCover shot={project} />
         <span
           className={`works-project-edition nori-force-dark${modeBadgeTone}${selectable ? ' with-select' : ''}`}
           style={modeBadgeStyle}
@@ -324,6 +325,7 @@ function ProjectCard({
               onKeyDown={(event) => handleMenuKeyDown(event, onToggleMenu)}
             >
               <button type="button" role="menuitem" className="fos-menu-item" onClick={() => actions.edit(project)}><AppIcon name="settingsHex" />编辑作品</button>
+              {coverImageUrl && setMainCover ? <button type="button" role="menuitem" className="fos-menu-item" onClick={() => { setMainCover(work, project); onToggleMenu() }}><AppIcon name="image" />{work.canManage && work.sharedCoversEnabled ? '设为项目封面（成员可见）' : '设为项目封面（本机）'}</button> : null}
               {canManage ? <button type="button" role="menuitem" className="fos-menu-item" data-testid="project-card-cover-action" onClick={() => actions.cover(project)}><AppIcon name="image" />{coverImageUrl ? '更换封面' : '设置封面'}</button> : null}
               {canManage ? <button type="button" role="menuitem" className="fos-menu-item" onClick={() => actions.rename(project)}><AppIcon name="edit" />重命名</button> : null}
               {canMembers ? <button type="button" role="menuitem" className="fos-menu-item" onClick={() => actions.members(project)}><AppIcon name="usersRound" />设置协作者</button> : null}
@@ -366,6 +368,49 @@ export interface WorkActionHandlers {
   moveSelected: (projects: WorkProject[], work: WorkSummary) => void
 }
 
+export function WorkMenu({ work, workActions, open, setOpen, startBatch, children }: {
+  work: WorkSummary
+  workActions: WorkActionHandlers
+  open: boolean
+  setOpen: (value: boolean) => void
+  startBatch: () => void
+  children?: ReactNode
+}) {
+  const trigger = useRef<HTMLButtonElement>(null)
+  const id = `work-actions-${work.id}`
+  const move = canMoveFromWork(work)
+  const manage = !work.virtual && (work.canManage || move)
+  const close = () => setOpen(false)
+  if (!children && !manage) return null
+  return (
+    <div className={children ? 'ps-options' : 'relative'}>
+      <button ref={trigger} type="button" className={children ? 'ps-more' : 'works-panel-more'}
+        aria-label={children ? `${work.name} 更多` : `打开 ${work.name} 菜单`}
+        aria-expanded={open} aria-haspopup="menu" aria-controls={open ? id : undefined}
+        onClick={(event) => { event.stopPropagation(); setOpen(!open) }}
+        onKeyDown={(event) => handleMenuTriggerKeyDown(event, open, () => setOpen(true), close)}
+      >•••</button>
+      {open && (
+        <ViewportPopover anchorRef={trigger} width={184} maxHeight={420} onClose={close}
+          className="fos-menu works-project-popover fos-viewport-theme">
+          <div id={id} className="works-project-menu-items" role="menu" aria-label={`${work.name} 项目操作`}
+            onKeyDown={(event) => handleMenuKeyDown(event, close)}
+            onClick={(event) => {
+              event.stopPropagation()
+              if ((event.target as Element).closest('[role="menuitem"]')) close()
+            }}>
+            {children}
+            {manage && <button type="button" role="menuitem" className="fos-menu-item" onClick={() => workActions.members(work)}><AppIcon name="usersRound" />{work.canManageMembers ? '设置成员' : '查看成员'}</button>}
+            {manage && work.canManage && <button type="button" role="menuitem" className="fos-menu-item" onClick={() => workActions.rename(work)}><AppIcon name="edit" />重命名</button>}
+            {move && work.projects.length > 0 && <button type="button" role="menuitem" className="fos-menu-item" onClick={startBatch}><AppIcon name="arrowRight" />批量移动作品</button>}
+            {manage && work.canDelete && <button type="button" role="menuitem" className="fos-menu-item works-menu-danger" title="项目及其中作品将进入回收站，保留 15 天" onClick={() => workActions.delete(work)}><AppIcon name="trash" />删除项目</button>}
+          </div>
+        </ViewportPopover>
+      )}
+    </div>
+  )
+}
+
 export function WorkPanel({
   work,
   keyword,
@@ -394,9 +439,6 @@ export function WorkPanel({
   const batch = batchWorkId === work.id
   const canMove = canMoveFromWork(work)
   const workMenuOpen = activeMenuId === `work:${work.id}`
-  const canManage = Boolean(work.canManage)
-  const workMenuId = `work-actions-${work.id}`
-  const workMenuTrigger = useRef<HTMLButtonElement>(null)
   const exitBatch = () => {
     onBatchWorkChange(null)
     onSelectedProjectIdsChange([])
@@ -429,50 +471,9 @@ export function WorkPanel({
               {work.virtual && canMove && work.projects.length ? (
                 <button type="button" className="works-new-project" onClick={() => { onBatchWorkChange(work.id); onSelectedProjectIdsChange([]) }}><AppIcon name="arrowRight" />批量移动作品</button>
               ) : null}
-              {!work.virtual && (canManage || canMove) ? (
-                <div className="relative">
-                  <button
-                    ref={workMenuTrigger}
-                    type="button"
-                    className="works-panel-more"
-                    onClick={(event) => { event.stopPropagation(); onMenuChange(workMenuOpen ? null : `work:${work.id}`) }}
-                    onKeyDown={(event) => handleMenuTriggerKeyDown(
-                      event,
-                      workMenuOpen,
-                      () => onMenuChange(`work:${work.id}`),
-                      () => onMenuChange(null),
-                    )}
-                    aria-label={`打开 ${work.name} 菜单`}
-                    aria-expanded={workMenuOpen}
-                    aria-haspopup="menu"
-                    aria-controls={workMenuOpen ? workMenuId : undefined}
-                  >•••</button>
-                  {workMenuOpen ? (
-                    <ViewportPopover
-                      anchorRef={workMenuTrigger}
-                      width={184}
-                      onClose={() => onMenuChange(null)}
-                      className="fos-menu works-project-popover fos-viewport-theme"
-                    >
-                    <div
-                      id={workMenuId}
-                      className="works-project-menu-items"
-                      role="menu"
-                      aria-label={`${work.name} 项目操作`}
-                      onClick={(event) => event.stopPropagation()}
-                      onKeyDown={(event) => handleMenuKeyDown(event, () => onMenuChange(null))}
-                    >
-                      {!work.virtual ? <button type="button" role="menuitem" className="fos-menu-item" onClick={() => workActions.members(work)}><AppIcon name="usersRound" />{work.canManageMembers ? '设置成员' : '查看成员'}</button> : null}
-                      {canManage && !work.virtual ? <button type="button" role="menuitem" className="fos-menu-item" onClick={() => workActions.rename(work)}><AppIcon name="edit" />重命名</button> : null}
-                      {canMove && work.projects.length ? <button type="button" role="menuitem" className="fos-menu-item" onClick={() => { onBatchWorkChange(work.id); onSelectedProjectIdsChange([]); onMenuChange(null) }}><AppIcon name="arrowRight" />批量移动作品</button> : null}
-                      {work.canDelete && !work.virtual ? (
-                        <button type="button" role="menuitem" className="fos-menu-item works-menu-danger" title="项目及其中作品将进入回收站，保留 15 天" onClick={() => workActions.delete(work)}><AppIcon name="trash" />删除项目</button>
-                      ) : null}
-                    </div>
-                    </ViewportPopover>
-                  ) : null}
-                </div>
-              ) : null}
+              <WorkMenu work={work} workActions={workActions} open={workMenuOpen}
+                setOpen={(value) => onMenuChange(value ? `work:${work.id}` : null)}
+                startBatch={() => { onBatchWorkChange(work.id); onSelectedProjectIdsChange([]) }} />
             </>
           )}
         </div>

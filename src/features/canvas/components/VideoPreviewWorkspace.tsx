@@ -33,7 +33,7 @@ function editableTarget(target: EventTarget | null) {
   return target instanceof HTMLElement && Boolean(target.closest('input, select, textarea, [contenteditable="true"]'))
 }
 
-export function VideoPreviewWorkspace({ src, poster, title, readOnly, fpsHint, keyframes: storedKeyframes, onKeyframesChange, onCaptureFrame, nodeId, version, currentPrompt, hasVideoPrefix, onPromptSave, onPromptRegenerate, onMessage }: {
+export function VideoPreviewWorkspace({ src, poster, title, readOnly, fpsHint, keyframes: storedKeyframes, onKeyframesChange, onSetCover, onCaptureFrame, nodeId, version, currentPrompt, hasVideoPrefix, onPromptSave, onPromptRegenerate, onMessage }: {
   src: string
   poster?: string
   title: string
@@ -41,6 +41,7 @@ export function VideoPreviewWorkspace({ src, poster, title, readOnly, fpsHint, k
   fpsHint?: unknown
   keyframes?: unknown
   onKeyframesChange?: (keyframes: CanvasVideoKeyframe[]) => void
+  onSetCover?: (file: File, scope: 'work' | 'project') => Promise<void>
   onCaptureFrame?: (file: File) => Promise<void>
   nodeId: string
   version: VideoVersionPrompt
@@ -242,6 +243,18 @@ export function VideoPreviewWorkspace({ src, poster, title, readOnly, fpsHint, k
       .map((keyframe) => keyframe.id === id ? { ...keyframe, time: previewFrameStart(frame, fps) } : keyframe))
   }, [commitKeyframes, fps])
 
+  const setFrameCover = async (scope: 'work' | 'project') => {
+    const video = videoRef.current
+    if (readOnly || busy || !video || !onSetCover) return
+    video.pause()
+    setBusy('current')
+    try {
+      await onSetCover(await captureVideoFrame(video, undefined, title), scope)
+      onMessage(scope === 'work' ? '已设置项目封面' : '已设置作品封面')
+    } catch (error) {
+      onMessage(error instanceof Error ? error.message : '封面保存失败')
+    } finally { setBusy(null) }
+  }
   const captureCurrent = async () => {
     const video = videoRef.current
     if (!video || !onCaptureFrame || busy) return
@@ -488,7 +501,12 @@ export function VideoPreviewWorkspace({ src, poster, title, readOnly, fpsHint, k
           <button type="button" className={detectProgress !== null ? 'is-active' : ''} aria-label={detectProgress !== null ? '停止识别镜头' : '智能识别镜头'} title={readOnly ? '只读预览不可识别镜头' : '自动比对画面并标记镜头切换点'} onClick={() => void detectShots()} disabled={!duration || readOnly}>
             {detectProgress !== null ? <LoaderCircle className="is-spinning" /> : <Sparkles />}<span>{detectProgress !== null ? `识别中 ${detectProgress}%` : '识别镜头'}</span>
           </button>
-          {canSave ? <button type="button" aria-label="截取当前帧" title="把播放头处的画面保存到画布" onClick={() => void captureCurrent()} disabled={Boolean(busy) || !duration}>{busy === 'current' ? <LoaderCircle className="is-spinning" /> : <Camera />}<span>{busy === 'current' ? '正在截取…' : '截取当前帧'}</span></button> : null}
+          {onSetCover && !readOnly ? <select aria-label="当前帧设为封面" title="将当前帧设为成员可见的封面" disabled={Boolean(busy) || !duration} value="" onChange={event => void setFrameCover(event.target.value === 'work' ? 'work' : 'project')}>
+        <option value="" disabled>设为封面</option>
+        <option value="project">作品封面</option>
+        <option value="work">项目封面</option>
+      </select> : null}
+      {canSave ? <button type="button" aria-label="截取当前帧" title="把播放头处的画面保存到画布" onClick={() => void captureCurrent()} disabled={Boolean(busy) || !duration}>{busy === 'current' ? <LoaderCircle className="is-spinning" /> : <Camera />}<span>{busy === 'current' ? '正在截取…' : '截取当前帧'}</span></button> : null}
           <button type="button" className={inspectorOpen && inspectorTab === 'prompt' ? 'is-active' : ''} aria-label="对照提示词" title="对照提示词 (P)" aria-pressed={inspectorOpen && inspectorTab === 'prompt'} onClick={togglePrompt}><ScanText /><span>对照提示词</span></button>
         </div>
         <div className="nori-video-timeline-view">

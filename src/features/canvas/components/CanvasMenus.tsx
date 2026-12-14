@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef } from 'react'
-import { Clipboard, Copy, Film, Focus, FolderHeart, GitBranch, LayoutGrid, ListVideo, Plus, RefreshCw, RotateCcw, Server, Sparkles, Trash2, Upload, type IconComponent } from '@/components/ui/icons'
+import { Boxes, Clipboard, Copy, Film, Focus, FolderHeart, GitBranch, LayoutGrid, ListVideo, Plus, RefreshCw, RotateCcw, Server, Sparkles, Trash2, Upload, type IconComponent } from '@/components/ui/icons'
 import { CANVAS_ADD_NODE_ITEMS, STORY_ADD_NODE_ITEMS, STORY_INTERACTION_ADD_ITEMS, storyAddItemKey, type CanvasContextMenuState, type CanvasNodeMenuType, type CanvasWireMenuState, type StoryAddNodeItem } from '../editor-types'
 import type { StoryInteractionKind } from '@/lib/interactive/types'
 import { CanvasMenuPortal } from './CanvasMenuPortal'
@@ -72,6 +72,7 @@ export function CanvasContextMenu({
     ] : [
       { key: 'copy', label: '复制', icon: Copy, shortcut: '⌘ C' },
       { key: 'duplicate', label: '创建副本', icon: GitBranch, shortcut: '⌘ D', hint: '复制组内节点及连线' },
+      { key: 'save-workflow', label: '存为工作流模板', icon: Boxes, hint: '保存组内节点与连线以便复用' },
       { key: 'divider', divider: true },
       { key: 'delete', label: '删除组及成员', icon: Trash2, shortcut: '⌫', danger: true },
     ]
@@ -82,6 +83,8 @@ export function CanvasContextMenu({
       { key: 'copy', label: '复制', icon: Copy, shortcut: '⌘ C' },
       { key: 'duplicate', label: '创建副本', icon: GitBranch, shortcut: '⌘ D', hint: '复制节点及上游连线' },
       ...(nodeMediaType === 'image' ? [
+        { key: 'cover-project', label: '设为作品封面', icon: LayoutGrid, hint: '作品成员可见' },
+        { key: 'cover-work', label: '设为项目封面', icon: FolderHeart, hint: '所有项目成员可见' },
         { key: 'divider-grid', divider: true as const },
         { key: 'grid-split-2', label: '切分 2×2', icon: LayoutGrid, hint: '每个宫格生成独立节点与素材' },
         { key: 'grid-split-3', label: '切分 3×3', icon: LayoutGrid, hint: '每个宫格生成独立节点与素材' },
@@ -102,7 +105,7 @@ export function CanvasContextMenu({
       ] : []),
       { key: 'divider', divider: true },
       { key: 'regenerate', label: '重新生成', icon: RefreshCw, disabled: !canRegenerate },
-      ...(canUploadToAssetLibrary ? [{ key: 'upload-asset-library', label: '上传到资产库', icon: FolderHeart, hint: '归类后可复用于画布与其他作品' }] : []),
+      ...(canUploadToAssetLibrary ? [{ key: 'upload-asset-library', label: '设为资产', icon: FolderHeart, hint: '角色、场景、道具或普通素材' }] : []),
       { key: 'divider-2', divider: true },
       { key: 'delete', label: '删除', icon: Trash2, shortcut: '⌫', danger: true },
     ]
@@ -125,6 +128,7 @@ export function CanvasContextMenu({
       <div
         ref={menuRef}
         className="nori-canvas-context-menu"
+        data-menu-scope={state.scope}
         role="menu"
         aria-label={state.scope === 'reference' ? '引用素材操作' : state.scope === 'node' ? '节点操作' : state.scope === 'group' ? '分组操作' : state.scope === 'edge' ? '连线操作' : '画布操作'}
         style={{ left: state.x, top: state.y }}
@@ -167,10 +171,19 @@ export function CanvasNodeTypeMenu({
   onUpload: () => void
   onDismiss: () => void
 }) {
+  const menuRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const close = () => onDismiss()
+    const dismissOutside = (event: PointerEvent) => {
+      const menu = menuRef.current
+      if (menu && !event.composedPath().includes(menu)) onDismiss()
+    }
     window.addEventListener('wheel', close, { passive: true })
-    return () => window.removeEventListener('wheel', close)
+    document.addEventListener('pointerdown', dismissOutside, true)
+    return () => {
+      window.removeEventListener('wheel', close)
+      document.removeEventListener('pointerdown', dismissOutside, true)
+    }
   }, [onDismiss])
 
   const storyItems: StoryAddNodeItem[] = storyMode ? STORY_ADD_NODE_ITEMS : []
@@ -179,6 +192,7 @@ export function CanvasNodeTypeMenu({
   return (
     <CanvasMenuPortal point={state}>
       <div
+        ref={menuRef}
         className="nori-canvas-wire-menu nori-canvas-node-type-menu"
         role="menu"
         aria-label="添加节点"

@@ -270,7 +270,7 @@ export function FosWriterWorkspace(props: FosWriterWorkspaceProps) {
           <div className="writer-main-empty">
             <div className="empty-state">
               <AppIcon name="fileText" className="empty-state-icon" />
-              <h2>{loading ? '正在读取当前账号剧本…' : '当前账号还没有剧本'}</h2>
+              <h2 className="fos-display">{loading ? '正在读取当前账号剧本…' : '当前账号还没有剧本'}</h2>
               <p>{loading ? '请稍候' : '从上方“视频转绘”上传一个视频，即可生成目标设定总纲和分镜两份文档。'}</p>
             </div>
           </div>

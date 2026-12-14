@@ -15,12 +15,21 @@ import {
 import { PROJECT_STYLE_REFERENCE_FIELD } from '@/lib/projects/style-reference-contract'
 import { logError } from '@/lib/logging/core'
 import { notify } from '@/lib/ui/feedback'
-import { isManagementRole } from '@/lib/account/permissions'
+import {
+  hasAccountPermissions,
+  isManagementRole,
+  isWorkspaceOwnerRole,
+  normalizeAccountRole,
+} from '@/lib/account/permissions'
+import { isPersonalUserAccount, SIGNUP_TRIAL_POLICY } from '@/lib/account/hierarchy'
 import { FosShell, rememberProjectCreationMode } from './FosShell'
+import { VideoPricingAnnouncementCard } from './VideoPricingAnnouncementCard'
 import { CreateProjectDialog, type CreateProjectDraft } from './CreateProjectDialog'
 import { FosProjectModelConfigDialog } from './FosProjectModelConfigDialog'
 import { notifyProjectChanged } from '@/lib/projects/change-client'
-import { WorkPanel } from './works/FosWorkPanels'
+import { WorkPanel, type WorkActionHandlers } from './works/FosWorkPanels'
+import ProjectStacks from './works/ProjectStacks'
+import { takeProjectDirectory, projectDirectoryScope } from './works/project-directory-prefetch'
 import { fetchAllWorks } from './works/fetch-all-works'
 import { buildInheritSourceOptions } from './works/inherit-sources'
 import { filterWorksByQuery } from './works/work-search'
@@ -93,6 +102,14 @@ export function FosProjectsClient() {
   const [memberTarget, setMemberTarget] = useState<MemberTarget | null>(null)
   const [moveTarget, setMoveTarget] = useState<MoveTarget | null>(null)
   const [confirmTarget, setConfirmTarget] = useState<ConfirmTarget | null>(null)
+  const workActions: WorkActionHandlers = {
+    createProject: setCreateProjectWork,
+    rename: (work) => setRenameTarget({ kind: 'work', work }),
+    members: (work) => setMemberTarget({ kind: 'work', work }),
+    delete: (work) => setConfirmTarget({ kind: 'work', work }),
+    moveSelected: (projects, work) => setMoveTarget({ projects, work }),
+  }
+  const changeBatch = (id: string | null) => { setBatchWorkId(id); setSelectedProjectIds([]) }
   const [recycleOpen, setRecycleOpen] = useState(false)
   const [recycleProjects, setRecycleProjects] = useState<RecycleBinProject[]>([])
   const [recycledWorks, setRecycledWorks] = useState<RecycleBinWork[]>([])
@@ -100,12 +117,90 @@ export function FosProjectsClient() {
   const [recycleError, setRecycleError] = useState<string | null>(null)
   const [restoringProjectId, setRestoringProjectId] = useState<string | null>(null)
   const [actionBusy, setActionBusy] = useState(false)
+  const [showPersonalWelcome, setShowPersonalWelcome] = useState(false)
+  const [pendingRefBind, setPendingRefBind] = useState<{ code: string; referrerLabel: string; discountBps: number } | null>(null)
+  const [bindingRef, setBindingRef] = useState(false)
+  const [hasVideoPricing, setHasVideoPricing] = useState(false)
+  const [videoPricingTrigger, setVideoPricingTrigger] = useState(0)
   const requestSequenceRef = useRef(0)
   const requestAbortRef = useRef<AbortController | null>(null)
   const handledCreateProjectRequestRef = useRef('')
 
-  const canCreateWorks = isManagementRole(session?.user?.role) || session?.user?.projectLeader === true || TEST_MODE
+  const canCreateWorks = isWorkspaceOwnerRole(session?.user?.role) || session?.user?.projectLeader === true || TEST_MODE
+  const canManageWorkflowSkills = Boolean(
+    session?.user
+    && isManagementRole(normalizeAccountRole(session.user.role))
+    && hasAccountPermissions(session.user, ['admin']),
+  )
   const canCreateProjects = TEST_MODE
+  const isPersonalUser = isPersonalUserAccount(session?.user)
+
+  useEffect(() => {
+    if (status !== 'authenticated' || !session?.user) return
+    const welcome = urlParams?.get('welcome')
+    if (welcome === 'personal' && isPersonalUser) {
+      setShowPersonalWelcome(true)
+      const next = new URLSearchParams(urlParams?.toString() || '')
+      next.delete('welcome')
+      const qs = next.toString()
+      const currentPath = typeof window !== 'undefined' ? window.location.pathname : '/works'
+      window.history.replaceState(null, '', qs ? `${currentPath}?${qs}` : currentPath)
+    }
+  }, [isPersonalUser, session?.user, status, urlParams])
+
+  useEffect(() => {
+    if (status !== 'authenticated' || !isPersonalUser) return
+    const incomingCode = (urlParams?.get('s') || urlParams?.get('ref') || urlParams?.get('invite') || '').trim().toUpperCase()
+    if (!incomingCode) return
+    if (session?.user?.inviteCode && incomingCode === session.user.inviteCode.toUpperCase()) return
+    let active = true
+    void fetch(`/api/referral/preview?code=${encodeURIComponent(incomingCode)}`, { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { valid?: boolean; namespace?: string; code?: string; referrerLabel?: string; discountBps?: number } | null) => {
+        if (!active || !data?.valid || data.namespace !== 'SHARE_CODE' || !data.code) return
+        setPendingRefBind({
+          code: data.code,
+          referrerLabel: data.referrerLabel || '好友',
+          discountBps: Number(data.discountBps || 0),
+        })
+      })
+      .catch(() => {})
+    return () => { active = false }
+  }, [isPersonalUser, session?.user?.inviteCode, status, urlParams])
+
+  const stripReferralQueryParams = () => {
+    if (typeof window === 'undefined') return
+    const next = new URLSearchParams(window.location.search)
+    next.delete('s')
+    next.delete('ref')
+    next.delete('invite')
+    const qs = next.toString()
+    window.history.replaceState(null, '', qs ? `${window.location.pathname}?${qs}` : window.location.pathname)
+  }
+
+  const confirmReferralBind = async () => {
+    if (!pendingRefBind || bindingRef) return
+    setBindingRef(true)
+    try {
+      const response = await apiFetch('/api/referral/bind', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: pendingRefBind.code }),
+      })
+      if (!response.ok) {
+        throw new Error(await readApiErrorMessage(response, '分享码绑定失败'))
+      }
+      notify(`已绑定「${pendingRefBind.referrerLabel}」的分享码`, 'success')
+      setPendingRefBind(null)
+      stripReferralQueryParams()
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '当前账号暂不支持绑定该分享码', 'info')
+      setPendingRefBind(null)
+      stripReferralQueryParams()
+    } finally {
+      setBindingRef(false)
+    }
+  }
 
   useEffect(() => {
     if (status === 'loading') return
@@ -124,7 +219,8 @@ export function FosProjectsClient() {
     return () => document.removeEventListener('click', close)
   }, [activeMenuId])
 
-  const fetchWorks = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
+  const directoryScope = projectDirectoryScope(session?.user)
+  const fetchWorks = useCallback(async ({ silent = false, initial = false }: { silent?: boolean; initial?: boolean } = {}) => {
     requestAbortRef.current?.abort()
     const requestId = requestSequenceRef.current + 1
     requestSequenceRef.current = requestId
@@ -139,7 +235,9 @@ export function FosProjectsClient() {
     else setLoading(true)
     setLoadError(null)
     try {
-      const normalized = await fetchAllWorks({
+      const prefetched = initial ? await takeProjectDirectory(directoryScope, controller.signal) : null
+      if (requestSequenceRef.current !== requestId) return
+      const normalized = prefetched ?? await fetchAllWorks({
         pageSize: WORKS_PAGE_SIZE,
         // Keep the authoritative project directory complete. Search is a
         // display projection below, not the source for move/create actions.
@@ -166,7 +264,7 @@ export function FosProjectsClient() {
         setRefreshing(false)
       }
     }
-  }, [])
+  }, [directoryScope])
 
   useEffect(() => () => {
     requestSequenceRef.current += 1
@@ -176,7 +274,7 @@ export function FosProjectsClient() {
 
   const sessionUserId = session?.user?.id
   useEffect(() => {
-    if (sessionUserId) void fetchWorks()
+    if (sessionUserId) void fetchWorks({ initial: true })
     else if (TEST_MODE && status !== 'loading') setLoading(false)
   }, [fetchWorks, sessionUserId, status])
 
@@ -495,6 +593,88 @@ export function FosProjectsClient() {
     <FosShell activeKey="projects">
       <div className="fos-scroll works-scroll">
         <section className="works-view">
+          {pendingRefBind ? (
+            <div
+              data-testid="works-referral-bind-banner"
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-400/30 bg-indigo-500/10 px-4 py-3 text-[13px] text-white"
+            >
+              <div className="flex items-center gap-2">
+                <AppIcon name="sparkles" className="h-4 w-4 text-indigo-300" />
+                <span>
+                  检测到来自「<strong>{pendingRefBind.referrerLabel}</strong>」的分享码 <code className="font-mono text-indigo-200">{pendingRefBind.code}</code>
+                  {pendingRefBind.discountBps > 0
+                    ? `，绑定后首次开通会员享 ${((10000 - pendingRefBind.discountBps) / 1000).toFixed(1).replace(/\.0$/, '')} 折`
+                    : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={bindingRef}
+                  onClick={() => void confirmReferralBind()}
+                  className="fos-btn fos-btn-primary fos-btn-sm"
+                >
+                  {bindingRef ? '绑定中…' : '确认绑定'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingRefBind(null)
+                    stripReferralQueryParams()
+                  }}
+                  className="fos-btn fos-btn-ghost fos-btn-sm"
+                >
+                  暂不绑定
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {showPersonalWelcome ? (
+            <div
+              data-testid="works-personal-welcome"
+              className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-4 py-3.5 text-[13px] text-white"
+            >
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-300">
+                  <AppIcon name="sparkles" className="h-4 w-4" />
+                </span>
+                <div>
+                  <div className="font-semibold">
+                    欢迎来到蓝喵TV · {SIGNUP_TRIAL_POLICY.baseTrialPoints} 体验积分已到账（{SIGNUP_TRIAL_POLICY.trialDays} 天有效）
+                  </div>
+                  <div className="text-[12px] text-white/65">现在就可以新建第 1 部短剧，或进入工具箱 / 无限画布直接体验 AI 创作。</div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {canCreateWorks ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPersonalWelcome(false)
+                      setShowCreateWork(true)
+                    }}
+                    className="fos-btn fos-btn-primary fos-btn-sm"
+                  >
+                    立即新建第 1 部短剧
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setShowPersonalWelcome(false)}
+                  aria-label="关闭欢迎提示"
+                  className="fos-btn fos-btn-ghost fos-btn-sm"
+                >
+                  知道了
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {!selectedWork && !requestedWorkId ? (
+            <VideoPricingAnnouncementCard
+              openTrigger={videoPricingTrigger}
+              onAvailabilityChange={setHasVideoPricing}
+            />
+          ) : null}
           <header className="works-view-header">
             <div className="works-heading">
               <h1 className="works-view-title">{selectedWork?.name || '我的项目'}</h1>
@@ -507,6 +687,16 @@ export function FosProjectsClient() {
               <button type="button" className="works-recycle-trigger" onClick={openRecycleBin}>
                 <AppIcon name="trash" />回收站
               </button>
+              {!selectedWork && !requestedWorkId && hasVideoPricing ? (
+                <button
+                  type="button"
+                  className="vpa-trigger-pill"
+                  data-testid="home-video-pricing-trigger"
+                  onClick={() => setVideoPricingTrigger((n) => n + 1)}
+                >
+                  <AppIcon name="sparkles" />视频模型价格
+                </button>
+              ) : null}
               {refreshing ? <span className="works-refreshing"><AppIcon name="loader" className="animate-spin" />正在刷新</span> : null}
             </div>
             <div className="works-search-group">
@@ -552,13 +742,13 @@ export function FosProjectsClient() {
           ) : (
             <div className="works-state-card" data-testid="project-list-empty">
               <span><AppIcon name="folderOpen" /></span>
-              <h2>暂无项目</h2>
+              <h2 className="fos-display">暂无项目</h2>
               <p>{canCreateWorks ? '创建第一个项目，再向其中添加作品。' : '管理员还没有为当前工作区创建项目。'}</p>
               {canCreateWorks ? <button type="button" className="fos-btn fos-btn-primary" data-testid="project-list-empty-create" onClick={() => setShowCreateWork(true)}><AppIcon name="plus" />新建项目</button> : null}
             </div>
           ) : (
-            <div className="works-panel-list">
-              {visibleWorks.map((work) => (
+            <ProjectStacks key={directoryScope} workActions={workActions} changeBatch={changeBatch} scope={`${sessionUserId}.${session?.user?.workspaceOwnerId || sessionUserId}`} items={visibleWorks} query={searchQuery} single={Boolean(selectedWork)}>
+              {(work) => (
                 <WorkPanel
                   key={work.id}
                   work={work}
@@ -568,15 +758,9 @@ export function FosProjectsClient() {
                   selectedProjectIds={batchWorkId === work.id ? selectedProjectIds : []}
                   canCreateProjects={Boolean(work.canCreateProjects || canCreateProjects)}
                   onMenuChange={setActiveMenuId}
-                  onBatchWorkChange={(id) => { setBatchWorkId(id); setSelectedProjectIds([]) }}
+                  onBatchWorkChange={changeBatch}
                   onSelectedProjectIdsChange={setSelectedProjectIds}
-                  workActions={{
-                    createProject: setCreateProjectWork,
-                    rename: (target) => { setRenameTarget({ kind: 'work', work: target }); setActiveMenuId(null) },
-                    members: (target) => { setMemberTarget({ kind: 'work', work: target }); setActiveMenuId(null) },
-                    delete: (target) => { setConfirmTarget({ kind: 'work', work: target }); setActiveMenuId(null) },
-                    moveSelected: (projects, sourceWork) => setMoveTarget({ projects, work: sourceWork }),
-                  }}
+                  workActions={workActions}
                   projectActions={{
                     edit: (target) => { setEditingProject(target); setActiveMenuId(null) },
                     cover: (target) => { setCoverTarget(target); setActiveMenuId(null) },
@@ -586,8 +770,8 @@ export function FosProjectsClient() {
                     delete: (target) => { setConfirmTarget({ kind: 'project', project: target }); setActiveMenuId(null) },
                   }}
                 />
-              ))}
-            </div>
+              )}
+            </ProjectStacks>
           )}
         </section>
       </div>
@@ -605,6 +789,7 @@ export function FosProjectsClient() {
           workName={createProjectWork.name}
           currentWorkId={createProjectWork.id}
           inheritSources={inheritSources}
+          canManageSkills={canManageWorkflowSkills}
           onClose={() => setCreateProjectWork(null)}
           onCreate={createProject}
         />

@@ -16,6 +16,7 @@ import {
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import type { StoryIssue } from '@/lib/interactive/types'
+import { useNoriTheme } from '@/lib/theme/useNoriTheme'
 import {
   ENTRY_HANDLE_PREFIX,
   EXIT_HANDLE_PREFIX,
@@ -42,6 +43,7 @@ type MapProps = {
 
 function MapInner({ data, issues, focusedId, actions, onConnect, onDeleteLinks, onDeleteChapters, onMove, onFocus }: MapProps) {
   const flow = useReactFlow()
+  const { resolved: theme } = useNoriTheme()
   const derived = useMemo<ChapterFlowNode[]>(() => {
     const sequence = ensuredWorkSequence(data)
     return orderedChapters(data).map(({ meta, chapter }) => {
@@ -124,9 +126,9 @@ function MapInner({ data, issues, focusedId, actions, onConnect, onDeleteLinks, 
         minZoom={0.25}
         maxZoom={1.6}
         proOptions={{ hideAttribution: true }}
-        colorMode="dark"
+        colorMode={theme}
       >
-        <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} color="rgba(255, 255, 255, .09)" />
+        <Background variant={BackgroundVariant.Dots} gap={21} size={2} color="var(--workspace-grid-dot)" />
         <Controls showInteractive={false} position="bottom-left" />
       </ReactFlow>
     </ChapterMapContext.Provider>

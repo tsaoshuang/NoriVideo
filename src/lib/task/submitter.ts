@@ -21,13 +21,23 @@ import {
   requireGenerationCredit,
   requiresTaskBilling,
 } from '@/lib/billing'
+import { assertWorkspaceConcurrencyAllowed } from '@/lib/payments/entitlements'
 import { ApiError } from '@/lib/api-errors'
 import { getTaskFlowMeta } from '@/lib/llm-observe/stage-pipeline'
 import type { Locale } from '@/i18n/routing'
 import { attachTaskToRun, createRun, findReusableActiveRun } from '@/lib/run-runtime/service'
 import { isAiTaskType, workflowTypeFromTaskType } from '@/lib/run-runtime/workflow'
 import { invalidateDownstreamWorkflowStagesForTask } from '@/lib/workspace/workflow-stage-state-store'
-import { buildTrustedTaskQuotaMeta } from '@/lib/account/request-context'
+import * as requestContext from '@/lib/account/request-context'
+
+function readOptionalContextFn<T>(key: string): T | undefined {
+  try {
+    const candidate = (requestContext as unknown as Record<string, unknown>)[key]
+    return typeof candidate === 'function' ? (candidate as T) : undefined
+  } catch {
+    return undefined
+  }
+}
 
 const RUN_CENTRIC_TASK_TYPES = new Set<TaskType>([
   TASK_TYPE.STORY_TO_SCRIPT_RUN,
@@ -134,14 +144,42 @@ export async function submitTask(params: {
     userId: params.userId,
   })
 
-  const normalizedPayloadBase = normalizeTaskPayload(params.type, params.payload || null)
+  const getActorCtx = readOptionalContextFn<typeof requestContext.getAccountActorContext>('getAccountActorContext')
+  const sanitizeActorFields = readOptionalContextFn<typeof requestContext.sanitizeTaskPayloadActorFields>('sanitizeTaskPayloadActorFields')
+  const resolveActorId = readOptionalContextFn<typeof requestContext.resolveTaskActorId>('resolveTaskActorId')
+  const withQuotaCtx = readOptionalContextFn<typeof requestContext.withTaskQuotaContext>('withTaskQuotaContext')
+
+  const actorContext = getActorCtx ? getActorCtx() : undefined
+  const hasActorContext = Boolean(actorContext)
+  const rawNormalizedPayloadBase = normalizeTaskPayload(params.type, params.payload || null)
+  const normalizedPayloadBase = sanitizeActorFields
+    ? sanitizeActorFields(params.userId, rawNormalizedPayloadBase, hasActorContext)
+    : rawNormalizedPayloadBase
   const normalizedPayloadMeta = toObject(normalizedPayloadBase.meta)
+  const trustedMeta: Record<string, unknown> = {
+    ...requestContext.buildTrustedTaskQuotaMeta(params.userId, normalizedPayloadMeta),
+    locale: params.locale,
+  }
+  if (!hasActorContext && resolveActorId) {
+    const internalActorId = resolveActorId(params.userId, normalizedPayloadBase)
+    if (internalActorId !== params.userId) {
+      trustedMeta.quotaUserId = internalActorId
+    }
+  }
   const normalizedPayload = {
     ...normalizedPayloadBase,
-    meta: {
-      ...buildTrustedTaskQuotaMeta(params.userId, normalizedPayloadMeta),
-      locale: params.locale,
-    },
+    meta: trustedMeta,
+  }
+  const runWithEffectiveQuotaContext = <T>(fn: () => Promise<T>): Promise<T> => {
+    if (
+      !hasActorContext
+      && typeof trustedMeta.quotaUserId === 'string'
+      && trustedMeta.quotaUserId !== params.userId
+      && withQuotaCtx
+    ) {
+      return withQuotaCtx(params.userId, normalizedPayload, fn)
+    }
+    return fn()
   }
   const computedBillingInfo = buildDefaultTaskBillingInfo(params.type, normalizedPayload)
   const resolvedBillingInfo = computedBillingInfo || params.billingInfo || null
@@ -171,6 +209,15 @@ export async function submitTask(params: {
       }
   }
 
+  if (
+    params.type !== TASK_TYPE.WORKFLOW_STAGE_RUN
+    && params.type !== TASK_TYPE.EXPORT_DELIVERY
+    && params.type !== TASK_TYPE.STORY_RELEASE_BUILD
+    && params.type !== TASK_TYPE.WORKFLOW_EXPORT
+  ) {
+    await assertWorkspaceConcurrencyAllowed(params.userId)
+  }
+
   const { task, deduped } = await createTask({
     userId: params.userId,
     projectId: params.projectId,
@@ -190,9 +237,14 @@ export async function submitTask(params: {
   // rejected task first so the UI can explain why nothing started, but stop
   // before creating a run, reserving funds, enqueueing, or contacting a
   // provider. Reusing an already-active task does not start another service.
-  if (!deduped && params.type !== TASK_TYPE.EXPORT_DELIVERY && params.type !== TASK_TYPE.STORY_RELEASE_BUILD) {
+  if (
+    !deduped
+    && params.type !== TASK_TYPE.EXPORT_DELIVERY
+    && params.type !== TASK_TYPE.STORY_RELEASE_BUILD
+    && params.type !== TASK_TYPE.WORKFLOW_EXPORT
+  ) {
     try {
-      await requireGenerationCredit(params.userId)
+      await runWithEffectiveQuotaContext(() => requireGenerationCredit(params.userId))
     } catch (error) {
       if (error instanceof ApiError && (error.code === 'INSUFFICIENT_BALANCE' || error.code === 'DAILY_LIMIT_EXCEEDED')) {
         await markTaskFailed(task.id, error.code, error.message)
@@ -263,12 +315,12 @@ export async function submitTask(params: {
 
   if (!deduped && preparedBillingInfo) {
     try {
-      preparedBillingInfo = (await prepareTaskBilling({
+      preparedBillingInfo = (await runWithEffectiveQuotaContext(() => prepareTaskBilling({
         id: task.id,
         userId: params.userId,
         projectId: params.projectId,
         billingInfo: preparedBillingInfo,
-      })) as TaskBillingInfo | null
+      }))) as TaskBillingInfo | null
       if (preparedBillingInfo) {
         await updateTaskBillingInfo(task.id, preparedBillingInfo)
       }
@@ -363,6 +415,7 @@ export async function submitTask(params: {
         },
       }, {
         priority: typeof task.priority === 'number' ? task.priority : 0,
+        attempts: typeof task.maxAttempts === 'number' ? task.maxAttempts : undefined,
       })
       await markTaskEnqueued(task.id)
       try {

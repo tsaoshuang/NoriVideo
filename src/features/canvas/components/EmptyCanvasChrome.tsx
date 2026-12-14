@@ -197,22 +197,9 @@ export function EmptyCanvasChrome({
             {batchWorkflowHref ? (
               <Link
                 href={toNavigationLinkHref(batchWorkflowHref)}
-                className="nori-canvas-work-link"
+                className="nori-canvas-work-link nori-canvas-return-workflow"
                 title="返回视频工作流"
                 data-testid="empty-canvas-return-batch-workflow"
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  marginLeft: 6,
-                  padding: '2px 8px',
-                  borderRadius: 999,
-                  fontSize: 11.5,
-                  fontWeight: 600,
-                  border: '1px solid rgba(167, 139, 250, 0.4)',
-                  background: 'rgba(108, 92, 255, 0.16)',
-                  color: 'var(--fos-primary-text)',
-                }}
               >
                 <AppIcon name="sparkles" className="h-3 w-3" />
                 <span>返回工作流</span>

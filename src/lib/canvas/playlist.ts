@@ -193,6 +193,33 @@ function sourceDurationMs(data: CanvasNodeData | null | undefined) {
     : null
 }
 
+/** Merge live source-node media/duration updates onto persisted playlist items so fingerprints stay consistent. */
+export function resolveCanvasPlaylistItems(
+  itemsInput: unknown,
+  sourceNodes: CanvasPlaylistSourceNode[],
+): CanvasPlaylistItem[] {
+  const items = normalizeCanvasPlaylistItems(itemsInput)
+  const sources = new Map(sourceNodes.map((node) => [node.id, node]))
+  return items.map((item) => {
+    const sourceData = item.sourceNodeId ? sources.get(item.sourceNodeId)?.data || null : null
+    const liveDurationMs = sourceDurationMs(sourceData)
+    const videoUrl = cleanUrl(sourceData?.videoUrl || sourceData?.contentUrl) || item.videoUrl || null
+    const posterUrl = cleanUrl(sourceData?.posterUrl || sourceData?.imageUrl) || item.posterUrl || null
+    const materialId = cleanText(sourceData?.materialId) || item.materialId || null
+    const durationMs = liveDurationMs || item.durationMs || null
+    const sourceOutMs = item.sourceOutMs || liveDurationMs || item.durationMs || null
+    return {
+      ...item,
+      title: cleanText(sourceData?.title, item.title, 120),
+      videoUrl,
+      posterUrl,
+      materialId,
+      durationMs,
+      sourceOutMs,
+    }
+  })
+}
+
 export function resolveCanvasPlaylistTimeline(input: {
   projectName: string
   canvasId: string

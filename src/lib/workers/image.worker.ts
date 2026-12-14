@@ -2,6 +2,7 @@ import { Worker, type Job } from 'bullmq'
 import { queueRedis } from '@/lib/redis'
 import { QUEUE_NAME } from '@/lib/task/queues'
 import { TASK_TYPE, type TaskJobData } from '@/lib/task/types'
+import { resolveTaskActorId } from '@/lib/account/request-context'
 import { getUserWorkflowConcurrencyConfig } from '@/lib/config-service'
 import { reportTaskProgress, withTaskLifecycle } from './shared'
 import { withUserConcurrencyGate } from './user-concurrency-gate'
@@ -60,10 +61,11 @@ export function createImageWorker() {
   return new Worker<TaskJobData>(
     QUEUE_NAME.IMAGE,
     async (job) => await withTaskLifecycle(job, async (taskJob) => {
-      const workflowConcurrency = await getUserWorkflowConcurrencyConfig(taskJob.data.userId)
+      const concurrencyUserId = resolveTaskActorId(taskJob.data.userId, taskJob.data.payload)
+      const workflowConcurrency = await getUserWorkflowConcurrencyConfig(concurrencyUserId)
       return await withUserConcurrencyGate({
         scope: 'image',
-        userId: taskJob.data.userId,
+        userId: concurrencyUserId,
         limit: workflowConcurrency.image,
         run: async () => await processImageTask(taskJob),
       })
@@ -71,6 +73,8 @@ export function createImageWorker() {
     {
       connection: queueRedis,
       concurrency: Number.parseInt(process.env.QUEUE_CONCURRENCY_IMAGE || '20', 10) || 20,
+      lockDuration: 180_000,
+      stalledInterval: 60_000,
     },
   )
 }

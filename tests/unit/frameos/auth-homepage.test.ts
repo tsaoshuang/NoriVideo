@@ -16,7 +16,8 @@ describe('public creator login homepage contracts', () => {
     expect(page).toContain("session?.user?.role === 'super_admin'")
     expect(page).toContain('`/${locale}/admin/accounts`')
     expect(page).toContain('`/${locale}/works`')
-    expect(page).toContain("pathname: '/admin/signin'")
+    expect(page).not.toContain("pathname: '/admin/signin'")
+    expect(page).not.toContain('独立管理入口')
   })
   it('guards simultaneous submissions and preserves password-manager semantics', () => {
     const page = source('src/app/[locale]/auth/signin/page.tsx')
@@ -44,10 +45,11 @@ describe('public creator login homepage contracts', () => {
     const scene = source('src/components/frameos/auth/AuthCreativeScene.tsx')
     expect(scene).toContain("await import('three')")
   })
-  it('keeps self-registration closed and help keyboard accessible', () => {
+  it('provides 10s personal mobile signup and keeps help keyboard accessible', () => {
     const signup = source('src/app/[locale]/auth/signup/page.tsx')
-    expect(signup).not.toContain('<form')
-    expect(signup).toMatch(/LanmiaoTV 不开放自行注册/i)
+    expect(signup).toContain('/api/auth/sms/send')
+    expect(signup).toContain('/api/auth/register-personal')
+    expect(signup).toContain("loginType: 'auto_signin'")
     const guide = source('src/components/frameos/auth/AuthHelpButton.tsx')
     expect(guide).toContain('element.showModal()')
     expect(guide).toContain('onCancel=')

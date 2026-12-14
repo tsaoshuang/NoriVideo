@@ -53,17 +53,21 @@ export const GET = apiHandler(async (
       novelPromotionProject: {
         select: {
           project: {
-            select: { userId: true },
+            select: { id: true, userId: true, deletedAt: true },
           },
         },
       },
     },
   })
 
-  if (!episode) {
+  if (!episode || episode.novelPromotionProject.project.deletedAt) {
     throw new ApiError('NOT_FOUND')
   }
-  if (episode.novelPromotionProject.project.userId !== session.user.id) {
+  const { getWorkspaceActor, isProjectHiddenFromActor } = await import('@/lib/collaboration/access')
+  if (
+    episode.novelPromotionProject.project.userId !== session.user.id
+    || await isProjectHiddenFromActor(getWorkspaceActor(session), episode.novelPromotionProject.project.id)
+  ) {
     throw new ApiError('FORBIDDEN')
   }
 

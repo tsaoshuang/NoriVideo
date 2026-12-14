@@ -479,7 +479,8 @@ describe.skipIf(!hasFfmpeg)('video repaint pipeline with a real video', () => {
       'video_repaint_source_storyboard',
       'video_repaint_source_storyboard',
     ])
-    expect(usageMock.recordTextUsage).toHaveBeenCalledTimes(3)
+    // BILL-001: Only the 2 completed Ark calls with non-zero usage record text billing once each (cut-off round has 0 usage; no outer double-charge).
+    expect(usageMock.recordTextUsage).toHaveBeenCalledTimes(2)
     expect(usageMock.recordTextUsage).toHaveBeenCalledWith({ model: `ark::${MODEL}`, inputTokens: 120, outputTokens: 30 })
     expect(ark.replies).toHaveLength(0)
     expect(ark.strays).toEqual([])

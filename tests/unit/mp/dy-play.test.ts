@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const prismaMock = vi.hoisted(() => ({
   dyApp: { findUnique: vi.fn() },
   storyRelease: { findUnique: vi.fn() },
-  mpWork: { findUnique: vi.fn(), update: vi.fn() },
+  mpWork: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
   consumerSave: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
 }))
 const redisMock = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), del: vi.fn(), keys: vi.fn() }))
@@ -41,6 +41,7 @@ beforeEach(() => {
   prismaMock.dyApp.findUnique.mockResolvedValue({ ...APP_ROW })
   prismaMock.storyRelease.findUnique.mockResolvedValue({ ...RELEASE_ROW })
   prismaMock.mpWork.findUnique.mockResolvedValue({ ...WORK_ROW })
+  prismaMock.mpWork.findFirst.mockResolvedValue({ ...WORK_ROW })
   signMediaEntry.mockImplementation(async (entry: { kind: string; w: number; h: number }) => ({ kind: entry.kind, w: entry.w, h: entry.h }))
 })
 
@@ -55,7 +56,7 @@ describe('dyPlayManifest（N7）', () => {
   })
 
   it('作品被封禁 → MP_NOT_PLAYABLE', async () => {
-    prismaMock.mpWork.findUnique.mockResolvedValue({ ...WORK_ROW, status: 'banned' })
+    prismaMock.mpWork.findFirst.mockResolvedValue({ ...WORK_ROW, status: 'banned' })
     await expect(dyPlayManifest(APP_ROW.appId, 'r1')).rejects.toMatchObject({ code: 'MP_NOT_PLAYABLE' })
   })
 

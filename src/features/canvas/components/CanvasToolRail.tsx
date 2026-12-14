@@ -77,11 +77,11 @@ export const CanvasToolRail = memo(function CanvasToolRail({ editable, disabled 
   return (
     <div className={`nori-canvas-tool-rail${disabled ? ' is-disabled' : ''}`} aria-label="画布工具栏">
       {editable || disabled ? <>
-        <button type="button" className={addOpen ? 'is-primary is-open' : 'is-primary'} title={canvasControlTitle('添加节点', disabled)} disabled={disabled} onClick={onToggleAdd}><Plus /></button>
+        <button type="button" className={addOpen ? 'is-primary is-open' : 'is-primary'} title={canvasControlTitle('添加节点', disabled)} disabled={disabled} onClick={onToggleAdd}><Plus /><span className="canvas-workspace-tool-label">添加节点</span></button>
         <i />
-        {editable ? <button type="button" className={`nori-canvas-project-assets-rail-action${assetsOpen ? ' is-open' : ''}`} title="作品资产" onClick={onToggleAssets}><Boxes /></button> : null}
-        <button type="button" title={canvasControlTitle('从素材库选择', disabled)} disabled={disabled} onClick={onOpenLibrary}><FolderOpen /></button>
-        <button type="button" title={canvasControlTitle('本地上传', disabled)} disabled={disabled} onClick={onUpload}><Upload /></button>
+        {editable ? <button type="button" className={`nori-canvas-project-assets-rail-action${assetsOpen ? ' is-open' : ''}`} title="作品资产" onClick={onToggleAssets}><Boxes /><span className="canvas-workspace-tool-label">作品资产</span></button> : null}
+        <button type="button" title={canvasControlTitle('从素材库选择', disabled)} aria-label="从素材库选择" disabled={disabled} onClick={onOpenLibrary}><FolderOpen /><span className="canvas-workspace-tool-label">素材库</span></button>
+        <button type="button" title={canvasControlTitle('本地上传', disabled)} aria-label="本地上传" disabled={disabled} onClick={onUpload}><Upload /><span className="canvas-workspace-tool-label">上传素材</span></button>
         <i />
       </> : null}
       {onHelp ? <button type="button" title={canvasControlTitle('帮助', disabled)} disabled={disabled} onClick={onHelp}><CircleHelp /></button> : null}
@@ -123,7 +123,7 @@ export const CanvasViewportControls = memo(function CanvasViewportControls({
   const organizeLabel = canvasOrganizeOption(organizeMode).label
   return (
     <div className={`nori-canvas-viewport-controls${disabled ? ' is-disabled' : ''}`} aria-label="画布视图控制">
-      <button type="button" className={minimapVisible ? 'is-active' : ''} title={canvasControlTitle('画布小地图', disabled)} disabled={disabled} onClick={onToggleMinimap}><Map /></button>
+      <button type="button" className={minimapVisible ? 'is-active' : ''} title={canvasControlTitle('画布小地图', disabled)} aria-pressed={minimapVisible} disabled={disabled} onClick={onToggleMinimap}><Map /></button>
       <span />
       <button type="button" title={canvasControlTitle('缩小', disabled)} disabled={disabled} onClick={onZoomOut}><Minus /></button>
       <b>{Math.round(zoom * 100)}%</b>

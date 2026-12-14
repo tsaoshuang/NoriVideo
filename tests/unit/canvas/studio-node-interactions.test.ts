@@ -56,7 +56,13 @@ describe('3D studio node interaction contract', () => {
   })
 
   it('retains double-click and keyboard access to the studio', () => {
-    const tree = Studio3DNode(props)
+    const renderStudioNode = (Studio3DNode as unknown as {
+      type: (nodeProps: NodeProps<CanvasFlowNode>) => React.ReactNode
+    }).type
+    const tree = renderStudioNode(props)
+    if (!React.isValidElement<{ children?: React.ReactNode }>(tree)) {
+      throw new Error('Expected Studio3DNode to render a React element')
+    }
     const children = React.Children.toArray(tree.props.children)
     const body = children.find((child) => React.isValidElement<{ className?: string }>(child)
       && child.props.className === 'nori-canvas-studio-node-body') as React.ReactElement<{

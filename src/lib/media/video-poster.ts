@@ -1,8 +1,11 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import sharp from 'sharp'
 import * as storage from '@/lib/storage'
+import { assertValidVideoContainerFile } from '@/lib/mp/release/transcode'
 
 export const VIDEO_POSTER_WIDTHS = [480, 960] as const
 export type VideoPosterWidth = typeof VIDEO_POSTER_WIDTHS[number]
@@ -60,10 +63,10 @@ async function withFrameSlot<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-function extractFrame(sourceUrl: string, width: VideoPosterWidth, offset: number): Promise<Buffer> {
+function extractFrame(localPath: string, width: VideoPosterWidth, offset: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.env.FFMPEG_PATH?.trim() || 'ffmpeg', [
-      '-hide_banner', '-loglevel', 'error', '-ss', String(offset), '-i', sourceUrl,
+      '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe', '-ss', String(offset), '-i', localPath,
       '-frames:v', '1', '-vf', `scale=${width}:-2`, '-f', 'image2pipe', '-vcodec', 'png', 'pipe:1',
     ], { stdio: ['ignore', 'pipe', 'pipe'] })
     const chunks: Buffer[] = []
@@ -104,19 +107,40 @@ async function createVideoPoster(key: string, width: VideoPosterWidth): Promise<
   } catch {
     // A missing derivative is expected; generate it below.
   }
-  const sourceUrl = storage.getStorageProvider().kind === 'local'
-    ? localSourcePath(key)
-    : await storage.getSignedObjectUrl(key, 600)
-  const png = await withFrameSlot(async () => {
-    try {
-      return await extractFrame(sourceUrl, width, 0.5)
-    } catch (error) {
-      if (error instanceof Error && error.message === '视频封面生成超时。') throw error
-      return await extractFrame(sourceUrl, width, 0)
+  const isLocal = storage.getStorageProvider().kind === 'local'
+  let localPath: string
+  let tempFile: string | null = null
+  if (isLocal) {
+    localPath = localSourcePath(key)
+  } else {
+    const tmpDir = path.join(os.tmpdir(), 'nori-video-poster')
+    await mkdir(tmpDir, { recursive: true })
+    tempFile = path.join(tmpDir, `${randomUUID()}.bin`)
+    if (typeof storage.downloadObjectToFile === 'function') {
+      await storage.downloadObjectToFile(key, tempFile)
+    } else {
+      const buf = await storage.getObjectBuffer(key)
+      await writeFile(tempFile, buf)
     }
-  })
-  const body = await sharp(png).webp({ quality: 80 }).toBuffer()
-  return await storage.uploadObject(body, posterKey, 1, 'image/webp')
+    localPath = tempFile
+  }
+  try {
+    await assertValidVideoContainerFile(localPath)
+    const png = await withFrameSlot(async () => {
+      try {
+        return await extractFrame(localPath, width, 0.5)
+      } catch (error) {
+        if (error instanceof Error && error.message === '视频封面生成超时。') throw error
+        return await extractFrame(localPath, width, 0)
+      }
+    })
+    const body = await sharp(png, { limitInputPixels: 40_000_000 }).webp({ quality: 80 }).toBuffer()
+    return await storage.uploadObject(body, posterKey, 1, 'image/webp')
+  } finally {
+    if (tempFile) {
+      await rm(tempFile, { force: true }).catch(() => undefined)
+    }
+  }
 }
 
 export function ensureVideoPoster(key: string, width: VideoPosterWidth): Promise<string> {

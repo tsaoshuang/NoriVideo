@@ -4,6 +4,7 @@ import {
   isErrorResponse,
   requireProjectAuthLight,
   requireUserAuth} from '@/lib/api-auth'
+import { getWorkspaceActor } from '@/lib/collaboration/access'
 import { withPrismaRetry } from '@/lib/prisma-retry'
 import { queryTaskTargetStates, type TaskTargetQuery } from '@/lib/task/state-service'
 import {
@@ -63,6 +64,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
   if (projectId === 'global-asset-hub') {
     const authResult = await requireUserAuth()
     if (isErrorResponse(authResult)) return authResult
+    if (getWorkspaceActor(authResult.session).assetLibraryRestricted) {
+      throw new ApiError('FORBIDDEN', { message: '当前账号无权访问资产库任务状态。' })
+    }
     userId = authResult.session.user.id
   } else {
     const authResult = await requireProjectAuthLight(projectId)

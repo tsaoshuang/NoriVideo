@@ -1027,6 +1027,9 @@ export async function createArtifact(params: {
   refId: string
   versionHash?: string | null
   payload?: JsonRecord | null
+  expectedProjectId?: string
+  expectedUserId?: string
+  allowedUserIds?: string[]
 }) {
   const artifactModel = (runtimeClient as unknown as { graphArtifact?: GraphArtifactModel }).graphArtifact
   if (!artifactModel || typeof artifactModel.upsert !== 'function') {
@@ -1054,6 +1057,42 @@ export async function createArtifact(params: {
   }
   if (!refId) {
     throw new Error('refId is required')
+  }
+
+  if (
+    params.expectedProjectId
+    || params.expectedUserId
+    || (params.allowedUserIds && params.allowedUserIds.length > 0)
+  ) {
+    const runModel = (runtimeClient as unknown as {
+      graphRun?: {
+        findUnique?: (args: {
+          where: { id: string }
+          select: { id: true; projectId: true; userId: true }
+        }) => Promise<{ id: string; projectId: string; userId: string } | null>
+      }
+    }).graphRun
+    if (runModel && typeof runModel.findUnique === 'function') {
+      const run = await runModel.findUnique({
+        where: { id: params.runId },
+        select: { id: true, projectId: true, userId: true },
+      })
+      const allowedUsers = new Set(
+        [params.expectedUserId, ...(params.allowedUserIds || [])].filter(
+          (value): value is string => typeof value === 'string' && value.trim().length > 0,
+        ),
+      )
+      if (
+        !run
+        || (params.expectedProjectId && run.projectId !== params.expectedProjectId)
+        || (allowedUsers.size > 0 && !allowedUsers.has(run.userId))
+      ) {
+        throw Object.assign(new Error('Run not found or forbidden for artifact'), {
+          code: 'NOT_FOUND',
+          retryable: false,
+        })
+      }
+    }
   }
 
   const row = await upsertArtifactStrict({

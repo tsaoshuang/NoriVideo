@@ -8,7 +8,7 @@ import { MediaImage } from '@/components/media/MediaImage'
 import { apiFetch } from '@/lib/api-fetch'
 import { readApiErrorMessage } from '@/lib/api/read-error-message'
 import { hasAccountPermissions } from '@/lib/account/permissions'
-import { toDisplayImageUrl, toPlayableAudioUrl } from '@/lib/media/image-url'
+import { toDisplayImageUrl, toPlayableAudioUrl, toPlayableVideoUrl } from '@/lib/media/image-url'
 import { resolveTaskResponse } from '@/lib/task/client'
 import type { FosAsset, FosProjectData } from '../useFosProject'
 import { useAccountBalance } from '@/hooks/common/useAccountBalance'
@@ -150,15 +150,25 @@ export function FosTimbre({ data }: { data: FosProjectData }) {
     if (requested && characters.some((character) => character.id === requested)) setActiveId(requested)
   }, [characters, searchParams])
 
+  const activeRef = useRef(active)
+  activeRef.current = active
+  const activeCharId = active?.id || ''
+  const activeCustomVoiceUrl = active?.customVoiceUrl || null
+
   useEffect(() => {
-    if (!active) return
-    setPrompt(auditionPrompt(active))
-    setBoundAudioUrl(active.customVoiceUrl || null)
+    const current = activeRef.current
+    if (!activeCharId || !current) return
+    setPrompt(auditionPrompt(current))
     setAuditionVideoUrl(null)
     setAuditionAudioUrl(null)
     setError(null)
     setNotice(null)
-  }, [active])
+  }, [activeCharId])
+
+  useEffect(() => {
+    if (!activeCharId) return
+    setBoundAudioUrl(activeCustomVoiceUrl)
+  }, [activeCharId, activeCustomVoiceUrl])
 
   useEffect(() => {
     if (!active?.id) return
@@ -193,7 +203,7 @@ export function FosTimbre({ data }: { data: FosProjectData }) {
 
   const imageUrl = toDisplayImageUrl(active?.imageUrl)
   const audioUrl = toPlayableAudioUrl(boundAudioUrl)
-  const videoUrl = toDisplayImageUrl(auditionVideoUrl)
+  const videoUrl = toPlayableVideoUrl(auditionVideoUrl)
   const auditionAudio = toPlayableAudioUrl(auditionAudioUrl)
   const modelUnavailable = models.length === 0
 
@@ -231,6 +241,7 @@ export function FosTimbre({ data }: { data: FosProjectData }) {
   const generateAudition = async () => {
     if (!generationAllowed) { setError(generationDisabledReason || '当前账号不可生成'); return }
     if (!active || !canEdit || !modelKey || !prompt.trim() || busy) return
+    const identity = activeIdentity.current
     setBusy(true)
     setProgress(0)
     setError(null)
@@ -244,17 +255,21 @@ export function FosTimbre({ data }: { data: FosProjectData }) {
       })
       const result = await resolveTaskResponse<{ videoUrl?: string; audioUrl?: string }>(response, {
         onTaskUpdate: (task) => {
+          if (activeIdentity.current !== identity) return
           setProgress(task.progress ?? 0)
           setStage(task.status === 'queued' ? '试镜任务排队中…' : 'Seedance 正在生成带声音的试镜视频…')
         },
       })
+      if (activeIdentity.current !== identity) return
       if (!result.videoUrl) throw new Error('试镜任务完成但没有返回视频。')
       setAuditionVideoUrl(result.videoUrl)
       if (!result.audioUrl) throw new Error('试镜视频已生成，但服务器没有返回提取后的角色音轨。')
       setAuditionAudioUrl(result.audioUrl)
       setNotice('试镜音色已生成，请先试听，满意后再确认绑定。')
     } catch (generateError) {
-      setError(generateError instanceof Error ? generateError.message : '生成角色试镜失败')
+      if (activeIdentity.current === identity) {
+        setError(generateError instanceof Error ? generateError.message : '生成角色试镜失败')
+      }
     } finally {
       setBusy(false)
       setProgress(null)

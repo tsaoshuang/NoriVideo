@@ -67,7 +67,10 @@ vi.mock('@/lib/workers/user-concurrency-gate', () => gateMock)
 vi.mock('@/lib/workers/handlers/image-task-handlers', () => handlerMock)
 vi.mock('@/lib/workers/handlers/canvas-operation-task-handler', () => canvasHandlerMock)
 
-function buildJob(type: TaskJobData['type']): Job<TaskJobData> {
+function buildJob(
+  type: TaskJobData['type'],
+  overrides?: { userId?: string; payload?: Record<string, unknown> },
+): Job<TaskJobData> {
   return {
     data: {
       taskId: 'task-image-1',
@@ -77,8 +80,8 @@ function buildJob(type: TaskJobData['type']): Job<TaskJobData> {
       episodeId: 'episode-1',
       targetType: 'NovelPromotionPanel',
       targetId: 'panel-1',
-      payload: {},
-      userId: 'user-1',
+      payload: overrides?.payload ?? {},
+      userId: overrides?.userId ?? 'user-1',
     },
   } as unknown as Job<TaskJobData>
 }
@@ -114,5 +117,31 @@ describe('worker image concurrency behavior', () => {
     const job = buildJob(TASK_TYPE.CANVAS_IMAGE_OPERATION)
     await processor!(job)
     expect(canvasHandlerMock.handleCanvasImageOperationTask).toHaveBeenCalledWith(job)
+  })
+
+  it('uses subaccount payload.meta.quotaUserId independently of manager userId for image concurrency', async () => {
+    const processor = workerState.processor
+    expect(processor).toBeTruthy()
+
+    configServiceMock.getUserWorkflowConcurrencyConfig.mockImplementation(async (userId?: string) => (
+      userId === 'sub-1'
+        ? { analysis: 5, image: 9, video: 5 }
+        : { analysis: 5, image: 5, video: 5 }
+    ))
+
+    const subJob = buildJob(TASK_TYPE.IMAGE_PANEL, {
+      userId: 'user-1',
+      payload: { meta: { quotaUserId: 'sub-1' } },
+    })
+    await processor!(subJob)
+
+    expect(configServiceMock.getUserWorkflowConcurrencyConfig).toHaveBeenCalledWith('sub-1')
+    expect(configServiceMock.getUserWorkflowConcurrencyConfig).not.toHaveBeenCalledWith('user-1')
+    expect(gateMock.withUserConcurrencyGate).toHaveBeenCalledWith(expect.objectContaining({
+      scope: 'image',
+      userId: 'sub-1',
+      limit: 9,
+    }))
+    expect(handlerMock.handlePanelImageTask).toHaveBeenCalledWith(subJob)
   })
 })

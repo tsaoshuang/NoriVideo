@@ -82,6 +82,25 @@ describe('handleBatchWorkflowStageTask', () => {
     }))
   })
 
+  it('resolves subaccount actorId from payload.meta.quotaUserId when top-level actorId is absent', async () => {
+    runBatchItemStageMock.mockResolvedValue(result('waiting_review'))
+    const job = buildJob({
+      batchRunId: 'run-1',
+      executionKey: 'execution-2',
+      stage: 'storyboard',
+      meta: { quotaUserId: 'sub-quota-1' },
+    })
+    await expect(handleBatchWorkflowStageTask(job)).resolves.toMatchObject({
+      itemId: 'item-1',
+      batchRunId: 'run-1',
+      outcome: 'waiting_review',
+    })
+    expect(runBatchItemStageMock).toHaveBeenCalledWith(expect.objectContaining({
+      workspaceOwnerId: 'workspace-owner-1',
+      actorId: 'sub-quota-1',
+    }))
+  })
+
   it('treats a duplicate execution as skipped without throwing or writing results', async () => {
     runBatchItemStageMock.mockResolvedValue(result('skipped'))
     const job = buildJob()
@@ -94,13 +113,21 @@ describe('handleBatchWorkflowStageTask', () => {
     }))
   })
 
-  it('maps QC failures to QC_FAILED', async () => {
+  it('maps QC failures to QC_FAILED and forwards qc report details', async () => {
+    const qcReport = {
+      status: 'failed',
+      violations: [{ rule: 'requiredKeywords', message: '缺少必需关键词「爆款」。', path: 'scenes' }],
+      retryCount: 1,
+      checkedAt: '2026-11-29T00:00:00.000Z',
+    }
     runBatchItemStageMock.mockResolvedValue(result('failed', {
       errorMessage: '质检未通过：缺少必需关键词',
-      stageStates: { script_rewrite: { status: 'failed', qcStatus: 'failed' } },
+      stageStates: { script_rewrite: { status: 'failed', qcStatus: 'failed', qcReport } },
     }))
     await expect(handleBatchWorkflowStageTask(buildJob())).rejects.toMatchObject({
-      code: 'QC_FAILED', message: '质检未通过：缺少必需关键词',
+      code: 'QC_FAILED',
+      message: '质检未通过：缺少必需关键词',
+      details: expect.objectContaining({ qc: qcReport }),
     })
   })
 

@@ -1,4 +1,5 @@
 import type { Job } from 'bullmq'
+import { resolveTaskActorId } from '@/lib/account/request-context'
 import { ApiError } from '@/lib/api-errors'
 import { runBatchItemStage } from '@/lib/batch-workflow/executor'
 import { isWorkflowStage, type StageParams, type WorkflowStage } from '@/lib/batch-workflow/types'
@@ -11,7 +12,7 @@ export async function handleBatchWorkflowStageTask(job: Job<TaskJobData>) {
   const stage = payload.stage
   const batchRunId = typeof payload.batchRunId === 'string' ? payload.batchRunId : ''
   const executionKey = typeof payload.executionKey === 'string' ? payload.executionKey : ''
-  const actorId = typeof payload.actorId === 'string' ? payload.actorId : job.data.userId
+  const actorId = resolveTaskActorId(job.data.userId, payload)
   if (!batchRunId || !executionKey || !isWorkflowStage(stage)) {
     throw new ApiError('INVALID_PARAMS', { message: 'workflow_stage_run requires batchRunId, executionKey and a valid stage.' })
   }
@@ -53,7 +54,12 @@ export async function handleBatchWorkflowStageTask(job: Job<TaskJobData>) {
       : /模型.*(不可用|失败)|无法解析.*模型|调用文本大模型失败/.test(errorMessage)
         ? 'MODEL_UNAVAILABLE'
         : 'EXTERNAL_ERROR'
-    throw new ApiError(code, { message: errorMessage })
+    throw new ApiError(code, {
+      message: errorMessage,
+      ...(code === 'QC_FAILED' && stageState.qcReport
+        ? { qc: stageState.qcReport as unknown as Record<string, unknown> }
+        : {}),
+    })
   }
   await reportTaskProgress(job, 100, { stage: 'batch_workflow_stage_finished', workflowStage: stage, outcome: result.outcome })
   return { itemId: result.item.id, batchRunId, stage, outcome: result.outcome }

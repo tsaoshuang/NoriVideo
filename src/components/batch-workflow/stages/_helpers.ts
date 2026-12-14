@@ -1,14 +1,27 @@
-import type {
-  OriginalScriptArtifact,
-  OriginalScriptBeat,
-  RewrittenScriptArtifact,
-  RewrittenScriptScene,
-  WorkflowAssetItem,
-  WorkflowSkillModelPreferences,
-  WorkflowQcReport,
-  VideoGenShotEntry,
-  VideoShotTake,
+import {
+  DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC,
+  formatBeatDialogueForScript,
+  syncBeatDialogueFields,
+  type OriginalScriptArtifact,
+  type OriginalScriptBeat,
+  type RewrittenScriptScene,
+  type WorkflowAssetItem,
+  type WorkflowAssetKind,
+  type WorkflowSkillDTO,
+  type WorkflowSkillModelPreferences,
+  type WorkflowQcReport,
+  type WorkflowStage,
+  type VideoGenShotEntry,
+  type VideoShotTake,
 } from '@/lib/batch-workflow/types'
+import { isStaticBuiltinSkillSlug } from '@/lib/batch-workflow/builtin-presets'
+import type { FrameosAssetCategory } from '@/lib/frameos/material-category'
+import {
+  isImageUpload,
+  MAX_MATERIAL_FILE_BYTES,
+  MAX_MATERIAL_TITLE_LENGTH,
+  materialTitleFromFilename,
+} from '@/lib/frameos/upload-file-policy'
 
 /**
  * Result wrapper for save / approve callbacks. Resolves to true when the
@@ -40,8 +53,7 @@ export function buildEditedScriptText(beats: OriginalScriptBeat[]): string {
         : `节拍 ${String(beat.beatIndex).padStart(2, '0')}`
       const lines = [`[${tc}] ${beat.sceneHeading || `节拍 ${beat.beatIndex}`}`]
       if (beat.visualAction?.trim()) lines.push(`画面：${beat.visualAction.trim()}`)
-      if (beat.dialogue?.trim()) lines.push(`对白：${beat.dialogue.trim()}`)
-      if (beat.voiceover?.trim()) lines.push(`旁白：${beat.voiceover.trim()}`)
+      lines.push(...formatBeatDialogueForScript(beat))
       if (beat.sfxOrMusic?.trim()) lines.push(`音效/配乐：${beat.sfxOrMusic.trim()}`)
       return lines.join('\n')
     })
@@ -49,19 +61,40 @@ export function buildEditedScriptText(beats: OriginalScriptBeat[]): string {
     .trim()
 }
 
+function serializeDialogueLinesKey(beat: OriginalScriptBeat): string {
+  if (!Array.isArray(beat.dialogueLines) || beat.dialogueLines.length === 0) return ''
+  return JSON.stringify(
+    beat.dialogueLines
+      .filter((line) => line.text.trim().length > 0)
+      .map((line) => ({
+        speaker: line.speaker.trim(),
+        text: line.text.trim(),
+        delivery: line.delivery,
+        span: line.span || 'single',
+        emotion: line.emotion?.trim() || '',
+      })),
+  )
+}
+
 export function buildStage1Payload(
   draft: OriginalScriptArtifact,
   baseline: OriginalScriptArtifact | null,
 ): OriginalScriptArtifact {
   const original = baseline?.fullScriptText ?? draft.fullScriptText
+  // Sanitize any empty placeholder dialogue rows before persisting.
+  const sanitizedBeats = draft.beats.map((beat) => (
+    Array.isArray(beat.dialogueLines)
+      ? syncBeatDialogueFields(beat, beat.dialogueLines)
+      : beat
+  ))
   // Compare each editable text field per-beat against baseline; if any
   // diverges we persist an editedScriptText, otherwise leave it undefined
   // so the backend uses the immutable fullScriptText as-is.
   const baselineBeats = baseline?.beats ?? []
-  let anyDiff = baselineBeats.length !== draft.beats.length
+  let anyDiff = baselineBeats.length !== sanitizedBeats.length
   if (!anyDiff) {
-    for (let i = 0; i < draft.beats.length; i += 1) {
-      const a = draft.beats[i]
+    for (let i = 0; i < sanitizedBeats.length; i += 1) {
+      const a = sanitizedBeats[i]
       const b = baselineBeats[i]
       if (!b) { anyDiff = true; break }
       if (
@@ -69,16 +102,19 @@ export function buildStage1Payload(
         || a.visualAction !== b.visualAction
         || a.dialogue !== b.dialogue
         || (a.voiceover || '') !== (b.voiceover || '')
+        || serializeDialogueLinesKey(a) !== serializeDialogueLinesKey(b)
         || (a.sfxOrMusic || '') !== (b.sfxOrMusic || '')
         || (a.hookNote || '') !== (b.hookNote || '')
         || (a.timecode || '') !== (b.timecode || '')
       ) { anyDiff = true; break }
     }
   }
+  const hadEditedScript = Boolean(baseline?.editedScriptText?.trim() || draft.editedScriptText?.trim())
   return {
     ...draft,
+    beats: sanitizedBeats,
     fullScriptText: original,
-    editedScriptText: anyDiff ? buildEditedScriptText(draft.beats) : undefined,
+    editedScriptText: (anyDiff || hadEditedScript) ? buildEditedScriptText(sanitizedBeats) : undefined,
   }
 }
 
@@ -149,6 +185,101 @@ export function aspectRatioClassFromValue(ratio: string | null | undefined): str
   return ''
 }
 
+export const S3_DIRECT_IMAGE_ACCEPT =
+  'image/png,image/jpeg,image/webp,image/gif,image/avif,.png,.jpg,.jpeg,.webp,.gif,.avif'
+
+export function toStage3MaterialAssetCategory(kind: WorkflowAssetKind): FrameosAssetCategory {
+  if (kind === 'character') return 'character'
+  if (kind === 'location') return 'location'
+  return 'prop'
+}
+
+export function resolveWorkflowAssetUploadProjectId(projectId?: string | null): string {
+  const trimmed = typeof projectId === 'string' ? projectId.trim() : ''
+  return trimmed || 'personal'
+}
+
+export function validateStage3DirectImageFile(
+  file: Pick<File, 'name' | 'type' | 'size'>,
+): string | null {
+  if (!isImageUpload(file)) {
+    return '请上传图片文件（支持 PNG / JPG / WebP / GIF / AVIF）。'
+  }
+  if (file.size <= 0) {
+    return '图片文件为空，请重新选择有效图片。'
+  }
+  if (file.size > MAX_MATERIAL_FILE_BYTES) {
+    return '图片文件大小不能超过 200MB。'
+  }
+  return null
+}
+
+export function buildStage3AssetUploadFormData(input: {
+  file: File
+  assetName?: string | null
+  assetKind: WorkflowAssetKind
+  projectId?: string | null
+}): {
+  formData: FormData
+  projectId: string
+  title: string
+  assetCategory: FrameosAssetCategory
+} {
+  const validationError = validateStage3DirectImageFile(input.file)
+  if (validationError) {
+    throw new Error(validationError)
+  }
+  const projectId = resolveWorkflowAssetUploadProjectId(input.projectId)
+  const assetCategory = toStage3MaterialAssetCategory(input.assetKind)
+  const title = (input.assetName || '').trim().slice(0, MAX_MATERIAL_TITLE_LENGTH)
+    || materialTitleFromFilename(input.file.name)
+  const formData = new FormData()
+  formData.set('file', input.file)
+  formData.set('title', title)
+  formData.set('projectId', projectId)
+  formData.set('assetCategory', assetCategory)
+  return { formData, projectId, title, assetCategory }
+}
+
+export async function uploadStage3AssetImageToProject(input: {
+  file: File
+  assetName?: string | null
+  assetKind: WorkflowAssetKind
+  projectId?: string | null
+  fetcher: (url: string, init?: RequestInit) => Promise<Response>
+  readError?: (response: Response, fallback: string) => Promise<string>
+}): Promise<{
+  materialId: string
+  title: string
+  projectId: string
+  assetCategory: FrameosAssetCategory
+}> {
+  const { formData, projectId, title, assetCategory } = buildStage3AssetUploadFormData(input)
+  const response = await input.fetcher('/api/frameos/materials', {
+    method: 'POST',
+    body: formData,
+  })
+  if (!response.ok) {
+    const message = input.readError
+      ? await input.readError(response, '上传资产图片失败')
+      : '上传资产图片失败'
+    throw new Error(message)
+  }
+  const payload = await response.json() as {
+    material?: { id?: string; title?: string }
+  }
+  const materialId = payload.material?.id?.trim()
+  if (!materialId) {
+    throw new Error('图片上传成功，但未返回素材 ID，请重试。')
+  }
+  return {
+    materialId,
+    title: payload.material?.title?.trim() || title,
+    projectId,
+    assetCategory,
+  }
+}
+
 /** S4: unified chip matching predicate - compare ID first, fall back to name. */
 export function isAssetChipBound(
   shot: { referencedAssetIds: string[]; referencedAssetNames: string[] },
@@ -163,7 +294,7 @@ export function normalizeDurationBounds(
   artifactRange?: { min?: number; max?: number } | null,
 ): { min: number; max: number } {
   const requestedMin = modelRange?.min ?? artifactRange?.min ?? 4
-  const requestedMax = modelRange?.max ?? artifactRange?.max ?? 15
+  const requestedMax = modelRange?.max ?? artifactRange?.max ?? DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC
   const min = Math.max(1, Number.isFinite(requestedMin) ? requestedMin : 4)
   const max = Math.max(min, Number.isFinite(requestedMax) ? requestedMax : min)
   return { min, max }
@@ -173,13 +304,49 @@ export function durationOptions(
   bounds: { min: number; max: number },
   current?: number,
 ): number[] {
-  const presets = [4, 5, 6, 8, 10, 12, 15, 20, 30]
-    .filter((value) => value >= bounds.min && value <= bounds.max)
-  const normalizedCurrent = current == null ? null : clampDurationSec(current, bounds)
+  const min = Math.max(1, Math.round(bounds.min))
+  const max = Math.max(min, Math.round(bounds.max))
+  const presets = [4, 5, 6, 8, 10, 12, 15, 20, 30, 35, 40, 45]
+    .filter((value) => value >= min && value <= max)
+  const normalizedCurrent = current == null ? null : clampDurationSec(current, { min, max })
   return Array.from(new Set([
-    ...(presets.length > 0 ? presets : [bounds.min, bounds.max]),
+    ...(presets.length > 0 ? presets : [min, max]),
+    max,
     ...(normalizedCurrent == null ? [] : [normalizedCurrent]),
   ])).sort((a, b) => a - b)
+}
+
+/**
+ * S4: preset ceiling options for the "单镜上限" parameter, dynamically bounded by the
+ * selected video model's native max duration (e.g. 10/15/20/30s for Seedance 2.5 / Wan 3.0).
+ */
+export function buildMaxShotDurationCapOptions(bounds: { min: number; max: number }): number[] {
+  const min = Math.max(1, Math.round(bounds.min))
+  const max = Math.max(min, Math.round(bounds.max))
+  const candidates = max <= 12 ? [8, 10, 12] : [10, 15, 20, 30, 40, 45]
+  const set = new Set<number>()
+  for (const val of candidates) {
+    if (val >= min && val <= max) set.add(val)
+  }
+  set.add(max)
+  return Array.from(set).sort((a, b) => a - b)
+}
+
+/**
+ * S4: resolves the active single-shot ceiling (in seconds) within [modelMin, modelMax].
+ * Defaults to `DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC` (15s, bounded by [modelMin, modelMax])
+ * when unset, and strictly clamps any user-configured cap so it never exceeds the model's native upper limit.
+ */
+export function resolveDefaultMaxShotDurationCap(
+  bounds: { min: number; max: number },
+  savedCap?: number | null,
+): number {
+  const min = Math.max(1, Math.round(bounds.min))
+  const max = Math.max(min, Math.round(bounds.max))
+  if (typeof savedCap === 'number' && Number.isFinite(savedCap) && savedCap > 0) {
+    return Math.min(max, Math.max(min, Math.round(savedCap)))
+  }
+  return Math.min(max, Math.max(min, DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC))
 }
 
 /** S4/S5: clamp an arbitrary duration to a model's allowed range. */
@@ -264,6 +431,7 @@ const MODEL_PREF_LABELS: Record<keyof WorkflowSkillModelPreferences, string> = {
   resolution: '分辨率',
   durationSeconds: '时长',
   generateAudio: '含音效',
+  promptExtend: '提示词扩写',
   defaultStageParams: '阶段默认参数',
 }
 
@@ -409,4 +577,88 @@ export function flattenDryRunParams(output: unknown): Array<{ key: string; value
     .filter((k) => k !== 'dryRun')
     .sort()
     .map((key) => ({ key, value: fmt(source[key]) }))
+}
+
+/**
+ * True when a Skill is a platform-promoted custom Skill (`userId: null` / `builtin-skill:<custom>`)
+ * rather than an immutable static built-in baseline in `BUILTIN_WORKFLOW_SKILLS`.
+ */
+export function isSyncedPlatformCustomSkill(
+  skill: Pick<WorkflowSkillDTO, 'isBuiltin' | 'slug' | 'stage'> | null | undefined,
+): boolean {
+  return Boolean(skill && skill.isBuiltin && !isStaticBuiltinSkillSlug(skill.slug, skill.stage))
+}
+
+/**
+ * Determines whether the Delete button should be available for `skill`:
+ * - Any workspace custom Skill (`!skill.isBuiltin`) can be deleted by admins.
+ * - A synced platform copy of a non-static custom Skill can be deleted ONLY by caoshuang (`canDeletePlatformCustomSkills`).
+ * - Static built-in baseline Skills are NEVER deletable.
+ */
+export function canDeleteWorkflowSkill(
+  skill: Pick<WorkflowSkillDTO, 'isBuiltin' | 'slug' | 'stage'> | null | undefined,
+  canDeletePlatformCustomSkills = false,
+): boolean {
+  if (!skill) return false
+  if (!skill.isBuiltin) return true
+  return Boolean(canDeletePlatformCustomSkills && !isStaticBuiltinSkillSlug(skill.slug, skill.stage))
+}
+
+export function getDeleteSkillActionLabel(
+  skill: Pick<WorkflowSkillDTO, 'isBuiltin' | 'version'>,
+): string {
+  if (skill.isBuiltin) return '删除平台副本'
+  return skill.version > 1 ? `删除 v${skill.version}` : '删除'
+}
+
+export function pruneDeletedSkillIdsFromCache<T>(
+  cache: Readonly<Record<string, T>>,
+  deletedIds: readonly string[],
+): Record<string, T> {
+  if (deletedIds.length === 0) return { ...cache }
+  const removeSet = new Set(deletedIds)
+  let changed = false
+  const next: Record<string, T> = {}
+  for (const [id, entry] of Object.entries(cache)) {
+    if (removeSet.has(id)) {
+      changed = true
+      continue
+    }
+    next[id] = entry
+  }
+  return changed ? next : (cache as Record<string, T>)
+}
+
+/**
+ * Builds deduplicated track options for Skill creation when multiple internal tracks
+ * share the same user-facing label (`短剧带货`), while preserving any existing `currentTrack`.
+ */
+export function buildSelectableSkillTracks(
+  tracks: readonly string[],
+  trackLabels: Readonly<Record<string, string>>,
+  currentTrack?: string,
+): Array<{ value: string; label: string }> {
+  const ordered = currentTrack && tracks.includes(currentTrack)
+    ? [currentTrack, ...tracks.filter((t) => t !== currentTrack)]
+    : tracks
+  const seenLabels = new Set<string>()
+  const out: Array<{ value: string; label: string }> = []
+  for (const track of ordered) {
+    const label = trackLabels[track] || track
+    if (seenLabels.has(label)) continue
+    seenLabels.add(label)
+    out.push({ value: track, label })
+  }
+  if (currentTrack && !out.some((item) => item.value === currentTrack)) {
+    out.unshift({ value: currentTrack, label: trackLabels[currentTrack] || currentTrack })
+  }
+  return out
+}
+
+export function normalizeSkillStageFilterAfterCreate(
+  currentFilter: WorkflowStage | 'all',
+  createdStage: WorkflowStage,
+): WorkflowStage | 'all' {
+  if (currentFilter === 'all' || currentFilter === createdStage) return currentFilter
+  return 'all'
 }

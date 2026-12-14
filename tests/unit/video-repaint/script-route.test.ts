@@ -44,7 +44,8 @@ describe('/api/video-repaint/script', () => {
     expect(payload.result.targetScript).toContain('SH001')
     expect(JSON.stringify(payload)).not.toContain('nori::nori-gpt')
     expect(gateway.runModelGatewayTextCompletion.mock.calls[0][0].messages[1].content).toContain('158.0 秒')
-    expect(usage.recordServiceUsage).toHaveBeenCalledWith(expect.objectContaining({ operation: 'target-script', userId: 'actor-1' }))
+    // BILL-001: service usage is recorded once inside LLM runtime, not duplicated by script route
+    expect(usage.recordServiceUsage).not.toHaveBeenCalled()
   })
 
   it('reports omitted dialogue as a retryable generation failure', async () => {

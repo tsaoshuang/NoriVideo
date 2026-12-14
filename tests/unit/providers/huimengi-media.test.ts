@@ -270,4 +270,122 @@ describe('HuiMeng media adapter', () => {
     expect(httpError.error).toContain('HUIMENGI_HTTP_ERROR(401)')
     expect(httpError.error).not.toContain('hm-test-secret-value')
   })
+
+  it('defaults prompt_extend: false for HuiMeng Wan 3.0 models, honors explicit true/false overrides, and omits it on non-Wan models', async () => {
+    fetchMock.mockImplementation(async () => jsonResponse({ task_id: 'wan-task' }))
+
+    await generateHuimengiVideo({
+      userId: 'user-1',
+      imageUrl: '',
+      prompt: '镜头推进',
+      options: { provider: 'huimengi', modelId: 'wan3.0-video', modelKey: 'huimengi::wan3.0-video' },
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)).params.prompt_extend).toBe(false)
+
+    await generateHuimengiVideo({
+      userId: 'user-1',
+      imageUrl: 'https://cdn.example/first.png',
+      prompt: '',
+      options: { provider: 'huimengi', modelId: 'wan3.0-video', modelKey: 'huimengi::wan3.0-video' },
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)).params.prompt_extend).toBe(false)
+
+    await generateHuimengiVideo({
+      userId: 'user-1',
+      imageUrl: 'https://cdn.example/first.png',
+      prompt: '首尾帧过渡',
+      options: {
+        provider: 'huimengi',
+        modelId: 'wan3.0-video-value',
+        modelKey: 'huimengi::wan3.0-video-value',
+        lastFrameImageUrl: 'https://cdn.example/last.png',
+      },
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)).params.prompt_extend).toBe(false)
+
+    await generateHuimengiVideo({
+      userId: 'user-1',
+      imageUrl: '',
+      prompt: '多模态参考',
+      options: {
+        provider: 'huimengi',
+        modelId: 'wan3.0-video',
+        modelKey: 'huimengi::wan3.0-video',
+        referenceImages: ['https://cdn.example/ref.png'],
+        videos: ['https://cdn.example/ref.mp4'],
+        audios: ['https://cdn.example/ref.mp3'],
+      },
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)).params.prompt_extend).toBe(false)
+
+    await generateHuimengiVideo({
+      userId: 'user-1',
+      imageUrl: '',
+      prompt: '开启 camelCase 扩写',
+      options: {
+        provider: 'huimengi',
+        modelId: 'wan3.0-video-value',
+        modelKey: 'huimengi::wan3.0-video-value',
+        promptExtend: true,
+      },
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)).params.prompt_extend).toBe(true)
+
+    await generateHuimengiVideo({
+      userId: 'user-1',
+      imageUrl: '',
+      prompt: '开启 snake_case 扩写',
+      options: {
+        provider: 'huimengi',
+        modelId: 'wan3.0-video',
+        modelKey: 'huimengi::wan3.0-video',
+        prompt_extend: true,
+      },
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)).params.prompt_extend).toBe(true)
+
+    await generateHuimengiVideo({
+      userId: 'user-1',
+      imageUrl: '',
+      prompt: '关闭 camelCase 扩写',
+      options: {
+        provider: 'huimengi',
+        modelId: 'wan3.0-video-value',
+        modelKey: 'huimengi::wan3.0-video-value',
+        promptExtend: false,
+      },
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)).params.prompt_extend).toBe(false)
+
+    await generateHuimengiVideo({
+      userId: 'user-1',
+      imageUrl: '',
+      prompt: '关闭 snake_case 扩写',
+      options: {
+        provider: 'huimengi',
+        modelId: 'wan3.0-video',
+        modelKey: 'huimengi::wan3.0-video',
+        prompt_extend: false,
+      },
+    })
+    expect(JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)).params.prompt_extend).toBe(false)
+
+    for (const modelId of ['seedance-2.5', 'minimax-h3', 'happyhorse-1.1']) {
+      await generateHuimengiVideo({
+        userId: 'user-1',
+        imageUrl: '',
+        prompt: 'non-wan walk cycle',
+        options: {
+          provider: 'huimengi',
+          modelId,
+          modelKey: `huimengi::${modelId}`,
+          promptExtend: true,
+          prompt_extend: true,
+        },
+      })
+      const nonWanParams = JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body)).params
+      expect(nonWanParams, modelId).not.toHaveProperty('prompt_extend')
+      expect(nonWanParams, modelId).not.toHaveProperty('promptExtend')
+    }
+  })
 })

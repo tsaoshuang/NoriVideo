@@ -18,6 +18,6 @@ describe('asset library navigation stability', () => {
     expect(styles).not.toContain('@keyframes works-card-in')
     expect(globals).toMatch(/html,\s*body\s*\{[^}]*background-color:\s*rgb\(var\(--nori-page-bg\)\);/)
     expect(theme).toMatch(/:root,[^}]*--nori-page-bg:\s*13 13 13;/)
-    expect(theme).toMatch(/html\[data-nori-theme="light"\]\s*\{[^}]*--nori-page-bg:\s*245 246 250;/)
+    expect(theme).toMatch(/html\[data-nori-theme="light"\]\s*\{[^}]*--nori-page-bg:\s*246 246 243;/)
   })
 })

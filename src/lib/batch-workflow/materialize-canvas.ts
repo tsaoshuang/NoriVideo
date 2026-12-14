@@ -62,9 +62,13 @@ function usableUrl(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null
 }
 
+function isUsableAssetVersionStatus(status: unknown): boolean {
+  return status === 'ready' || status === 'reused'
+}
+
 function selectedAssetVersion(asset: WorkflowAssetItem) {
   const selected = asset.versions?.[asset.selectedVersionIndex]
-  return selected || [...(asset.versions || [])].reverse().find((version) => version.status === 'ready') || null
+  return selected || [...(asset.versions || [])].reverse().find((version) => isUsableAssetVersionStatus(version.status)) || null
 }
 
 function stableJson(value: unknown): string {
@@ -144,7 +148,7 @@ function formatOriginalScriptText(item: BatchItemDTO): string {
   if (s1.summary) lines.push(`概要：${s1.summary}`)
   if (s1.hookAnalysis) lines.push(`前3秒与节奏钩子：${s1.hookAnalysis}`)
   lines.push('')
-  lines.push(s1.fullScriptText)
+  lines.push(s1.editedScriptText || s1.fullScriptText)
   return lines.join('\n').trim()
 }
 
@@ -197,10 +201,11 @@ export function buildBatchItemCanvasGraph(params: {
   const materialByAssetId = new Map(
     (item.stageOutputs.asset_extraction?.items || []).flatMap((asset) => {
       const selected = selectedAssetVersion(asset)
-      const url = selected && selected.status === 'ready'
+      const usableStatus = selected && isUsableAssetVersionStatus(selected.status)
+      const url = usableStatus
         ? usableUrl(selected.imageUrl) || usableUrl(selected.storageKey)
         : null
-      return selected && selected.status === 'ready' && url
+      return usableStatus && url
         ? [[asset.id, {
           id: selected.materialId || asset.id,
           title: null,
@@ -339,7 +344,7 @@ export function buildBatchItemCanvasGraph(params: {
 
   for (const asset of s3?.items || []) {
     const selectedVersion = selectedAssetVersion(asset)
-    const imageUrl = selectedVersion?.status === 'ready'
+    const imageUrl = selectedVersion && isUsableAssetVersionStatus(selectedVersion.status)
       ? usableUrl(selectedVersion.imageUrl) || usableUrl(selectedVersion.storageKey)
       : null
     const mat = imageUrl ? materialByAssetId.get(asset.id) : null
@@ -449,7 +454,7 @@ export function buildBatchItemCanvasGraph(params: {
   shots.forEach((shot, idx) => {
     const s5Entry = s5ByShotId.get(shot.shotId)
     const take = pickSelectedTake(s5Entry)
-    const videoUrl = take?.status === 'ready' ? usableUrl(take.videoUrl) : null
+    const videoUrl = take?.status === 'ready' ? (usableUrl(take.videoUrl) || usableUrl(take.storageKey)) : null
     if (!take || take.status !== 'ready') {
       skippedShots.push({ shotId: shot.shotId, reason: 'not_ready' })
     } else if (!videoUrl) {
@@ -493,7 +498,7 @@ export function buildBatchItemCanvasGraph(params: {
         materialId: take?.materialId || null,
         errorMessage: take?.errorMessage || null,
         generation: {
-          modelKey: take?.modelKey || s5?.modelKey || params.modelConfig?.videoModelKey || 'nori::norivideo2.5',
+          modelKey: take?.modelKey || s5?.modelKey || params.modelConfig?.videoModelKey || 'nori::wan3.0',
           ...(take?.assetId ? { assetId: take.assetId } : {}),
           ...(take?.taskId ? { taskId: take.taskId } : {}),
           inputMode: take?.inputMode || shot.inputMode || 'text',
@@ -534,7 +539,7 @@ export function buildBatchItemCanvasGraph(params: {
   const playlistItems: CanvasPlaylistItem[] = shots.flatMap((shot) => {
     const entry = shotNodeByShotId.get(shot.shotId)
     const take = entry?.selectedTake
-    const videoUrl = take?.status === 'ready' ? usableUrl(take.videoUrl) : null
+    const videoUrl = take?.status === 'ready' ? (usableUrl(take.videoUrl) || usableUrl(take.storageKey)) : null
     if (!entry || !videoUrl) return []
     const durationMs = Math.max(1000, Math.round((take?.durationSec || shot.durationSec || 5) * 1000))
     return [{
@@ -632,11 +637,15 @@ export function mergeBatchItemCanvasSync(params: {
     }
     const generation = asRecord(generatedData.generation)
     if (key === 'playlist' && Array.isArray(generatedData.playlistItems)) {
-      generatedData.playlistItems = generatedData.playlistItems.map((value) => {
+      const existingIds = new Set(params.existingNodes.map((node) => node.id))
+      generatedData.playlistItems = generatedData.playlistItems.flatMap((value) => {
         const entry = asRecord(value)
-        return typeof entry.sourceNodeId === 'string'
-          ? { ...entry, sourceNodeId: remapId(entry.sourceNodeId) }
-          : entry
+        if (typeof entry.sourceNodeId === 'string') {
+          const remapped = remapId(entry.sourceNodeId)
+          if (!existingIds.has(remapped)) return []
+          return [{ ...entry, sourceNodeId: remapped }]
+        }
+        return [entry]
       })
     }
     if (Array.isArray(generation.referenceNodeIds)) {

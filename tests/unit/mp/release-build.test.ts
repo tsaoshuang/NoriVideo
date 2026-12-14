@@ -53,6 +53,14 @@ vi.mock('@/lib/storage', () => ({
 }))
 const mediaByPublicIdMock = vi.hoisted(() => vi.fn())
 
+vi.mock('node:dns/promises', () => ({
+  default: {
+    lookup: vi.fn(async (hostname: string) => {
+      if (hostname === 'cdn.example.com') return [{ address: '93.184.216.34', family: 4 }]
+      throw new Error(`ENOTFOUND ${hostname}`)
+    }),
+  },
+}))
 vi.mock('@/lib/prisma', () => ({ prisma: prismaMock }))
 vi.mock('@/lib/redis', () => ({ redis: redisMock }))
 vi.mock('@/lib/media/service', () => ({ getMediaObjectByPublicId: mediaByPublicIdMock }))

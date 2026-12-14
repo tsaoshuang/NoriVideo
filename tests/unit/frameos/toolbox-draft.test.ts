@@ -72,10 +72,16 @@ describe('toolbox draft persistence', () => {
     expect(readToolboxDraft(storage, 'empty-video', 'text')?.inputMode).toBe('text')
   })
 
-  it('migrates old text-labelled references without losing inputs and supports 30 seconds', () => {
+  it('migrates old text-labelled references without losing inputs and supports up to 45 seconds', () => {
     const storage = memoryStorage()
     storage.setItem('old', JSON.stringify({ version: 1, inputMode: 'text', duration: 30, references: [{ id: 'image-1', type: 'image' }] }))
     expect(readToolboxDraft(storage, 'old')).toMatchObject({ inputMode: 'reference', duration: 30 })
+
+    storage.setItem('happywan-45', JSON.stringify({ version: 1, inputMode: 'text', duration: 45, references: [] }))
+    expect(readToolboxDraft(storage, 'happywan-45')).toMatchObject({ inputMode: 'reference', duration: 45 })
+
+    storage.setItem('over-max', JSON.stringify({ version: 1, inputMode: 'text', duration: 46, references: [] }))
+    expect(readToolboxDraft(storage, 'over-max')).toMatchObject({ duration: 5 })
   })
 
   it('migrates drafts that captured the old default but keeps explicit new-mode text', () => {
@@ -144,5 +150,8 @@ describe('toolbox draft persistence', () => {
     expect(resolveToolboxGenerateAudio({
       type: 'image', modelKey: draft.modelKey, supportGenerateAudio: true, draft,
     })).toBe(false)
+    expect(resolveToolboxGenerateAudio({
+      type: 'video', modelKey: '', supportGenerateAudio: true, draft: { ...draft, modelKey: '' },
+    })).toBe(true)
   })
 })

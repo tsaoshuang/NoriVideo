@@ -1,13 +1,16 @@
 'use client'
 import type { ComponentProps } from 'react'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useSession, signOut } from 'next-auth/react'
 import { useTranslations } from 'next-intl'
 import dynamic from 'next/dynamic'
 import Navbar from '@/components/Navbar'
+import { UsernameEditor } from '@/components/account/UsernameEditor'
 import { AppIcon } from '@/components/ui/icons'
 import type { AppIconName } from '@/components/ui/icons'
 import { Link, useRouter } from '@/i18n/navigation'
+import { isPersonalUserAccount } from '@/lib/account/hierarchy'
+import { clearVideoPricingAnnouncementDismissal } from '@/lib/frameos/video-pricing-dismissal'
 
 const ApiConfigTab = dynamic(() => import('./components/ApiConfigTab'), {
   loading: () => (
@@ -18,10 +21,15 @@ const ApiConfigTab = dynamic(() => import('./components/ApiConfigTab'), {
 })
 
 export default function ProfilePage() {
-  const { data: session, status } = useSession()
+  const { data: session, status, update: updateSession } = useSession()
   const router = useRouter()
   const t = useTranslations('profile')
   const tc = useTranslations('common')
+  const [displayName, setDisplayName] = useState('')
+
+  useEffect(() => {
+    setDisplayName(session?.user?.name || '')
+  }, [session?.user?.name])
 
   useEffect(() => {
     if (status === 'loading') return
@@ -36,6 +44,9 @@ export default function ProfilePage() {
     )
   }
 
+  const currentUsername = displayName || session.user?.name || ''
+  const canEditUsername = isPersonalUserAccount(session.user)
+
   const quickLinks: Array<{ key: string; href: ComponentProps<typeof Link>['href']; icon: AppIconName; label: string; detail: string }> = [
     { key: 'projects', href: { pathname: '/projects' }, icon: 'monitor', label: t('quickLinks.projects'), detail: t('quickLinks.projectsHint') },
     { key: 'assetHub', href: { pathname: '/asset-hub' }, icon: 'folderHeart', label: t('quickLinks.assetHub'), detail: t('quickLinks.assetHubHint') },
@@ -49,14 +60,43 @@ export default function ProfilePage() {
       <main className="mx-auto max-w-[1680px] px-4 py-6 sm:px-6 lg:px-8">
         <div className="grid gap-6 xl:grid-cols-[320px_1fr]">
           <aside className="rounded-lg border border-white/10 bg-[rgb(var(--nori-s-16161d))] p-4 shadow-[0_18px_50px_rgba(0,0,0,.22)]">
-            <div className="mb-5 flex items-center gap-3 border-b border-white/10 pb-4">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-[var(--fos-brand-solid)] text-sm font-bold text-on-brand">
-                {(session.user?.name || session.user?.email || 'N').slice(0, 1).toUpperCase()}
+            <div className="mb-5 border-b border-white/10 pb-4">
+              <div className="flex items-center gap-3">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-[var(--fos-brand-solid)] text-sm font-bold text-on-brand">
+                  {(currentUsername || session.user?.email || 'N').slice(0, 1).toUpperCase()}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <h2 data-testid="profile-username" className="truncate text-sm font-semibold text-white">{currentUsername || t('user')}</h2>
+                  <p className="truncate text-xs text-white/45">{session.user?.email || t('personalAccount')}</p>
+                </div>
               </div>
-              <div className="min-w-0">
-                <h2 className="truncate text-sm font-semibold text-white">{session.user?.name || t('user')}</h2>
-                <p className="truncate text-xs text-white/45">{session.user?.email || t('personalAccount')}</p>
-              </div>
+              {canEditUsername ? (
+                <div className="mt-3">
+                  <UsernameEditor
+                    variant="sidebar"
+                    currentUsername={currentUsername}
+                    canEdit={true}
+                    labels={{
+                      editButton: t('editUsername.editButton'),
+                      saveButton: t('editUsername.saveButton'),
+                      savingButton: t('editUsername.savingButton'),
+                      cancelButton: t('editUsername.cancelButton'),
+                      placeholder: t('editUsername.placeholder'),
+                      hint: t('editUsername.hint'),
+                      savedNotice: t('editUsername.savedNotice'),
+                      saveFailed: t('editUsername.saveFailed'),
+                      errorLength: t('editUsername.errorLength'),
+                      errorChars: t('editUsername.errorChars'),
+                      errorDeletedPrefix: t('editUsername.errorDeletedPrefix'),
+                      errorPhone: t('editUsername.errorPhone'),
+                    }}
+                    onSaved={async (nextName) => {
+                      setDisplayName(nextName)
+                      await updateSession?.({ name: nextName })
+                    }}
+                  />
+                </div>
+              ) : null}
             </div>
 
             <div className="mb-5 rounded-md border border-white/10 bg-white/4 p-3">
@@ -88,7 +128,10 @@ export default function ProfilePage() {
             </nav>
 
             <button
-              onClick={() => signOut({ callbackUrl: '/' })}
+              onClick={() => {
+                clearVideoPricingAnnouncementDismissal()
+                void signOut({ callbackUrl: '/' })
+              }}
               className="mt-5 flex w-full items-center justify-center gap-2 rounded-md border border-[rgb(var(--nori-s-ff6b6b))]/30 bg-[rgb(var(--nori-s-ff6b6b))]/10 px-3 py-2.5 text-sm font-semibold text-[rgb(var(--nori-t-ffb1b1))] transition-colors hover:bg-[rgb(var(--nori-s-ff6b6b))]/14"
             >
               <AppIcon name="logout" className="h-4 w-4" />

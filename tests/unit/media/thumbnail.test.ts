@@ -2,6 +2,7 @@ import sharp from 'sharp'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const storage = vi.hoisted(() => ({
+  objectExists: vi.fn(async (_key: string) => false),
   getObjectBuffer: vi.fn(),
   uploadObject: vi.fn(),
 }))
@@ -16,6 +17,7 @@ import {
 describe('canvas image thumbnails', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    storage.objectExists.mockResolvedValue(false)
     storage.uploadObject.mockImplementation(async (_body, key) => key)
   })
 
@@ -42,7 +44,7 @@ describe('canvas image thumbnails', () => {
 
   it('reuses a persistent derivative and coalesces concurrent work', async () => {
     const key = canvasThumbnailKey('images/cached.png', 960)
-    storage.getObjectBuffer.mockResolvedValue(Buffer.from('existing derivative'))
+    storage.objectExists.mockResolvedValueOnce(true)
     expect(await ensureCanvasThumbnail('images/cached.png', 960)).toBe(key)
     expect(storage.uploadObject).not.toHaveBeenCalled()
 
@@ -57,9 +59,11 @@ describe('canvas image thumbnails', () => {
     const original = ensureCanvasThumbnail('images/pending.png', 480)
     const duplicate = ensureCanvasThumbnail('images/pending.png', 480)
     await vi.waitFor(() => expect(storage.uploadObject).toHaveBeenCalledTimes(1))
-    expect(storage.getObjectBuffer.mock.calls.map(([requestedKey]) => requestedKey)).toEqual([
+    expect(storage.objectExists.mock.calls.map(([requestedKey]) => requestedKey)).toEqual([
       canvasThumbnailKey('images/cached.png', 960),
       canvasThumbnailKey('images/pending.png', 480),
+    ])
+    expect(storage.getObjectBuffer.mock.calls.map(([requestedKey]) => requestedKey)).toEqual([
       'images/pending.png',
     ])
     finish?.('images/thumbnails/small.webp')

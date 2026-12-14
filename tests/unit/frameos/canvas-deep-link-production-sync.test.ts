@@ -105,7 +105,7 @@ describe('canvas deep links and production sync contracts', () => {
 
     expect(graph).toContain('const writeLocked = readOnly || productionSyncing')
     expect(graph).toMatch(/if \(productionSyncing \|\| offlineRecoveryBlocking\) \{\s+if \(shouldBlockCanvasShortcutWhileLocked\(event\)\) event\.preventDefault\(\)/)
-    expect(graph).toContain('nodesDraggable={!writeLocked}')
+    expect(graph).toContain('nodesDraggable={!handTool && (!writeLocked)}')
     expect(graph).toContain('nodesConnectable={!writeLocked}')
     expect(graph).toContain('className="nori-canvas-sync-lock"')
     expect(styles).toContain('.nori-canvas-sync-lock {')

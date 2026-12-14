@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { NextRequest, NextResponse } from 'next/server'
+import { NextRequest } from 'next/server'
 
 const auth = vi.hoisted(() => ({
   requireUserAuth: vi.fn(),
@@ -59,21 +59,23 @@ import {
   DELETE as skillByIdDELETE,
 } from '@/app/api/batch-workflow/skills/[skillId]/route'
 
-const adminUser: { id: string; role: string; permissions: string[] } = {
+const adminUser: { id: string; name: string; role: string; permissions: string[] } = {
   id: 'u-admin',
-  role: 'owner',
+  name: 'caoshuang',
+  role: 'admin',
   permissions: ['admin'],
 }
-const memberUser: { id: string; role: string; permissions: string[] } = {
+const memberUser: { id: string; name: string; role: string; permissions: string[] } = {
   id: 'u-member',
-  role: 'member',
+  name: 'member',
+  role: 'writer',
   permissions: [],
 }
 
 function mockAuth(user: typeof adminUser | typeof memberUser) {
   auth.requireUserAuth.mockResolvedValue({ session: { user } })
   access.getWorkspaceActor.mockReturnValue({ actorId: user.id, workspaceOwnerId: 'ws-1' })
-  permissions.isManagementRole.mockImplementation((role: string) => role === 'owner')
+  permissions.isManagementRole.mockImplementation((role: string) => role === 'admin' || role === 'owner')
   permissions.hasAccountPermissions.mockImplementation((u: typeof adminUser | typeof memberUser) => u.permissions.includes('admin'))
 }
 
@@ -113,6 +115,7 @@ describe('GET /api/batch-workflow/skills (view=summary + non-admin degradation)'
     const res = await skillsGET(new NextRequest('http://localhost/api/batch-workflow/skills'), { params: Promise.resolve({}) })
     const body = await res.json()
     expect(res.status).toBe(200)
+    expect(body.canManageSkills).toBe(true)
     expect(body.skills[0].systemPrompt).toBe('SECRET_PROMPT')
   })
 
@@ -121,6 +124,7 @@ describe('GET /api/batch-workflow/skills (view=summary + non-admin degradation)'
     service.listWorkflowSkills.mockResolvedValue([sampleFullSkill])
     const res = await skillsGET(new NextRequest('http://localhost/api/batch-workflow/skills?view=summary'), { params: Promise.resolve({}) })
     const body = await res.json()
+    expect(body.canManageSkills).toBe(true)
     expect(body.skills[0]).not.toHaveProperty('systemPrompt')
     expect(body.skills[0]).not.toHaveProperty('fewShotExamples')
     expect(body.skills[0]).not.toHaveProperty('qcRules')
@@ -134,6 +138,7 @@ describe('GET /api/batch-workflow/skills (view=summary + non-admin degradation)'
     service.listWorkflowSkills.mockResolvedValue([sampleFullSkill])
     const res = await skillsGET(new NextRequest('http://localhost/api/batch-workflow/skills'), { params: Promise.resolve({}) })
     const body = await res.json()
+    expect(body.canManageSkills).toBe(false)
     expect(body.skills[0]).not.toHaveProperty('systemPrompt')
     expect(JSON.stringify(body)).not.toContain('SECRET_PROMPT')
   })
@@ -143,6 +148,7 @@ describe('GET /api/batch-workflow/skills (view=summary + non-admin degradation)'
     service.listWorkflowSkills.mockResolvedValue([sampleFullSkill])
     const res = await skillsGET(new NextRequest('http://localhost/api/batch-workflow/skills?view=full'), { params: Promise.resolve({}) })
     const body = await res.json()
+    expect(body.canManageSkills).toBe(false)
     expect(body.skills[0]).not.toHaveProperty('systemPrompt')
   })
 })
@@ -260,5 +266,55 @@ describe('DELETE /api/batch-workflow/skills/[skillId] admin-only', () => {
     }), { params: Promise.resolve({ skillId: 'skill-1' }) })
     expect(res.status).toBe(403)
     expect(service.deleteWorkflowSkill).not.toHaveBeenCalled()
+  })
+
+  it('allows admin (caoshuang) to delete and returns deletedIds and fallbackSkill', async () => {
+    mockAuth(adminUser)
+    service.deleteWorkflowSkill.mockResolvedValue({
+      deleted: true,
+      id: 'skill-1',
+      deletedIds: ['skill-1'],
+      fallbackSkill: { ...sampleFullSkill, id: 'builtin-skill:sa-commerce-viral-deconstruct', isBuiltin: true },
+    })
+    const res = await skillByIdDELETE(new NextRequest('http://localhost/api/batch-workflow/skills/skill-1', {
+      method: 'DELETE',
+    }), { params: Promise.resolve({ skillId: 'skill-1' }) })
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body).toMatchObject({
+      ok: true,
+      success: true,
+      skillId: 'skill-1',
+      deletedIds: ['skill-1'],
+      fallbackSkill: expect.objectContaining({ id: 'builtin-skill:sa-commerce-viral-deconstruct' }),
+    })
+    expect(service.deleteWorkflowSkill).toHaveBeenCalledWith({
+      workspaceOwnerId: 'ws-1',
+      skillId: 'skill-1',
+      actorId: 'u-admin',
+      actorName: 'caoshuang',
+      actorRole: 'admin',
+    })
+  })
+})
+
+// ============================================================
+// PATCH /api/batch-workflow/skills/[skillId] metadata-only update
+// ============================================================
+describe('PATCH /api/batch-workflow/skills/[skillId] metadata-only update', () => {
+  it('allows admin to update name/description/isDefault in place', async () => {
+    mockAuth(adminUser)
+    service.updateWorkflowSkill.mockResolvedValue({ ...sampleFullSkill, name: '新名称', isDefault: true })
+    const res = await skillByIdPATCH(new NextRequest('http://localhost/api/batch-workflow/skills/skill-1', {
+      method: 'PATCH',
+      body: JSON.stringify({ name: '新名称', description: null, isDefault: true }),
+    }), { params: Promise.resolve({ skillId: 'skill-1' }) })
+    expect(res.status).toBe(200)
+    expect(service.updateWorkflowSkill).toHaveBeenCalledWith({
+      workspaceOwnerId: 'ws-1',
+      skillId: 'skill-1',
+      saveAsNewVersion: false,
+      input: { name: '新名称', description: null, isDefault: true },
+    })
   })
 })

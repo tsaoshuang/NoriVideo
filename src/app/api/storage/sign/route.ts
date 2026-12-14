@@ -1,12 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { createReadStream } from 'fs'
 import * as fs from 'fs/promises'
 import * as path from 'path'
+import { Readable } from 'stream'
 import { apiHandler, ApiError } from '@/lib/api-errors'
-import { getObjectBuffer, getSignedObjectUrl, getStorageType } from '@/lib/storage'
+import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
+import { assertAuthorizedStorageKeyForSession } from '@/lib/storage/access-guard'
+import { getCdnReadUrl, getObjectBuffer, getSignedObjectUrl, getStorageType } from '@/lib/storage'
 import { ensureCanvasThumbnail, normalizeCanvasThumbnailWidth } from '@/lib/media/thumbnail'
 import { ensureVideoPoster, normalizeVideoPosterWidth } from '@/lib/media/video-poster'
 
 const DEFAULT_EXPIRES_SECONDS = 3600
+const MAX_EXPIRES_SECONDS = 24 * 60 * 60
 const MEDIA_SIGNING_BUCKET_SECONDS = 6 * 60 * 60
 const MAX_INLINE_IMAGE_BYTES = 40 * 1024 * 1024
 const MAX_INLINE_AUDIO_BYTES = 60 * 1024 * 1024
@@ -67,16 +72,41 @@ function inlineAudioResponse(buffer: Buffer, storageKey: string, rangeHeader: st
     'X-Content-Type-Options': 'nosniff',
   }
   const match = rangeHeader?.match(/^bytes=(\d*)-(\d*)$/i)
-  if (!match) {
+  if (!match || (match[1] === '' && match[2] === '')) {
     return new NextResponse(new Uint8Array(buffer), {
       status: 200,
       headers: { ...commonHeaders, 'Content-Length': String(buffer.length) },
     })
   }
-  const requestedStart = match[1] ? Number.parseInt(match[1], 10) : 0
-  const requestedEnd = match[2] ? Number.parseInt(match[2], 10) : buffer.length - 1
-  const start = Math.max(0, Math.min(requestedStart, buffer.length - 1))
-  const end = Math.max(start, Math.min(requestedEnd, buffer.length - 1))
+  if (buffer.length === 0) {
+    return new NextResponse(null, {
+      status: 416,
+      headers: { ...commonHeaders, 'Content-Range': 'bytes */0' },
+    })
+  }
+  let start: number
+  let end: number
+  if (match[1] === '') {
+    const suffixLength = Number.parseInt(match[2], 10)
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) {
+      return new NextResponse(null, {
+        status: 416,
+        headers: { ...commonHeaders, 'Content-Range': `bytes */${buffer.length}` },
+      })
+    }
+    start = Math.max(0, buffer.length - suffixLength)
+    end = buffer.length - 1
+  } else {
+    start = Number.parseInt(match[1], 10)
+    const parsedEnd = match[2] ? Number.parseInt(match[2], 10) : buffer.length - 1
+    end = Math.min(parsedEnd, buffer.length - 1)
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= buffer.length || start > end) {
+    return new NextResponse(null, {
+      status: 416,
+      headers: { ...commonHeaders, 'Content-Range': `bytes */${buffer.length}` },
+    })
+  }
   const chunk = buffer.subarray(start, end + 1)
   return new NextResponse(new Uint8Array(chunk), {
     status: 206,
@@ -91,8 +121,14 @@ function inlineAudioResponse(buffer: Buffer, storageKey: string, rangeHeader: st
 // Bucketed signatures let the browser reuse both the redirect and the object response,
 // but only TOS aligns signatures to bucket boundaries; MinIO/local URLs expire at ttl.
 // Local URLs are relative and NextResponse.redirect requires an absolute target.
-function signedRedirect(request: NextRequest, signedUrl: string, ttl: number, bucketSeconds?: number): NextResponse {
-  const response = NextResponse.redirect(new URL(signedUrl, request.nextUrl.origin))
+function signedRedirect(
+  request: NextRequest,
+  signedUrl: string,
+  ttl: number,
+  bucketSeconds?: number,
+  status: 302 | 307 = 307,
+): NextResponse {
+  const response = NextResponse.redirect(new URL(signedUrl, request.nextUrl.origin), status)
   const cacheSeconds = bucketSeconds && getStorageType() === 'tos'
     ? Math.max(60, Math.ceil((bucketSeconds * 1000 - Date.now() % (bucketSeconds * 1000)) / 1000))
     : Math.min(600, Math.floor(ttl / 2))
@@ -100,19 +136,83 @@ function signedRedirect(request: NextRequest, signedUrl: string, ttl: number, bu
   return response
 }
 
-function cacheableMediaResponse(key: string, ttl: number) {
-  return getSignedObjectUrl(key, ttl, {
+async function cacheableMediaResponse(key: string, ttl: number): Promise<{ url: string; viaCdn: boolean }> {
+  const cdnUrl = typeof getCdnReadUrl === 'function'
+    ? getCdnReadUrl(key, ttl, MEDIA_SIGNING_BUCKET_SECONDS)
+    : null
+  if (cdnUrl) {
+    return { url: cdnUrl, viaCdn: true }
+  }
+  const signedUrl = await getSignedObjectUrl(key, ttl, {
     signingBucketSeconds: MEDIA_SIGNING_BUCKET_SECONDS,
     responseCacheControl: 'private, max-age=86400',
   })
+  return { url: signedUrl, viaCdn: false }
 }
 
 function resolveLocalFilePath(storageKey: string): string | null {
   const normalizedKey = storageKey.replace(/^\/+/, '')
-  const uploadDirPath = path.normalize(path.join(process.cwd(), UPLOAD_DIR))
-  const filePath = path.normalize(path.join(uploadDirPath, normalizedKey))
+  const uploadDirPath = path.resolve(process.cwd(), UPLOAD_DIR)
+  const filePath = path.resolve(uploadDirPath, normalizedKey)
   if (!filePath.startsWith(uploadDirPath + path.sep)) return null
   return filePath
+}
+
+async function streamLocalVideoResponse(
+  filePath: string,
+  mimeType: string,
+  rangeHeader: string | null,
+): Promise<NextResponse> {
+  const fileStat = await fs.stat(filePath)
+  const total = fileStat.size
+  const baseHeaders: Record<string, string> = {
+    'Content-Type': mimeType,
+    'Content-Disposition': 'inline',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=86400',
+    'X-Content-Type-Options': 'nosniff',
+  }
+  if (total === 0) {
+    return new NextResponse(null, { status: 200, headers: { ...baseHeaders, 'Content-Length': '0' } })
+  }
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim())
+    if (match && (match[1] || match[2])) {
+      let start: number
+      let end: number
+      if (!match[1]) {
+        const suffixLength = Number.parseInt(match[2], 10)
+        if (!Number.isFinite(suffixLength) || suffixLength <= 0) {
+          return new NextResponse(null, { status: 416, headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` } })
+        }
+        start = Math.max(0, total - suffixLength)
+        end = total - 1
+      } else {
+        start = Number.parseInt(match[1], 10)
+        end = match[2] ? Math.min(Number.parseInt(match[2], 10), total - 1) : total - 1
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || start > end) {
+        return new NextResponse(null, { status: 416, headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` } })
+      }
+      const stream = createReadStream(filePath, { start, end })
+      return new NextResponse(Readable.toWeb(stream) as ReadableStream, {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${total}`,
+          'Content-Length': String(end - start + 1),
+        },
+      })
+    }
+  }
+  const stream = createReadStream(filePath)
+  return new NextResponse(Readable.toWeb(stream) as ReadableStream, {
+    status: 200,
+    headers: {
+      ...baseHeaders,
+      'Content-Length': String(total),
+    },
+  })
 }
 
 async function readLocalFile(storageKey: string): Promise<{ buffer: Buffer; mimeType: string } | null> {
@@ -127,24 +227,30 @@ async function readLocalFile(storageKey: string): Promise<{ buffer: Buffer; mime
 }
 
 export const GET = apiHandler(async (request: NextRequest) => {
+  const auth = await requireUserAuth()
+  if (isErrorResponse(auth)) return auth
+
   const { searchParams } = new URL(request.url)
-  const key = searchParams.get('key')
+  const rawKey = searchParams.get('key')
   const expiresRaw = searchParams.get('expires')
   const inline = searchParams.get('inline') === '1'
   const playback = searchParams.get('playback') === '1'
   const thumbnail = searchParams.get('thumbnail')
   const poster = searchParams.get('poster')
 
-  if (!key) {
+  if (!rawKey) {
     throw new ApiError('INVALID_PARAMS')
   }
+  const key = await assertAuthorizedStorageKeyForSession(rawKey, auth.session)
   const videoType = getMimeType(key)
   if (playback && !videoType.startsWith('video/')) {
     throw new ApiError('INVALID_PARAMS', { message: '视频预览仅支持 MP4、WebM 和 MOV 文件。' })
   }
 
   const expires = expiresRaw ? Number.parseInt(expiresRaw, 10) : DEFAULT_EXPIRES_SECONDS
-  const ttl = Number.isFinite(expires) && expires > 0 ? expires : DEFAULT_EXPIRES_SECONDS
+  const ttl = Number.isFinite(expires) && expires > 0
+    ? Math.min(expires, MAX_EXPIRES_SECONDS)
+    : DEFAULT_EXPIRES_SECONDS
 
   if (poster) {
     if (!videoType.startsWith('video/') || inline || playback || thumbnail) {
@@ -152,7 +258,8 @@ export const GET = apiHandler(async (request: NextRequest) => {
     }
     try {
       const posterKey = await ensureVideoPoster(key, normalizeVideoPosterWidth(poster))
-      return signedRedirect(request, await cacheableMediaResponse(posterKey, ttl), ttl, MEDIA_SIGNING_BUCKET_SECONDS)
+      const media = await cacheableMediaResponse(posterKey, ttl)
+      return signedRedirect(request, media.url, ttl, MEDIA_SIGNING_BUCKET_SECONDS, media.viaCdn ? 302 : 307)
     } catch {
       return new NextResponse(null, { status: 404, headers: { 'Cache-Control': 'private, max-age=600' } })
     }
@@ -163,7 +270,8 @@ export const GET = apiHandler(async (request: NextRequest) => {
       throw new ApiError('INVALID_PARAMS', { message: '画布缩略图仅支持静态 PNG、JPEG 和 WebP 图片。' })
     }
     const thumbnailKey = await ensureCanvasThumbnail(key, normalizeCanvasThumbnailWidth(thumbnail))
-    return signedRedirect(request, await cacheableMediaResponse(thumbnailKey, ttl), ttl, MEDIA_SIGNING_BUCKET_SECONDS)
+    const media = await cacheableMediaResponse(thumbnailKey, ttl)
+    return signedRedirect(request, media.url, ttl, MEDIA_SIGNING_BUCKET_SECONDS, media.viaCdn ? 302 : 307)
   }
 
   if (inline) {
@@ -189,11 +297,26 @@ export const GET = apiHandler(async (request: NextRequest) => {
 
   try {
     if (playback) {
-      const signedUrl = await getSignedObjectUrl(key, ttl, { responseContentType: videoType, responseContentDisposition: 'inline' })
       const range = request.headers.get('range')
       if (range && !/^bytes=(?:\d+-\d*|-\d+)$/i.test(range)) {
         throw new ApiError('INVALID_PARAMS', { message: '无效的视频字节范围。' })
       }
+      if (getStorageType() === 'local') {
+        const localPath = resolveLocalFilePath(key)
+        if (!localPath) {
+          throw new ApiError('EXTERNAL_ERROR', { message: '视频暂时无法读取，请稍后重新加载。' })
+        }
+        return await streamLocalVideoResponse(localPath, videoType, range)
+      }
+      // When Volcengine CDN is configured, redirect playback straight to CDN edge (302)
+      // so video streaming consumes zero Node.js / ECS outbound bandwidth.
+      const cdnUrl = typeof getCdnReadUrl === 'function'
+        ? getCdnReadUrl(key, ttl, MEDIA_SIGNING_BUCKET_SECONDS)
+        : null
+      if (cdnUrl) {
+        return signedRedirect(request, cdnUrl, ttl, MEDIA_SIGNING_BUCKET_SECONDS, 302)
+      }
+      const signedUrl = await getSignedObjectUrl(key, ttl, { responseContentType: videoType, responseContentDisposition: 'inline' })
       const conditionalHeaders: Record<string, string> = {}
       for (const [header, name] of [['range', 'Range'], ['if-none-match', 'If-None-Match'], ['if-modified-since', 'If-Modified-Since'], ['if-range', 'If-Range']] as const) {
         const value = request.headers.get(header)
@@ -222,7 +345,8 @@ export const GET = apiHandler(async (request: NextRequest) => {
       // Forward the stream and byte range, not a fully buffered video in RAM.
       return new NextResponse(upstream.status === 304 ? null : upstream.body, { status: upstream.status, headers })
     }
-    return signedRedirect(request, await cacheableMediaResponse(key, ttl), ttl, MEDIA_SIGNING_BUCKET_SECONDS)
+    const media = await cacheableMediaResponse(key, ttl)
+    return signedRedirect(request, media.url, ttl, MEDIA_SIGNING_BUCKET_SECONDS, media.viaCdn ? 302 : 307)
   } catch (error) {
     if (error instanceof ApiError) throw error
     const localFile = await readLocalFile(key)
@@ -233,7 +357,8 @@ export const GET = apiHandler(async (request: NextRequest) => {
           'Content-Type': localFile.mimeType,
           'Content-Length': localFile.buffer.length.toString(),
           ...(playback ? { 'Content-Disposition': 'inline' } : {}),
-          'Cache-Control': 'public, max-age=31536000',
+          'Cache-Control': 'private, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
         },
       })
     }

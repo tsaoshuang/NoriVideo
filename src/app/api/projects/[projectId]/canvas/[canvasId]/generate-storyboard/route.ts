@@ -12,9 +12,12 @@ import {
 } from '@/lib/canvas/generation-task'
 import { normalizeCanvasImageGenerationOptions } from '@/lib/canvas/generator-options'
 import { getProjectModelConfig, resolveProjectModelCapabilityGenerationOptions } from '@/lib/config-service'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveModelKeyForViewer, viewerContextFromSession } from '@/lib/platform-services/model-selection'
 import { prisma } from '@/lib/prisma'
 import { resolveCanvasAssetProjectIds } from '@/lib/frameos/project-asset-scope'
 import { resolveRequiredTaskLocale } from '@/lib/task/resolve-locale'
+import { cancelTask } from '@/lib/task/service'
 import { submitTask } from '@/lib/task/submitter'
 import { TASK_TYPE } from '@/lib/task/types'
 
@@ -49,8 +52,22 @@ export const POST = apiHandler(async (
 
   const config = await getProjectModelConfig(projectId, authResult.session.user.id)
   if (!config.analysisModel) throw new ApiError('INVALID_PARAMS', { message: '请先在服务配置中设置文本分析模型。' })
-  const imageModelKey = cleanText(body?.modelKey, 240) || config.storyboardModel
+  const requestedModelKey = cleanText(body?.modelKey, 240)
+  let imageModelKey = requestedModelKey || config.storyboardModel
   if (!imageModelKey) throw new ApiError('INVALID_PARAMS', { message: '请先选择故事版图片模型。' })
+  // BILL-036: Normalize client-supplied image modelKey through viewer-authorized catalog
+  if (requestedModelKey) {
+    const modelAccess = resolveModelKeyForViewer(
+      getPlatformServiceConfigResponse(),
+      requestedModelKey,
+      'image',
+      viewerContextFromSession(authResult.session),
+    )
+    if (!modelAccess.allowed) {
+      throw new ApiError('INVALID_PARAMS', { message: modelAccess.reason || '当前故事版图片模型不可用。' })
+    }
+    imageModelKey = modelAccess.modelKey
+  }
   let imageOptions: ReturnType<typeof normalizeCanvasImageGenerationOptions>
   try {
     imageOptions = normalizeCanvasImageGenerationOptions({
@@ -105,26 +122,35 @@ export const POST = apiHandler(async (
     payload,
     dedupeKey: buildCanvasGenerationDedupeKey(TASK_TYPE.CANVAS_STORYBOARD_PLAN, payload),
   })
-  const bound = await bindCanvasGenerationTaskToNode({
-    projectId,
-    taskId: submitResult.taskId,
-    runId: submitResult.runId,
-    payload,
-  })
-  if (!bound) throw new ApiError('CONFLICT', { message: '故事版节点已被删除或类型已改变。' })
-  const task = await findCanvasGenerationTask({
-    taskId: submitResult.taskId,
-    projectId,
-    canvasId,
-    nodeId,
-  })
-  if (!task) throw new ApiError('INTERNAL_ERROR', { message: '故事版规划任务创建后无法读取。' })
-  return NextResponse.json({
-    success: true,
-    async: true,
-    taskId: task.id,
-    runId: submitResult.runId,
-    task: serializeCanvasGenerationTask(task),
-    links: canvasGenerationTaskLinks(projectId, canvasId, task.id),
-  }, { status: 202 })
+  try {
+    const bound = await bindCanvasGenerationTaskToNode({
+      projectId,
+      taskId: submitResult.taskId,
+      runId: submitResult.runId,
+      payload,
+    })
+    if (!bound) throw new ApiError('CONFLICT', { message: '故事版节点已被删除或类型已改变。' })
+    const task = await findCanvasGenerationTask({
+      taskId: submitResult.taskId,
+      projectId,
+      canvasId,
+      nodeId,
+    })
+    if (!task) throw new ApiError('INTERNAL_ERROR', { message: '故事版规划任务创建后无法读取。' })
+    return NextResponse.json({
+      success: true,
+      async: true,
+      taskId: task.id,
+      runId: submitResult.runId,
+      task: serializeCanvasGenerationTask(task),
+      links: canvasGenerationTaskLinks(projectId, canvasId, task.id),
+    }, { status: 202 })
+  } catch (error) {
+    if (!submitResult.deduped) {
+      await cancelTask(submitResult.taskId, 'Canvas storyboard node disappeared or changed before generation binding', {
+        projectId,
+      }).catch(() => undefined)
+    }
+    throw error
+  }
 })

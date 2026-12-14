@@ -1,6 +1,7 @@
 'use client'
 
-import { memo, type CSSProperties } from 'react'
+import { memo, useContext, type CSSProperties } from 'react'
+import { CanvasCurrentEdges, FULL_CURRENT_LIMIT } from '../edge-current'
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, useStoreApi, type EdgeProps } from '@xyflow/react'
 import { X } from '@/components/ui/icons'
 import type { CanvasFlowEdge } from '../editor-types'
@@ -96,12 +97,28 @@ export const CanvasEdge = memo(function CanvasEdge(props: EdgeProps<CanvasFlowEd
     ? (style ? ({ ...style, '--edge-hue': edgeHue } as CSSProperties) : (EDGE_STYLE_BY_HUE[edgeHue] ?? ({ '--edge-hue': edgeHue } as CSSProperties)))
     : style
   const storyClass = storyFlow ? 'is-story-flow' : storyMount ? 'is-story-mount' : storyEnds ? 'is-story-media' : undefined
+  const currents = useContext(CanvasCurrentEdges)
+  const active = !storyClass && currents !== null && currents.has(id)
+  const spacing = active ? Math.min(270, Math.max(72, Math.hypot(to.x - from.x, to.y - from.y) * 0.85)) : 0
   const canDelete = Boolean(storyEnds && selected && story && !story.readOnly)
   const deleteLabel = storyFlow ? '断开剧情连线' : storyMount ? '从片段上取下互动' : targetNode?.type === 'story_scene' ? '移除片段画面' : '移除互动画面'
 
   return (
     <>
       <BaseEdge id={id} path={path} markerEnd={storyEnds ? undefined : markerEnd} style={edgeStyle} className={storyClass} />
+      {active ? (
+        <g className="canvas-edge-current" pointerEvents="none" aria-hidden="true" fill="none"
+          style={{ '--pulse-gap': `${spacing}px`, '--pulse-time': `${Math.max(0.85, spacing / 235)}s` } as CSSProperties}>
+          {currents.size > FULL_CURRENT_LIMIT ? <path d={path} className="current-compact" /> : (
+            <>
+              <path d={path} className="current-halo" />
+              <path d={path} className="current-tail" />
+              <path d={path} className="current-body" />
+              <path d={path} className="current-head" />
+            </>
+          )}
+        </g>
+      ) : null}
       {canDelete && story ? (
         <EdgeLabelRenderer>
           <button

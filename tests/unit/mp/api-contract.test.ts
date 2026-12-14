@@ -8,7 +8,7 @@ const prismaMock = vi.hoisted(() => ({
   mpTopic: { findMany: vi.fn(), findFirst: vi.fn() },
   consumerSave: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn(), create: vi.fn() },
   consumerFavorite: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn(), delete: vi.fn() },
-  consumerRating: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
+  consumerRating: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), upsert: vi.fn(), aggregate: vi.fn() },
   mpReservation: { findUnique: vi.fn() },
   consumerUser: { findUnique: vi.fn(), create: vi.fn() },
   mpReport: { create: vi.fn() },
@@ -185,6 +185,8 @@ beforeEach(() => {
   prismaMock.consumerRating.findUnique.mockResolvedValue({ score: 5 })
   prismaMock.consumerRating.create.mockResolvedValue({ id: 'r1' })
   prismaMock.consumerRating.update.mockResolvedValue({ id: 'r1' })
+  prismaMock.consumerRating.upsert.mockResolvedValue({ id: 'r1' })
+  prismaMock.consumerRating.aggregate.mockResolvedValue({ _count: { _all: 10 }, _sum: { score: 50 } })
   prismaMock.consumerSave.create.mockResolvedValue({ id: 's1' })
   prismaMock.mpWork.update.mockResolvedValue({ ...WORK })
   prismaMock.mpWork.aggregate.mockResolvedValue({ _sum: { ratingCount: 100, ratingSum: 400 } })

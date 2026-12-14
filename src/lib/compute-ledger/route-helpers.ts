@@ -7,7 +7,8 @@
 import { NextResponse } from 'next/server'
 import { ApiError } from '@/lib/api-errors'
 import type { AuthSession } from '@/lib/api-auth'
-import { normalizeAccountRole } from '@/lib/account/permissions'
+import { isWorkspaceOwnerRole, normalizeAccountRole } from '@/lib/account/permissions'
+import { canAccessTeamWorkspaceManagement } from '@/lib/account/hierarchy'
 import { daysBetweenKeys, isValidDateKey } from './calc'
 
 export const NO_STORE_HEADERS = {
@@ -18,8 +19,8 @@ export const NO_STORE_HEADERS = {
 export type LedgerCtx = { ownerId: string; actorId: string; isAdmin: boolean }
 
 export function adminLedgerCtx(session: AuthSession): { ctx: LedgerCtx } {
-  if (normalizeAccountRole(session.user.role) !== 'admin') {
-    throw new ApiError('FORBIDDEN', { message: '仅管理员可以查看算力账本。' })
+  if (!canAccessTeamWorkspaceManagement(session.user) && normalizeAccountRole(session.user.role) !== 'admin') {
+    throw new ApiError('FORBIDDEN', { message: '仅团队管理员可以查看团队算力账本。' })
   }
   return {
     ctx: {
@@ -39,7 +40,7 @@ export function memberLedgerCtx(session: AuthSession): { ctx: LedgerCtx } {
     ctx: {
       ownerId: session.user.workspaceOwnerId ?? session.user.id,
       actorId: session.user.actorId ?? session.user.id,
-      isAdmin: role === 'admin',
+      isAdmin: isWorkspaceOwnerRole(role),
     },
   }
 }

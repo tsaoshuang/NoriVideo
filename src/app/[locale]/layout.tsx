@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import Script from "next/script";
-import { GeistSans } from 'geist/font/sans';
 import { GeistMono } from 'geist/font/mono';
 import { NextIntlClientProvider } from 'next-intl';
 import { getMessages, getTranslations } from 'next-intl/server';
@@ -11,6 +10,7 @@ import { Providers } from "./providers";
 
 import { locales } from '@/i18n/routing';
 import { BRAND_ASSETS } from '@/lib/brand';
+import { resolveAppSurface } from '@/lib/app-surface';
 
 
 
@@ -58,6 +58,7 @@ export default async function LocaleLayout({
     const messages = await getMessages();
     const preference = (await cookies()).get('nori-theme')?.value
     const themePreference = preference === 'light' || preference === 'system' ? preference : 'dark'
+    const appSurface = resolveAppSurface()
 
     return (
         <html lang={locale} data-nori-theme={themePreference === 'light' ? 'light' : 'dark'} data-nori-theme-pref={themePreference} suppressHydrationWarning>
@@ -84,10 +85,10 @@ export default async function LocaleLayout({
                 )}
             </head>
             <body
-                className={`${GeistSans.variable} ${GeistMono.variable} antialiased`}
+                className={`${GeistMono.variable} antialiased`}
             >
                 <NextIntlClientProvider messages={messages}>
-                    <Providers>
+                    <Providers appSurface={appSurface}>
                         {children}
                     </Providers>
                 </NextIntlClientProvider>

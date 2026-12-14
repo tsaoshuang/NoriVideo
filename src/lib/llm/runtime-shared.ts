@@ -1,5 +1,7 @@
 import OpenAI from 'openai'
 import { createScopedLogger } from '@/lib/logging/core'
+import { getLogContext } from '@/lib/logging/context'
+import { getAccountActorContext } from '@/lib/account/request-context'
 import { resolveModelSelection } from '../api-config'
 import { recordTextUsage as recordBillingTextUsage } from '@/lib/billing/runtime-usage'
 import { recordServiceUsageInBackground } from '@/lib/platform-services/usage'
@@ -127,6 +129,24 @@ export function isRetryableError(error: unknown): boolean {
   return false
 }
 
+export function resolveLlmUsageActorId(explicitUserId?: string, optionActorId?: string): string {
+  const explicitActor = typeof optionActorId === 'string' ? optionActorId.trim() : ''
+  if (explicitActor) return explicitActor
+  const trimmedExplicit = typeof explicitUserId === 'string' ? explicitUserId.trim() : ''
+  const actorCtx = getAccountActorContext()
+  const ctxActorId = typeof actorCtx?.actorId === 'string' ? actorCtx.actorId.trim() : ''
+  const ctxOwnerId = typeof actorCtx?.workspaceOwnerId === 'string' ? actorCtx.workspaceOwnerId.trim() : ''
+  if (ctxActorId && ctxOwnerId && (!trimmedExplicit || trimmedExplicit === ctxOwnerId) && ctxActorId !== ctxOwnerId) {
+    return ctxActorId
+  }
+  const rawLogUserId = getLogContext().userId
+  const logUserId = typeof rawLogUserId === 'string' ? rawLogUserId.trim() : ''
+  if (logUserId && !trimmedExplicit) {
+    return logUserId
+  }
+  return trimmedExplicit || ctxActorId || logUserId || ''
+}
+
 export function recordCompletionUsage(
   model: string,
   completion: OpenAI.Chat.Completions.ChatCompletion,
@@ -153,7 +173,7 @@ export function recordCompletionUsage(
       modelKey: context.modelKey,
       serviceType: 'llm',
       operation: context.operation || 'chat-completion',
-      userId: context.userId,
+      userId: resolveLlmUsageActorId(context.userId),
       projectId: context.projectId,
       inputTokens: summary.promptTokens,
       outputTokens: summary.completionTokens,
@@ -178,7 +198,7 @@ export function recordFailedCompletionUsage(context: {
     serviceType: 'llm',
     operation: context.operation || 'chat-completion',
     status: 'failed',
-    userId: context.userId,
+    userId: resolveLlmUsageActorId(context.userId),
     projectId: context.projectId,
     latencyMs: context.latencyMs,
     units: 0,

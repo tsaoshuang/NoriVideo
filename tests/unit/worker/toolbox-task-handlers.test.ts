@@ -22,7 +22,15 @@ const utilsMock = vi.hoisted(() => ({
   uploadImageSourceToCos: vi.fn(async () => 'images/toolbox-image.png'),
   toSignedUrlIfCos: vi.fn((value: string) => value),
   withLabelBar: vi.fn(async (value: unknown) => value),
-  resolveVideoSourceFromGeneration: vi.fn(async () => ({
+  resolveVideoSourceFromGeneration: vi.fn(async (
+    _job: unknown,
+    _params: {
+      userId: string
+      modelId: string
+      imageUrl: string
+      options: Record<string, unknown> & { prompt?: string; referenceImages?: string[] }
+    },
+  ) => ({
     url: 'https://provider.example/toolbox.mp4',
     actualVideoTokens: 64000,
     durationSeconds: 6.25,
@@ -382,6 +390,59 @@ describe('toolbox task handlers', () => {
     }))
   })
 
+  it('uses payload referenceImageKinds (角色/场景/道具) on Seedance while keeping Wan 3.0 prompts natural without 图1 declarations', async () => {
+    prismaMock.frameosMaterial.findMany.mockResolvedValue([
+      { id: 'mat-char', type: 'image', metadata: null },
+      { id: 'mat-prop', type: 'image', metadata: null },
+    ])
+    const basePayload = {
+      title: '洗车店冲突',
+      prompt: '平视拍 @小宇-名牌便装，@黑色豪车 猛地发动。',
+      inputMode: 'text',
+      referenceImages: ['images/xiaoyu.png', 'images/car.png'],
+      referenceMaterialIds: ['mat-char', 'mat-prop'],
+      referenceMaterials: [
+        { materialId: 'mat-char', role: 'REF' },
+        { materialId: 'mat-prop', role: 'REF' },
+      ],
+      referenceNames: ['小宇-名牌便装', '黑色豪车'],
+      referenceImageNames: ['小宇-名牌便装', '黑色豪车'],
+      referenceImageMentionNames: [['小宇-名牌便装'], ['黑色豪车']],
+      referenceImageKinds: ['character', 'prop'],
+      duration: 13,
+      resolution: '480p',
+      aspectRatio: '9:16',
+    }
+
+    const seedanceJob = buildJob(TASK_TYPE.TOOLBOX_VIDEO, {
+      ...basePayload,
+      videoModel: 'hfsy::doubao-seedance-2-0',
+    })
+    await handleToolboxVideoTask(seedanceJob)
+    expect(utilsMock.resolveVideoSourceFromGeneration).toHaveBeenCalledWith(seedanceJob, expect.objectContaining({
+      options: expect.objectContaining({
+        prompt: '图1（@图片1）是角色小宇-名牌便装，后文出现 图1（小宇-名牌便装） 时必须始终指代该资产，图2（@图片2）是道具黑色豪车，后文出现 图2（黑色豪车） 时必须始终指代该资产\n平视拍 图1（小宇-名牌便装），图2（黑色豪车） 猛地发动。',
+      }),
+    }))
+
+    const wanJob = buildJob(TASK_TYPE.TOOLBOX_VIDEO, {
+      ...basePayload,
+      prompt: '平视拍 @小宇-名牌便装，@黑色豪车 猛地发动，路过 @未知路人。',
+      videoModel: 'nori::wan3.0',
+    })
+    await handleToolboxVideoTask(wanJob)
+    const wanCall = utilsMock.resolveVideoSourceFromGeneration.mock.calls.at(-1)?.[1] as {
+      options?: { prompt?: string; referenceImages?: string[] }
+    }
+    expect(wanCall?.options?.prompt).toBe('平视拍 小宇-名牌便装，黑色豪车 猛地发动，路过 未知路人。')
+    expect(wanCall?.options?.prompt).not.toContain('图1')
+    expect(wanCall?.options?.prompt).not.toContain('@')
+    expect(wanCall?.options?.referenceImages).toEqual([
+      'https://public.example/reference-1.png',
+      'https://public.example/reference-1.png',
+    ])
+  })
+
   it('passes normalized image, video, and audio references to all-reference video generation', async () => {
     const job = buildJob(TASK_TYPE.TOOLBOX_VIDEO, {
       title: '全能参考镜头',
@@ -603,5 +664,97 @@ describe('toolbox task handlers', () => {
       },
     })
     expect(materialMock.registerFrameosMaterial).not.toHaveBeenCalled()
+  })
+
+  it('defaults promptExtend to false for Wan toolbox video tasks, preserves explicit true/false, and omits it on non-Wan models', async () => {
+    for (const videoModel of ['nori::wan3.0', 'topenrouter::wan3.0-video-prime', 'huimengi::wan3.0-video-value']) {
+      const job = buildJob(TASK_TYPE.TOOLBOX_VIDEO, {
+        title: `Wan 扩写测试 ${videoModel}`,
+        prompt: '雨水落青石板，镜头缓慢推进。',
+        videoModel,
+        inputMode: 'text',
+        duration: 5,
+        resolution: '720p',
+        aspectRatio: '9:16',
+      })
+      await handleToolboxVideoTask(job)
+      expect(utilsMock.resolveVideoSourceFromGeneration).toHaveBeenLastCalledWith(
+        job,
+        expect.objectContaining({
+          modelId: videoModel,
+          options: expect.objectContaining({
+            promptExtend: false,
+          }),
+        }),
+      )
+    }
+
+    const explicitTrueJob = buildJob(TASK_TYPE.TOOLBOX_VIDEO, {
+      title: 'Wan 显式开启扩写',
+      prompt: '人物缓慢走过长廊。',
+      videoModel: 'nori::wan3.0',
+      inputMode: 'text',
+      promptExtend: true,
+    })
+    await handleToolboxVideoTask(explicitTrueJob)
+    expect(utilsMock.resolveVideoSourceFromGeneration).toHaveBeenLastCalledWith(
+      explicitTrueJob,
+      expect.objectContaining({
+        options: expect.objectContaining({
+          promptExtend: true,
+        }),
+      }),
+    )
+
+    const flfOverrideJob = buildJob(TASK_TYPE.TOOLBOX_VIDEO, {
+      title: 'Wan 首尾帧关闭扩写',
+      prompt: '人物缓慢转头。',
+      videoModel: 'nori::wan3.0',
+      inputMode: 'firstlastframe',
+      referenceImages: ['images/start.png', 'images/end.png'],
+      referenceMaterialIds: ['mat-start', 'mat-end'],
+      referenceMaterials: [
+        { materialId: 'mat-start', role: 'FIRST_FRAME' },
+        { materialId: 'mat-end', role: 'LAST_FRAME' },
+      ],
+      referenceImageRoles: ['FIRST_FRAME', 'LAST_FRAME'],
+      generationOptions: { prompt_extend: false },
+    })
+    await handleToolboxVideoTask(flfOverrideJob)
+    expect(utilsMock.resolveVideoSourceFromGeneration).toHaveBeenLastCalledWith(
+      flfOverrideJob,
+      expect.objectContaining({
+        options: expect.objectContaining({
+          promptExtend: false,
+          generationMode: 'firstlastframe',
+        }),
+      }),
+    )
+
+    const seedanceJob = buildJob(TASK_TYPE.TOOLBOX_VIDEO, {
+      title: 'Seedance 不附带 promptExtend',
+      prompt: '城市夜景延时',
+      videoModel: 'topenrouter::doubao-seedance-2-5-260628',
+      inputMode: 'text',
+    })
+    await handleToolboxVideoTask(seedanceJob)
+    const seedanceCall = (utilsMock.resolveVideoSourceFromGeneration.mock.calls.at(-1) as unknown[] | undefined)?.[1] as {
+      options: Record<string, unknown>
+    }
+    expect(seedanceCall.options).not.toHaveProperty('promptExtend')
+    expect(seedanceCall.options.generateAudio).toBe(true)
+
+    const mutedJob = buildJob(TASK_TYPE.TOOLBOX_VIDEO, {
+      title: '显式关闭声音',
+      prompt: '城市夜景延时',
+      videoModel: 'kuaizi::doubao-seedance-2-5-260628',
+      inputMode: 'text',
+      generateAudio: false,
+    })
+    await handleToolboxVideoTask(mutedJob)
+    const mutedCall = (utilsMock.resolveVideoSourceFromGeneration.mock.calls.at(-1) as unknown[] | undefined)?.[1] as {
+      options: Record<string, unknown>
+    }
+    expect(mutedCall.options.generateAudio).toBe(false)
   })
 })

@@ -67,13 +67,41 @@ async function getNodeModules(): Promise<NodeModules | null> {
 }
 
 // ─── project-name cache ───────────────────────────────────────────────
+const MAX_PROJECT_NAME_CACHE = 500
+const MISSING_PROJECT_TTL_MS = 10 * 60 * 1000
+const MAX_BUFFERED_PROJECTS = 50
+const MAX_BUFFERED_LINES_PER_PROJECT = 20
+const VIRTUAL_PROJECT_IDS = new Set([
+    'global-asset-hub',
+    'global',
+    'asset-hub',
+    'system',
+    'video-repaint',
+])
+
 const projectNameCache = new Map<string, string>()
+const missingProjectCache = new Map<string, number>()
 const pendingLookups = new Set<string>()
+const activeLogRotations = new Set<string>()
+
+function isVirtualProjectId(projectId: string): boolean {
+    return VIRTUAL_PROJECT_IDS.has(projectId) || projectId.startsWith('assistant:')
+}
+
+function setBoundedCache<V>(map: Map<string, V>, key: string, value: V, maxSize: number): void {
+    map.delete(key)
+    map.set(key, value)
+    if (map.size > maxSize) {
+        const oldest = map.keys().next().value
+        if (oldest !== undefined) map.delete(oldest)
+    }
+}
 
 /** Register a known projectId → projectName mapping. */
 export function registerProjectName(projectId: string, projectName: string): void {
     if (projectId && projectName) {
-        projectNameCache.set(projectId, projectName)
+        missingProjectCache.delete(projectId)
+        setBoundedCache(projectNameCache, projectId, projectName, MAX_PROJECT_NAME_CACHE)
     }
 }
 
@@ -82,8 +110,13 @@ export function registerProjectName(projectId: string, projectName: string): voi
  * Returns `null` if the name cannot be resolved right now.
  */
 async function resolveProjectName(projectId: string): Promise<string | null> {
+    if (isVirtualProjectId(projectId)) return null
+
     const cached = projectNameCache.get(projectId)
     if (cached) return cached
+
+    const missingUntil = missingProjectCache.get(projectId)
+    if (missingUntil && Date.now() < missingUntil) return null
 
     // Avoid duplicate concurrent lookups for the same projectId.
     if (pendingLookups.has(projectId)) return null
@@ -96,9 +129,10 @@ async function resolveProjectName(projectId: string): Promise<string | null> {
             select: { name: true },
         })
         if (project?.name) {
-            projectNameCache.set(projectId, project.name)
+            setBoundedCache(projectNameCache, projectId, project.name, MAX_PROJECT_NAME_CACHE)
             return project.name
         }
+        setBoundedCache(missingProjectCache, projectId, Date.now() + MISSING_PROJECT_TTL_MS, MAX_PROJECT_NAME_CACHE)
     } catch {
         // Swallow lookup errors – better to lose a log line than crash.
     } finally {
@@ -123,10 +157,9 @@ async function appendLineAsync(filePath: string, line: string): Promise<void> {
     if (!modules) return
 
     try {
-        // Ensure the logs directory exists
         const dir = modules.path.dirname(filePath)
-        modules.fs.mkdirSync(dir, { recursive: true })
-        modules.fs.appendFileSync(filePath, line + '\n')
+        await modules.fs.promises.mkdir(dir, { recursive: true })
+        await modules.fs.promises.appendFile(filePath, line + '\n')
         // 写入后异步检查是否需要清理（fire-and-forget）
         void maybeCleanupProjectLog(filePath)
     } catch (err) {
@@ -171,16 +204,20 @@ function filterRecentLines(content: string): string {
  * 若项目日志文件超过阈值，清理 24 小时前的内容。
  */
 async function maybeCleanupProjectLog(filePath: string): Promise<void> {
+    if (activeLogRotations.has(filePath)) return
     const modules = await getNodeModules()
     if (!modules) return
+    activeLogRotations.add(filePath)
     try {
-        const stat = modules.fs.statSync(filePath)
+        const stat = await modules.fs.promises.stat(filePath)
         if (stat.size <= PROJECT_LOG_MAX_BYTES) return
-        const content = modules.fs.readFileSync(filePath, 'utf-8')
+        const content = await modules.fs.promises.readFile(filePath, 'utf-8')
         const cleaned = filterRecentLines(content)
-        modules.fs.writeFileSync(filePath, cleaned + '\n')
+        await modules.fs.promises.writeFile(filePath, cleaned + '\n')
     } catch {
         // 文件不存在或读写失败，忽略
+    } finally {
+        activeLogRotations.delete(filePath)
     }
 }
 
@@ -229,7 +266,7 @@ export async function writeLogToProjectFile(
     module: string | undefined,
 ): Promise<void> {
     if (isEdgeOrBrowser()) return
-    if (!projectId) return
+    if (!projectId || isVirtualProjectId(projectId)) return
 
     const prefix = getPrefix(module)
 
@@ -255,10 +292,16 @@ export async function writeLogToProjectFile(
         return
     }
 
-    // Name not yet available – buffer the line
+    // Skip buffering permanently missing project IDs to prevent unbounded heap growth
+    const missingUntil = missingProjectCache.get(projectId)
+    if (missingUntil && Date.now() < missingUntil) return
+
+    // Name not yet available – buffer with strict bounds
     const buf = bufferedLines.get(projectId) || []
-    buf.push(`${prefix}|${line}`)
-    bufferedLines.set(projectId, buf)
+    if (buf.length < MAX_BUFFERED_LINES_PER_PROJECT) {
+        buf.push(`${prefix}|${line}`)
+        setBoundedCache(bufferedLines, projectId, buf, MAX_BUFFERED_PROJECTS)
+    }
 }
 
 /**
@@ -276,7 +319,7 @@ const GLOBAL_LOG_MAX_BYTES = 10 * 1024 * 1024 // 10 MB
 
 /**
  * Write a log line to the global `app.log` file.
- * Automatically rotates: when the file exceeds 10 MB, the oldest half is removed.
+ * Automatically rotates asynchronously without blocking the event loop.
  */
 export async function writeGlobalLogLine(line: string): Promise<void> {
     if (isEdgeOrBrowser()) return
@@ -285,22 +328,27 @@ export async function writeGlobalLogLine(line: string): Promise<void> {
 
     const filePath = modules.path.join(modules.cwd, 'logs', 'app.log')
     try {
-        modules.fs.mkdirSync(modules.path.dirname(filePath), { recursive: true })
+        await modules.fs.promises.mkdir(modules.path.dirname(filePath), { recursive: true })
+        await modules.fs.promises.appendFile(filePath, line + '\n')
 
-        // Auto-rotate: if file exceeds limit, keep only the last half
-        try {
-            const stat = modules.fs.statSync(filePath)
-            if (stat.size > GLOBAL_LOG_MAX_BYTES) {
-                const content = modules.fs.readFileSync(filePath, 'utf-8')
-                const lines = content.split('\n')
-                const half = Math.floor(lines.length / 2)
-                modules.fs.writeFileSync(filePath, lines.slice(half).join('\n'))
-            }
-        } catch {
-            // File may not exist yet, that's fine
+        if (!activeLogRotations.has(filePath)) {
+            activeLogRotations.add(filePath)
+            void (async () => {
+                try {
+                    const stat = await modules.fs.promises.stat(filePath)
+                    if (stat.size > GLOBAL_LOG_MAX_BYTES) {
+                        const content = await modules.fs.promises.readFile(filePath, 'utf-8')
+                        const lines = content.split('\n')
+                        const half = Math.floor(lines.length / 2)
+                        await modules.fs.promises.writeFile(filePath, lines.slice(half).join('\n'))
+                    }
+                } catch {
+                    // Ignore transient rotation errors
+                } finally {
+                    activeLogRotations.delete(filePath)
+                }
+            })()
         }
-
-        modules.fs.appendFileSync(filePath, line + '\n')
     } catch (err) {
         console.error('[file-writer] Failed to write global log line', err)
     }

@@ -3,13 +3,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { canvasPlaylistFingerprint } from '@/lib/canvas/playlist'
 import { TASK_TYPE, type TaskJobData } from '@/lib/task/types'
 
-const prismaMock = vi.hoisted(() => ({
-  canvasNode: {
-    findFirst: vi.fn(async (): Promise<{ id: string; data?: unknown }> => ({ id: 'node-1' })),
-    update: vi.fn(async () => ({ id: 'node-1' })),
-  },
-  user: { findUnique: vi.fn(async () => ({ name: '测试用户' })) },
-}))
+const prismaMock = vi.hoisted(() => {
+  const mock = {
+    canvas: {
+      findFirst: vi.fn(async () => ({ revision: 2 })),
+      update: vi.fn(async () => ({ revision: 3 })),
+    },
+    canvasNode: {
+      findFirst: vi.fn(async (): Promise<{ id: string; data?: unknown }> => ({ id: 'node-1' })),
+      update: vi.fn(async () => ({ id: 'node-1' })),
+    },
+    user: { findUnique: vi.fn(async () => ({ name: '测试用户' })) },
+    $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(mock)),
+  }
+  return mock
+})
 const imageOperationsMock = vi.hoisted(() => ({
   upscaleCanvasImage: vi.fn(async () => ({ body: Buffer.from('image-output'), width: 200, height: 120, row: 0, col: 0 })),
 }))
@@ -142,7 +150,7 @@ describe('canvas operation task handlers', () => {
         options: expect.objectContaining({
           omniReferenceTaskType: 'edit',
           ratio: 'adaptive',
-          duration: -1,
+          duration: 5,
         }),
       }))
     expect(externalMock.waitExternalResult).not.toHaveBeenCalled()

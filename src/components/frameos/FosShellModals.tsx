@@ -1,6 +1,8 @@
 'use client'
 
 import { useEffect, useState, type FormEvent } from 'react'
+import { Link } from '@/i18n/navigation'
+import { UsernameEditor } from '@/components/account/UsernameEditor'
 import { AppIcon } from '@/components/ui/icons'
 import { useDismissableDialog } from '@/components/ui/useDismissableDialog'
 import { ViewportDialogLayer } from '@/components/frameos/ViewportDialogLayer'
@@ -160,7 +162,7 @@ export function FeedbackModal({ onClose }: { onClose: () => void }) {
           </span>
           <input className="fos-input" value={contact} onChange={(event) => setContact(event.target.value)} maxLength={80} placeholder="微信或邮箱，方便我们回复您" />
         </label>
-        {error ? <div role="alert" className="rounded-[8px] border border-[rgba(229,72,77,.3)] bg-[rgba(229,72,77,.1)] px-3 py-2 text-[12px] text-[rgb(var(--nori-t-ff8589))]">{error}</div> : null}
+        {error ? <div role="alert" className="rounded-[8px] border border-[color-mix(in_srgb,var(--fos-danger)_28%,transparent)] bg-[var(--fos-danger-soft)] px-3 py-2 text-[12px] text-[var(--fos-danger-text)]">{error}</div> : null}
         <div className="flex items-center justify-end gap-3">
           {!text && uploader.uploadedAttachments.length === 0 ? (
             <span className="mr-auto text-[12px] text-[var(--fos-text-4)]">
@@ -179,39 +181,191 @@ export function FeedbackModal({ onClose }: { onClose: () => void }) {
   )
 }
 
-export function AccountModal({ account, onLogout, onClose }: { account: string; onLogout: () => void; onClose: () => void }) {
+export function AccountModal({
+  account,
+  membershipTier: _membershipTier = 'free',
+  workspaceMode = 'team',
+  showSelfServeBilling = false,
+  isEnrolledDealer = false,
+  isInviteIssuer = false,
+  screencastCleanMode = false,
+  onToggleScreencastCleanMode,
+  canOpsDistribution = false,
+  canEditUsername = false,
+  onUsernameUpdated,
+  phoneMasked,
+  inviteCode,
+  onLogout,
+  onClose,
+}: {
+  account: string
+  membershipTier?: string
+  workspaceMode?: 'personal' | 'team'
+  showSelfServeBilling?: boolean
+  isEnrolledDealer?: boolean
+  isInviteIssuer?: boolean
+  screencastCleanMode?: boolean
+  onToggleScreencastCleanMode?: (enabled: boolean) => void
+  canOpsDistribution?: boolean
+  canEditUsername?: boolean
+  onUsernameUpdated?: (nextUsername: string) => void | Promise<unknown>
+  phoneMasked?: string | null
+  inviteCode?: string | null
+  onLogout: () => void
+  onClose: () => void
+}) {
   const { preference, setPreference } = useNoriTheme()
+  const [displayAccount, setDisplayAccount] = useState(account)
+  const spaceLabel = workspaceMode === 'personal' ? '个人版空间' : '团队版空间'
+
+  useEffect(() => {
+    setDisplayAccount(account)
+  }, [account])
+
+  const copyShareLink = async () => {
+    if (!inviteCode) return
+    try {
+      const link = `${window.location.origin}/?s=${encodeURIComponent(inviteCode)}`
+      await navigator.clipboard.writeText(link)
+      notify('已复制分享链接', 'success')
+    } catch {
+      notify('复制失败，请手动复制', 'error')
+    }
+  }
+
+  const copyInvite = async () => {
+    if (!inviteCode) return
+    try {
+      await navigator.clipboard.writeText(inviteCode)
+      notify('已复制我的分享码', 'success')
+    } catch {
+      notify('复制失败，请手动复制', 'error')
+    }
+  }
+
   return (
     <ModalShell title="个人中心" width={620} onClose={onClose}>
       <div className="space-y-4">
         <div className="rounded-[12px] border border-[var(--fos-border-soft)] bg-[var(--fos-bg-1)] p-5">
-          <div className="mb-4 flex items-center gap-3">
-            <span className="flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--fos-primary-soft)] text-on-brand"><AppIcon name="userCircle" className="h-5 w-5" /></span>
-            <span className="text-[15px] font-bold text-[var(--fos-text-1)]">账号信息</span>
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <span className="flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--fos-primary-soft)] text-[var(--fos-primary-text)]"><AppIcon name="userCircle" className="h-5 w-5" /></span>
+              <span className="text-[15px] font-bold text-[var(--fos-text-1)]">账号信息</span>
+            </div>
+            <span className="rounded-full border border-[var(--fos-primary-border)] bg-[var(--fos-primary-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--fos-primary-text)]">
+              {spaceLabel} · 全站统一单价
+            </span>
           </div>
-          <div className="flex items-center justify-between border-t border-[var(--fos-border-soft)] pt-4">
-            <span className="text-[13px] text-[var(--fos-text-3)]">账号</span>
-            <span className="text-[14px] font-bold text-[var(--fos-text-1)]">{account}</span>
+          <div className="space-y-2.5 border-t border-[var(--fos-border-soft)] pt-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13px] text-[var(--fos-text-3)]">账号</span>
+              <span data-testid="account-modal-username" className="text-[14px] font-bold text-[var(--fos-text-1)]">{displayAccount}</span>
+            </div>
+            {canEditUsername ? (
+              <UsernameEditor
+                variant="modal"
+                currentUsername={displayAccount}
+                canEdit={true}
+                onSaved={async (next) => {
+                  setDisplayAccount(next)
+                  await onUsernameUpdated?.(next)
+                }}
+              />
+            ) : null}
+            {phoneMasked ? (
+              <div className="flex items-center justify-between">
+                <span className="text-[13px] text-[var(--fos-text-3)]">绑定手机</span>
+                <span className="text-[13px] font-medium text-[var(--fos-text-2)]">{phoneMasked}</span>
+              </div>
+            ) : null}
+            {inviteCode ? (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[13px] text-[var(--fos-text-3)]">分享给好友</span>
+                <div className="flex items-center gap-2">
+                  <code className="rounded bg-[var(--fos-fill-soft)] px-2 py-0.5 font-mono text-[12px] text-[var(--fos-text-1)]">{inviteCode}</code>
+                  <button type="button" onClick={() => void copyInvite()} className="fos-btn fos-btn-ghost fos-btn-sm">
+                    <AppIcon name="copy" className="h-3.5 w-3.5" />复制码
+                  </button>
+                  <button type="button" onClick={() => void copyShareLink()} className="fos-btn fos-btn-ghost fos-btn-sm">
+                    复制链接
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
+          {showSelfServeBilling || isInviteIssuer ? (
+            <div className="mt-4 flex flex-wrap justify-end gap-2 border-t border-[var(--fos-border-soft)] pt-3">
+              {isInviteIssuer ? (
+                <Link
+                  href={{ pathname: '/invites' }}
+                  onClick={onClose}
+                  data-testid="account-modal-invites-link"
+                  className="inline-flex h-7 items-center justify-center gap-1.5 rounded-[8px] border border-[color-mix(in_srgb,var(--fos-warning)_35%,transparent)] bg-[var(--fos-warning-soft)] px-2.5 text-[12px] font-semibold text-[var(--fos-warning)] transition-colors hover:brightness-95"
+                >
+                  <AppIcon name="sparkles" className="h-3.5 w-3.5" />前往我的邀请码 / 发码中心
+                </Link>
+              ) : null}
+              {showSelfServeBilling ? (
+                <Link href={{ pathname: '/billing' }} onClick={onClose} className="fos-btn fos-btn-primary fos-btn-sm">
+                  <AppIcon name="diamond" className="h-3.5 w-3.5" />前往算力充值
+                </Link>
+              ) : null}
+            </div>
+          ) : null}
         </div>
+        {(isEnrolledDealer || isInviteIssuer || screencastCleanMode) && onToggleScreencastCleanMode ? (
+          <div className="rounded-[12px] border border-[var(--fos-border-soft)] bg-[var(--fos-bg-1)] p-5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[14px] font-bold text-[var(--fos-text-1)]">教学录屏纯净模式</div>
+                <div className="mt-0.5 text-[12px] text-[var(--fos-text-4)]">
+                  开启后隐藏顶部与侧栏「我的邀请码 / 发码中心」入口，录课或屏幕共享时保持界面纯净；可在此随时恢复。
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onToggleScreencastCleanMode(!screencastCleanMode)}
+                className={`fos-btn fos-btn-sm shrink-0 ${screencastCleanMode ? 'fos-btn-primary' : 'fos-btn-ghost'}`}
+              >
+                {screencastCleanMode ? '已开启 · 恢复入口' : '立即开启'}
+              </button>
+            </div>
+          </div>
+        ) : null}
         <div className="rounded-[12px] border border-[var(--fos-border-soft)] bg-[var(--fos-bg-1)] p-5">
           <div className="mb-4 flex items-center gap-3">
             <span className="flex h-9 w-9 items-center justify-center rounded-[10px] bg-[var(--fos-primary-soft)] text-[var(--fos-primary-text)]"><AppIcon name="lock" className="h-5 w-5" /></span>
-            <span className="text-[15px] font-bold text-[var(--fos-text-1)]">登录密码</span>
+            <span className="text-[15px] font-bold text-[var(--fos-text-1)]">登录方式</span>
           </div>
           <div className="border-t border-[var(--fos-border-soft)] pt-4">
-            <div className="text-[13px] font-bold text-[var(--fos-text-1)]">已设置登录密码</div>
-            <div className="mt-0.5 text-[12px] text-[var(--fos-text-4)]">可使用账号+密码方式登录</div>
+            <div className="text-[13px] font-bold text-[var(--fos-text-1)]">{phoneMasked ? '支持手机号验证码快捷登录' : '已设置登录密码'}</div>
+            <div className="mt-0.5 text-[12px] text-[var(--fos-text-4)]">{phoneMasked ? '全站统一单价，可在算力充值中心按需补充永久积分。' : '可使用账号+密码方式登录'}</div>
           </div>
         </div>
         <div className="rounded-[12px] border border-[var(--fos-border-soft)] bg-[var(--fos-bg-1)] p-5">
           <div className="mb-4 text-[15px] font-bold text-[var(--fos-text-1)]">外观</div>
           <div className="flex gap-2 border-t border-[var(--fos-border-soft)] pt-4" role="radiogroup" aria-label="外观">
-            {THEME_OPTIONS.map(([value, label]) => <button key={value} type="button" role="radio" aria-checked={preference === value} className={`fos-btn fos-btn-sm${preference === value ? ' is-active' : ''}`} onClick={() => setPreference(value)}>{label}</button>)}
+            {THEME_OPTIONS.map(([value, label]) => <button key={value} type="button" role="radio" aria-checked={preference === value} className={`fos-btn fos-btn-sm${preference === value ? ' is-active' : ''}`} onClick={(event) => setPreference(value, event)}>{label}</button>)}
           </div>
           <p className="mt-3 text-[12px] text-[var(--fos-text-4)]">只影响当前这台设备上的显示。</p>
         </div>
-        <button type="button" onClick={onLogout} className="fos-btn fos-btn-ghost w-full border-red-400/20 text-red-300 hover:bg-red-400/10">
+        {canOpsDistribution ? (
+          <div className="border-t border-[var(--fos-border-soft)] pt-3">
+            <Link
+              href={{ pathname: '/ops/distribution' }}
+              onClick={onClose}
+              data-testid="account-modal-ops-distribution"
+              className="fos-btn fos-btn-ghost w-full justify-between text-[var(--fos-text-2)]"
+            >
+              <span className="inline-flex items-center gap-2">
+                <AppIcon name="badgeCheck" className="h-4 w-4 text-[var(--fos-primary-text)]" />
+                分销运营审核
+              </span>
+              <AppIcon name="chevronRight" className="h-3.5 w-3.5 opacity-60" />
+            </Link>
+          </div>
+        ) : null}
+        <button type="button" onClick={onLogout} className="fos-btn fos-btn-danger w-full">
           <AppIcon name="logout" className="h-4 w-4" />退出当前账号
         </button>
       </div>
@@ -227,9 +381,9 @@ export function UpdatesToast({ onDone }: { onDone: () => void }) {
   return (
     <ViewportDialogLayer>
       <div className="fixed left-1/2 top-4 z-[70] -translate-x-1/2">
-        <div className="flex items-center gap-2 rounded-[10px] border border-[rgba(34,197,94,.3)] bg-[rgba(20,40,28,.95)] px-4 py-2.5 text-[13px] text-white shadow-xl">
-          <span className="flex h-4 w-4 items-center justify-center rounded-full bg-[rgb(var(--nori-s-22c55e))] text-white"><AppIcon name="check" className="h-3 w-3" /></span>
-          当前已是最新版本 <span className="text-white/70">v{APP_VERSION}</span>
+        <div className="flex items-center gap-2 rounded-[10px] border border-[color-mix(in_srgb,var(--fos-success)_30%,transparent)] bg-[var(--fos-bg-3)] px-4 py-2.5 text-[13px] text-[var(--fos-text-1)] shadow-[var(--fos-shadow-pop)]">
+          <span className="flex h-4 w-4 items-center justify-center rounded-full bg-[var(--fos-success)] text-[#ffffff]"><AppIcon name="check" className="h-3 w-3" /></span>
+          当前已是最新版本 <span className="text-[var(--fos-text-3)]">v{APP_VERSION}</span>
         </div>
       </div>
     </ViewportDialogLayer>

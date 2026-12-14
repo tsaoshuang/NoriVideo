@@ -168,6 +168,78 @@ describe('toolbox regeneration draft', () => {
     expect(draft).toMatchObject(expected)
   })
 
+  it('enforces generation-config durationOptions when supplied and falls back to 4–45s when omitted', () => {
+    const happywanDurations = Array.from({ length: 42 }, (_, index) => index + 4)
+    const seedance20Durations = Array.from({ length: 12 }, (_, index) => index + 4)
+
+    const happywanDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      modelId: 'happywan',
+      params: { modelKey: 'bopbop::happywan', duration: 45, aspectRatio: '16:9', generateAudio: false },
+    }, 'video', { durationOptions: happywanDurations })
+    expect(happywanDraft?.duration).toBe(45)
+
+    const noriHappywanDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { modelKey: 'nori::happywan-nv', duration: 38, aspectRatio: '9:16', generateAudio: false },
+    }, 'video', { durationOptions: happywanDurations })
+    expect(noriHappywanDraft?.duration).toBe(38)
+
+    const happywanOverMaxDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { modelKey: 'bopbop::happywan', duration: 46 },
+    }, 'video', { durationOptions: happywanDurations })
+    expect(happywanOverMaxDraft?.duration).toBe(5)
+
+    const seedanceAllowedDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { modelKey: 'bopbop::seedance2.0', duration: 15 },
+    }, 'video', { durationOptions: seedance20Durations })
+    expect(seedanceAllowedDraft?.duration).toBe(15)
+
+    const seedanceOverMaxDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { modelKey: 'bopbop::seedance2.0', duration: 25 },
+    }, 'video', { durationOptions: seedance20Durations })
+    expect(seedanceOverMaxDraft?.duration).toBe(5)
+
+    const discreteAllowedDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { modelKey: 'google::veo-3.1', duration: 6 },
+    }, 'video', { durationOptions: [4, 6, 8] })
+    expect(discreteAllowedDraft?.duration).toBe(6)
+
+    const discreteUnsupportedDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { modelKey: 'google::veo-3.1', duration: 7 },
+    }, 'video', { durationOptions: [4, 6, 8] })
+    expect(discreteUnsupportedDraft?.duration).toBe(4)
+
+    const omittedFallbackMaxDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { duration: 42 },
+    }, 'video')
+    expect(omittedFallbackMaxDraft?.duration).toBe(42)
+
+    const nullFallbackMaxDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { modelKey: 'bopbop::happywan', duration: 45 },
+    }, 'video', { durationOptions: null })
+    expect(nullFallbackMaxDraft?.duration).toBe(45)
+
+    const emptyFallbackDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { modelKey: 'bopbop::happywan', duration: 40 },
+    }, 'video', { durationOptions: [] })
+    expect(emptyFallbackDraft?.duration).toBe(40)
+
+    const omittedOverMaxDraft = buildToolboxRegenerationDraft({
+      type: 'video',
+      params: { modelKey: 'bopbop::happywan', duration: 46 },
+    }, 'video')
+    expect(omittedOverMaxDraft?.duration).toBe(5)
+  })
+
   it('maps historical runtime and public model ids back to an available account model', () => {
     const available = ['nori::seedance2.0', 'kuaizi::doubao-seedance-2-5-260628']
 

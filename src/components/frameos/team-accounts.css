@@ -1,0 +1,76 @@
+/* ============================================================================
+ * Team Management · Subaccounts Table & Sticky Action Column
+ * Uses FrameOS semantic tokens (--fos-*) for clean contrast, opaque sticky
+ * surfaces across row hover states, and zero vertical shadow bleed in both
+ * Day (Paper v2) and Dark Studio themes.
+ * ============================================================================ */
+
+.fos-accounts-table {
+  --fos-accounts-head-bg: var(--fos-bg-2);
+  --fos-accounts-row-bg: var(--fos-bg-2);
+  --fos-accounts-sticky-shadow: -8px 0 14px -8px rgba(0, 0, 0, 0.45);
+}
+
+html[data-nori-theme="light"] :is(.fos-app, .fos-viewport-theme):not(.nori-force-dark) .fos-accounts-card {
+  border-color: var(--fos-border-soft);
+  box-shadow: var(--fos-shadow-card);
+}
+
+html[data-nori-theme="light"] :is(.fos-app, .fos-viewport-theme):not(.nori-force-dark) .fos-accounts-table {
+  --fos-accounts-head-bg: var(--fos-bg-4);
+  --fos-accounts-row-bg: var(--fos-bg-2);
+  --fos-accounts-sticky-shadow: -8px 0 12px -8px rgba(23, 24, 28, 0.08);
+}
+
+.fos-accounts-head {
+  background-color: var(--fos-accounts-head-bg);
+}
+
+.fos-accounts-row {
+  background-color: var(--fos-accounts-row-bg);
+  transition: background-color 0.15s var(--fos-ease);
+}
+
+.fos-accounts-row:hover {
+  --fos-accounts-row-bg: var(--fos-bg-3);
+}
+
+html[data-nori-theme="light"] :is(.fos-app, .fos-viewport-theme):not(.nori-force-dark) .fos-accounts-row:hover {
+  --fos-accounts-row-bg: var(--fos-bg-4);
+}
+
+html[data-nori-theme="light"] :is(.fos-app, .fos-viewport-theme):not(.nori-force-dark) .fos-accounts-row:hover .fos-btn-ghost:hover:not(:disabled) {
+  background: var(--fos-bg-5);
+}
+
+.fos-accounts-sticky-col {
+  background-color: var(--fos-accounts-row-bg);
+  border-left: 1px solid var(--fos-border-mid);
+  box-shadow: var(--fos-accounts-sticky-shadow);
+  clip-path: inset(0 0 0 -18px);
+  transition: background-color 0.15s var(--fos-ease);
+}
+
+.fos-accounts-sticky-col.is-head {
+  background-color: var(--fos-accounts-head-bg);
+}
+
+html[data-nori-theme="light"] :is(.fos-app, .fos-viewport-theme):not(.nori-force-dark) .fos-accounts-dialog.fos-dialog {
+  border-color: var(--fos-border-soft);
+  box-shadow: var(--fos-shadow-pop);
+}
+
+.fos-accounts-search {
+  width: 240px;
+  max-width: 100%;
+}
+
+.fos-accounts-search input::-webkit-search-cancel-button,
+.fos-accounts-search input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+html[data-nori-theme="light"] :is(.fos-app, .fos-viewport-theme):not(.nori-force-dark) .fos-activity-drawer {
+  box-shadow: var(--fos-shadow-pop);
+}

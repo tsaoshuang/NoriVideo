@@ -100,6 +100,7 @@ describe('worker location-image-task-handler behavior', () => {
 
     expect(result).toEqual({
       updated: 1,
+      actualQuantity: 1,
       locationIds: ['location-1'],
       images: [{
         imageId: 'location-image-1',
@@ -176,6 +177,7 @@ describe('worker location-image-task-handler behavior', () => {
 
     expect(result).toEqual({
       updated: 1,
+      actualQuantity: 1,
       locationIds: ['location-1'],
       images: [{
         imageId: 'location-image-1',

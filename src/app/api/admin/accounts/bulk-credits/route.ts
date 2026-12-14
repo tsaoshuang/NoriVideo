@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError, getIdempotencyKey } from '@/lib/api-errors'
 import { forbidden, isErrorResponse, requireUserAuth } from '@/lib/api-auth'
+import { requireTeamWorkspaceMode } from '@/lib/workspace/team-mode-guard'
+import { canAccessTeamWorkspaceManagement } from '@/lib/account/hierarchy'
 import { isSubaccountRole, normalizeAccountRole } from '@/lib/account/permissions'
 import { isDirectSubaccountOf, managedAccountSelect } from '@/lib/account/management'
 import { allocateAccountPointsBulk, CreditLedgerError } from '@/lib/billing/credit-ledger'
@@ -12,7 +14,10 @@ export const POST = apiHandler(async (request: NextRequest) => {
   if (isErrorResponse(authResult)) return authResult
   const operatorId = authResult.session.user.actorId || authResult.session.user.id
   const operatorRole = normalizeAccountRole(authResult.session.user.role)
-  if (operatorRole !== 'admin') return forbidden('只有管理账号可以批量分配积分。')
+  if (operatorRole === 'super_admin' || !canAccessTeamWorkspaceManagement(authResult.session.user)) {
+    return forbidden('只有管理账号或 Studio 团队主账号可以批量分配积分。')
+  }
+  requireTeamWorkspaceMode(authResult.session)
 
   const body = await request.json().catch(() => ({})) as Record<string, unknown>
   if (!Number.isSafeInteger(body.points) || Number(body.points) <= 0 || Number(body.points) > 2_000_000_000) {

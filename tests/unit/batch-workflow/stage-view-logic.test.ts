@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   aspectRatioClassFromValue,
+  buildMaxShotDurationCapOptions,
   buildStage1Payload,
   clampDurationSec,
   diffS2Scenes,
@@ -102,6 +103,8 @@ describe('model duration and playable shot navigation', () => {
     expect(range).toEqual({ min: 4, max: 8 })
     expect(clampDurationSec(30, range)).toBe(8)
     expect(durationOptions(range, 30)).toEqual([4, 5, 6, 8])
+    expect(durationOptions({ min: 4, max: 45 })).toEqual([4, 5, 6, 8, 10, 12, 15, 20, 30, 35, 40, 45])
+    expect(buildMaxShotDurationCapOptions({ min: 4, max: 45 })).toEqual([10, 15, 20, 30, 40, 45])
   })
 
   it('skips unavailable shots and disables out-of-range manual navigation', () => {
@@ -111,5 +114,172 @@ describe('model duration and playable shot navigation', () => {
     expect(findNavigableShotIndex(shots, 0, 1, url)).toBe(3)
     expect(findNavigableShotIndex(shots, 3, 1, url)).toBe(-1)
     expect(findNavigableShotIndex(shots, 0, -1, url)).toBe(-1)
+  })
+})
+
+import {
+  adaptStoryboardArtifactToCapabilities,
+  analyzeStoryboardModelCompatibility,
+  attachBatchVideoStageParams,
+  buildShotDurationOptionsForCapabilities,
+  buildSwitchedVideoModelPatch,
+  computeShotModelMismatchSummary,
+  mergeVideoShotOverrides,
+  resolveVideoDisplayName,
+} from '@/components/batch-workflow/stages/video-model-helpers'
+import { DEFAULT_WORKFLOW_MODEL_CONFIG, type StoryboardArtifact } from '@/lib/batch-workflow/types'
+
+describe('video model switching stage helpers', () => {
+  it('resolves friendly compact video model names and builds normalized switch patches', () => {
+    const models = [
+      {
+        modelKey: 'nori::wan3.0',
+        name: 'OpenLux · Wan 3.0',
+        available: true,
+        firstLastFrame: true,
+        supportGenerateAudio: true,
+        options: { aspectRatio: ['9:16', '16:9'], resolution: ['480p', '720p', '1080p'], duration: [4, 5, 8, 10, 15] },
+      },
+      {
+        modelKey: 'kuaizi::kling-2.6',
+        name: 'Kuaizi · 可灵 2.6',
+        available: true,
+        firstLastFrame: false,
+        supportGenerateAudio: false,
+        supportsFirstFrame: true,
+        options: { aspectRatio: ['16:9', '1:1'], resolution: ['720p', '1080p'], duration: [5, 10] },
+      },
+      {
+        modelKey: 'bopbop::unconfigured',
+        name: '未配置模型',
+        available: false,
+        configured: false,
+      },
+    ]
+
+    expect(resolveVideoDisplayName('nori::wan3.0', models)).toBe('Wan 3.0')
+    expect(resolveVideoDisplayName('topenrouter::doubao-seedance-2-5', models)).toBe('Seedance 2.5')
+
+    // Unavailable target model must return null
+    expect(buildSwitchedVideoModelPatch('bopbop::unconfigured', DEFAULT_WORKFLOW_MODEL_CONFIG, models)).toBeNull()
+
+    const patch = buildSwitchedVideoModelPatch('kuaizi::kling-2.6', {
+      ...DEFAULT_WORKFLOW_MODEL_CONFIG,
+      videoModelKey: 'nori::wan3.0',
+      videoAspectRatio: '9:16',
+      videoResolution: '480p',
+      videoDurationSeconds: 8,
+      videoInputMode: 'firstlastframe',
+      videoGenerateAudio: true,
+    }, models)
+
+    expect(patch).toEqual({
+      videoModelKey: 'kuaizi::kling-2.6',
+      videoAspectRatio: '16:9',
+      videoResolution: '720p',
+      videoDurationSeconds: 10,
+      videoInputMode: 'image',
+      videoGenerateAudio: false,
+    })
+
+    // Switching back from non-audio (videoGenerateAudio: false) to audio-capable model MUST reset videoGenerateAudio: true!
+    const backToAudioPatch = buildSwitchedVideoModelPatch('nori::wan3.0', {
+      ...DEFAULT_WORKFLOW_MODEL_CONFIG,
+      videoModelKey: 'kuaizi::kling-2.6',
+      videoAspectRatio: '16:9',
+      videoResolution: '720p',
+      videoDurationSeconds: 10,
+      videoInputMode: 'image',
+      videoGenerateAudio: false,
+    }, models)
+    expect(backToAudioPatch).toEqual({
+      videoModelKey: 'nori::wan3.0',
+      videoAspectRatio: '16:9',
+      videoResolution: '720p',
+      videoDurationSeconds: 10,
+      videoInputMode: 'image',
+      videoGenerateAudio: true,
+    })
+  })
+
+  it('summarizes mixed/stale shots and adapts incompatible storyboard shots cleanly', () => {
+    const shots = [
+      shot('s1', 'ready'),
+      { ...shot('s2', 'ready'), takes: [{ ...shot('s2', 'ready').takes[0], modelKey: 'new-model' }] },
+      shot('s3', 'queued'),
+    ]
+    expect(computeShotModelMismatchSummary(shots, 'new-model')).toEqual({
+      staleShotIds: ['s1'],
+      matchingReadyCount: 1,
+      totalReadyCount: 2,
+      isMixed: true,
+    })
+
+    expect(buildShotDurationOptionsForCapabilities({ min: 4, max: 15 }, 8, [5, 10])).toEqual([5, 8, 10])
+
+    const sb: StoryboardArtifact = {
+      aspectRatio: '9:16',
+      totalDurationSec: 20,
+      pacingStyle: '标准',
+      videoModelKey: 'old-model',
+      supportsFirstLastFrame: true,
+      allowedDurationRange: { min: 4, max: 15 },
+      shots: [
+        {
+          shotId: 'sb1', shotIndex: 1, sceneIndex: 1, title: 'S1', durationSec: 12,
+          shotType: '中景', cameraMovement: '固定', visualDescription: 'v', videoPrompt: 'p',
+          referencedAssetIds: [], referencedAssetNames: [], inputMode: 'firstlastframe', negativeConstraints: '',
+        },
+        {
+          shotId: 'sb2', shotIndex: 2, sceneIndex: 1, title: 'S2', durationSec: 8,
+          shotType: '特写', cameraMovement: '推', visualDescription: 'v2', videoPrompt: 'p2',
+          referencedAssetIds: [], referencedAssetNames: [], inputMode: 'image', negativeConstraints: '',
+        },
+      ],
+    }
+
+    const compat = analyzeStoryboardModelCompatibility(sb.shots, { min: 5, max: 10 }, {
+      supportsFirstFrame: false,
+      supportsFirstLastFrame: false,
+      durationOptions: [5, 10],
+    })
+    expect(compat).toEqual({
+      incompatibleDurationCount: 2,
+      incompatibleInputModeCount: 2,
+      totalIncompatibleShotCount: 2,
+    })
+
+    const adapted = adaptStoryboardArtifactToCapabilities(
+      sb,
+      { videoModelKey: 't2v-model', videoAspectRatio: '16:9' },
+      { min: 5, max: 10 },
+      { supportsFirstFrame: false, supportsFirstLastFrame: false, durationOptions: [5, 10] },
+    )
+    expect(adapted.aspectRatio).toBe('16:9')
+    expect(adapted.videoModelKey).toBe('t2v-model')
+    expect(adapted.supportsFirstLastFrame).toBe(false)
+    expect(adapted.totalDurationSec).toBe(20)
+    expect(adapted.shots.map((s) => ({ durationSec: s.durationSec, inputMode: s.inputMode }))).toEqual([
+      { durationSec: 10, inputMode: 'text' },
+      { durationSec: 10, inputMode: 'text' },
+    ])
+
+    const mergedOverrides = mergeVideoShotOverrides(
+      { s1: { durationSeconds: 6, prompt: '新词', inputMode: 'image' }, s2: { durationSeconds: 5 } },
+      { s1: { videoModelKey: 'kuaizi::kling-v2' } },
+      ['s1'],
+    )
+    expect(mergedOverrides).toEqual({
+      s1: { durationSeconds: 6, prompt: '新词', inputMode: 'image', videoModelKey: 'kuaizi::kling-v2' },
+    })
+
+    expect(attachBatchVideoStageParams(
+      { action: 'generate', forceRerun: true },
+      { stageParamsOverride: { videoModelKey: 'topenrouter::doubao-seedance-2-5', resolution: '720p' } },
+    )).toEqual({
+      action: 'generate',
+      forceRerun: true,
+      stageParamsOverride: { videoModelKey: 'topenrouter::doubao-seedance-2-5', resolution: '720p' },
+    })
   })
 })

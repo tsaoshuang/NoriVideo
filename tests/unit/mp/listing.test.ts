@@ -257,9 +257,21 @@ describe('saveListing', () => {
   })
 
   it('persists scheduled mode only when scheduleMode is at', async () => {
+    const futureIso = new Date(Date.now() + 86_400_000).toISOString()
     prismaMock.mpWork.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => workRow(data))
-    await saveListing('w1', { ...validInput, scheduleMode: 'at', scheduledAt: '2026-12-01T00:00:00.000Z' })
+    await saveListing('w1', { ...validInput, scheduleMode: 'at', scheduledAt: futureIso })
     const data = prismaMock.mpWork.create.mock.calls[0][0].data
-    expect(data.scheduledAt).toEqual(new Date('2026-12-01T00:00:00.000Z'))
+    expect(data.scheduledAt).toEqual(new Date(futureIso))
+  })
+
+  it('clears stale scheduledAt when updating an already-live work', async () => {
+    prismaMock.mpWork.findUnique.mockResolvedValue(workRow({
+      status: 'live',
+      firstLiveAt: new Date('2026-11-01T00:00:00.000Z'),
+      scheduledAt: new Date('2026-11-01T00:00:00.000Z'),
+    }))
+    prismaMock.mpWork.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => workRow({ ...data, status: 'live' }))
+    await saveListing('w1', { title: '雨夜·再版' })
+    expect(prismaMock.mpWork.update.mock.calls[0][0].data.scheduledAt).toBeNull()
   })
 })

@@ -179,7 +179,7 @@ export async function getDailyUsageSnapshotMap(
     ? [[account.id, account.workspaceOwnerId] as const] : []))
   const quotaWallets = Array.from(new Set([
     ...childOwners.values(),
-    ...accounts.filter((account) => account.role === 'admin').map((account) => account.id),
+    ...accounts.filter((account) => account.role === 'admin' || account.role === 'personal').map((account) => account.id),
   ]))
   if (quotaWallets.length > 0) {
     const owners = quotaWallets

@@ -8,6 +8,7 @@ const authMock = vi.hoisted(() => ({
 
 const prismaMock = vi.hoisted(() => ({
   frameosMaterial: { findFirst: vi.fn() },
+  project: { findFirst: vi.fn(async () => ({ id: 'project-1' })) },
   characterAppearance: { findFirst: vi.fn(), update: vi.fn() },
   novelPromotionLocation: { findFirst: vi.fn(), update: vi.fn() },
   locationImage: { update: vi.fn(), create: vi.fn() },
@@ -32,8 +33,11 @@ describe('POST /api/novel-promotion/[projectId]/import-asset-image', () => {
       session: { user: { id: 'workspace-1', actorId: 'asset-editor-1' } },
       project: { id: 'project-1' },
     })
+    prismaMock.project.findFirst.mockResolvedValue({ id: 'project-1' })
     prismaMock.frameosMaterial.findFirst.mockResolvedValue({
       id: 'material-1',
+      projectId: 'project-1',
+      personalOwnerId: null,
       title: '雨夜角色参考',
       storageKey: 'materials/reference-1.png',
       resultUrl: null,

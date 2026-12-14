@@ -1,3 +1,4 @@
+import { directoryCovers, snapshotUrl } from '@/lib/projects/cover-directory'
 import type { AuthSession } from '@/lib/api-auth'
 import { Prisma } from '@prisma/client'
 import { ApiError } from '@/lib/api-errors'
@@ -185,7 +186,9 @@ export async function listWorks(session: AuthSession, input: {
   ])
   const matchedTotal = searchedTotal ?? total
 
+  const covers = await directoryCovers(actor.workspaceOwnerId, rows)
   const works = rows.map((work) => {
+    const main = covers.get(`work:${work.id}`)
     const workMembership = work.members.find((member) => member.userId === actor.actorId)
     const canManage = canAccessWork(actor, 'workManage', work, workMembership)
     const canManageMembers = canAccessWork(actor, 'workMemberManage', work, workMembership)
@@ -217,6 +220,8 @@ export async function listWorks(session: AuthSession, input: {
     }
     return {
       id: work.id,
+      sharedCoverUrl: main ? snapshotUrl('work', work.id, main.version) : null,
+      sharedCoversEnabled: covers.has('available'),
       name: work.name,
       productLine: work.productLine,
       createdAt: work.createdAt,
@@ -231,13 +236,16 @@ export async function listWorks(session: AuthSession, input: {
       members: canManageMembers ? memberRows : [],
       projects: work.projects.map((project) => {
         const { members: projectMembers, ...projectData } = project
+        const coverSnapshot = covers.get(`project:${project.id}`)
         const canManageProject = canAccessProject(actor, 'projectManage', { ...project, work }, workMembership, projectMembers[0])
         const canMove = canAccessProject(actor, 'projectMove', { ...project, work }, workMembership, projectMembers[0])
         const canManageProjectMembers = canAccessProject(actor, 'projectMemberManage', { ...project, work }, workMembership, projectMembers[0])
         const canDeleteProject = actor.isManagement || project.createdById === actor.actorId
         return {
           ...projectData,
-          coverImageUrl: projectCoverImageUrl(project.coverImageKey),
+          coverImageUrl: projectCoverImageUrl(project.coverImageKey) || (coverSnapshot?.materialId ? snapshotUrl('project', project.id, coverSnapshot.version) : null),
+          autoCover: covers.has('available') && !project.coverImageKey,
+          coverPending: !project.coverImageKey && coverSnapshot?.kind === 'pending',
           canManage: canManageProject,
           canMove,
           canManageMembers: canManageProjectMembers,
@@ -387,9 +395,8 @@ export async function moveProjects(session: AuthSession, input: {
     where: { id: targetWorkId },
     select: { productLine: true },
   })
-  const sourceStory = projects.some((project) => project.work.productLine === 'story')
   const targetStory = targetWork?.productLine === 'story'
-  if (sourceStory !== targetStory) {
+  if (projects.some((project) => (project.work.productLine === 'story') !== targetStory)) {
     throw new ApiError('CONFLICT', { message: '普通作品与影游章节不能互相移动，以免改变项目类型或破坏剧情关联。' })
   }
 
@@ -437,9 +444,12 @@ export async function listMemberCandidates(session: AuthSession, input: {
     const { work } = await requireWorkMemberManager(session, input.workId)
     creatorId = work.createdById
   }
-    if (input.projectId) {
+  if (input.projectId) {
     const { project } = await requireProjectMemberManager(session, input.projectId)
     creatorId = project.createdById
+  }
+  if (!input.workId && !input.projectId && !actor.isManagement && !actor.projectLeader) {
+    throw new ApiError('FORBIDDEN', { message: '当前账号无权浏览工作区成员列表。' })
   }
   const keyword = typeof input.keyword === 'string' ? input.keyword.trim() : ''
   const page = normalizePage(input.page, 1)

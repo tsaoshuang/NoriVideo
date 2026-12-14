@@ -11,6 +11,7 @@ import { reconcileCanvasGenerationNodes } from '@/lib/canvas/generation-reconcil
 import { withCanonicalCanvasStudioDocumentSource } from '@/lib/canvas/studio-document-lifecycle'
 import { CANVAS_SUMMARY_VIEW } from '@/lib/canvas/graph-summary'
 import { canvasDetailSelect, readCanvasNodeSummariesWithMeta } from '@/lib/canvas/summary-db-reader'
+import { sortAndStripCreatedAt } from '@/lib/canvas/sort-rows'
 
 const MAX_ETAG_CACHE = 2_000
 const canvasEtagCache = new Map<string, string>()
@@ -53,11 +54,12 @@ function canvasFingerprint(
 }
 
 async function readFullNodesWithMeta(projectId: string, canvasId: string) {
-  const nodes = await prisma.canvasNode.findMany({
+  // Fetch without SQL ORDER BY and sort in memory so large JSON `data` rows never trigger MySQL 1038 filesort OOM.
+  const rawNodes = await prisma.canvasNode.findMany({
     where: { canvasId },
-    orderBy: { createdAt: 'asc' },
-    select: canvasDetailSelect,
+    select: { ...canvasDetailSelect, createdAt: true },
   })
+  const nodes = sortAndStripCreatedAt(rawNodes)
   const reconciled = await reconcileCanvasGenerationNodes({ projectId, canvasId, nodes })
   let maxUpdatedAtMs = 0
   let hasRunning = false
@@ -112,11 +114,10 @@ export const GET = apiHandler(async (
     }
   }
 
-  const [nodeResult, edges] = await Promise.all([
+  const [nodeResult, rawEdges] = await Promise.all([
     summary ? readCanvasNodeSummariesWithMeta(projectId, canvasId) : readFullNodesWithMeta(projectId, canvasId),
     prisma.canvasEdge.findMany({
       where: { canvasId },
-      orderBy: { createdAt: 'asc' },
       select: {
         id: true,
         canvasId: true,
@@ -125,9 +126,11 @@ export const GET = apiHandler(async (
         sourceHandle: true,
         targetHandle: true,
         role: true,
+        createdAt: true,
       },
     }),
   ])
+  const edges = sortAndStripCreatedAt(rawEdges)
   const nodes = nodeResult.nodes
   const body = JSON.stringify(summary ? { kind: CANVAS_SUMMARY_VIEW, canvas, nodes, edges } : { canvas, nodes, edges })
   const etag = `"${createHash('sha1').update(body).digest('hex')}"`

@@ -91,6 +91,7 @@ export const TASK_TYPE = {
   EXPORT_DELIVERY: 'export_delivery',
   STORY_RELEASE_BUILD: 'story_release_build',
   WORKFLOW_STAGE_RUN: 'workflow_stage_run',
+  WORKFLOW_EXPORT: 'workflow_export',
 } as const
 
 export type TaskType = (typeof TASK_TYPE)[keyof typeof TASK_TYPE]

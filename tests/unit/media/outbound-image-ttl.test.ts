@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const storageMock = vi.hoisted(() => ({
   generateUniqueKey: vi.fn(() => 'outbound-reference/fixed.png'),
+  getObjectBuffer: vi.fn(async () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
   getSignedObjectUrl: vi.fn(async (key: string, ttl: number) => `https://tos.example/${key}?ttl=${ttl}`),
   toFetchableUrl: vi.fn((value: string) => value),
   uploadObject: vi.fn(async (_buffer: Buffer, key: string) => key),

@@ -20,9 +20,10 @@ function clampScale(value: number) {
 
 const VIDEO_SHORTCUTS = 'Space 播放 · ← → 逐帧 · ↑ ↓ 关键帧 · K 标记 · ⌘/Ctrl ± 缩放 · Shift+Z 适应 · P 对照提示词 · Esc 关闭'
 
-export function CanvasMediaPreviewDialog({ node, readOnly = false, onCaptureFrame, onKeyframesChange, onPromptSave, onPromptRegenerate, onClose }: {
+export function CanvasMediaPreviewDialog({ node, readOnly = false, onSetCover, onCaptureFrame, onKeyframesChange, onPromptSave, onPromptRegenerate, onClose }: {
   node: CanvasFlowNode
   readOnly?: boolean
+  onSetCover?: (file: File, scope: 'work' | 'project') => Promise<void>
   onCaptureFrame?: (file: File, sourceNode: CanvasFlowNode) => Promise<void>
   onKeyframesChange?: (keyframes: CanvasVideoKeyframe[], sourceNode: CanvasFlowNode) => void
   onPromptSave?: (prompt: string, sourceNode: CanvasFlowNode) => void
@@ -76,7 +77,7 @@ export function CanvasMediaPreviewDialog({ node, readOnly = false, onCaptureFram
   const persistKeyframes = !readOnly && onKeyframesChange
 
   return (
-    <div className={`nori-canvas-media-preview nori-force-dark${type === 'video' ? ' is-video-preview' : ''}`} role="dialog" aria-modal="true" aria-label={`${node.data.title || '素材'}预览`} onPointerDown={(event) => event.stopPropagation()}>
+    <div className={`nori-canvas-media-preview fos-viewport-theme${type === 'video' ? ' is-video-preview' : ''}`} role="dialog" aria-modal="true" aria-label={`${node.data.title || '素材'}预览`} onPointerDown={(event) => event.stopPropagation()}>
       <header>
         <div><Clapperboard /><span><strong>{node.data.title || '素材预览'}</strong><small>{type === 'video' ? '视频审阅 · 时间线与关键帧' : type === 'audio' ? '音频预览' : '图片预览'}</small></span></div>
         <div>
@@ -108,6 +109,7 @@ export function CanvasMediaPreviewDialog({ node, readOnly = false, onCaptureFram
           fpsHint={generation?.parameters?.fps}
           keyframes={node.data.videoKeyframes}
           onKeyframesChange={persistKeyframes ? (keyframes) => onKeyframesChange(keyframes, node) : undefined}
+          onSetCover={readOnly ? undefined : onSetCover}
           onCaptureFrame={onCaptureFrame && !readOnly ? (file) => onCaptureFrame(file, node) : undefined}
           nodeId={node.id}
           version={resolveVideoVersionPrompt(node.data)}

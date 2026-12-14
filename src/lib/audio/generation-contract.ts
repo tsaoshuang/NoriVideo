@@ -67,14 +67,30 @@ export function audioDurationBounds(capabilities: AudioCapabilities | null | und
  * created. Music/SFX durations must be explicitly declared by the exact model;
  * a missing capability never silently falls back to an invented provider value.
  */
+export const TTS_MAX_PROMPT_CHARS = 5_000
+
+export function estimateTtsMaxSeconds(prompt: string): number {
+  const len = prompt.trim().length
+  return Math.max(5, Math.ceil(len / 3))
+}
+
+export function estimateAudioSecondsFromBytes(byteLength: number, contentType?: string | null): number {
+  if (!Number.isFinite(byteLength) || byteLength <= 0) return 5
+  const mime = (contentType || '').toLowerCase()
+  // Conservative low-bitrate denominator so ffprobe failures never under-bill:
+  // WAV (16kHz 16-bit mono = 32KB/s), compressed MP3/M4A/OGG (~16KB/s)
+  const bytesPerSecond = mime.includes('wav') || mime.includes('pcm') ? 32_000 : 16_000
+  return Math.max(5, Math.ceil(byteLength / bytesPerSecond))
+}
+
 export function normalizeAudioGenerationRequest(input: {
   modelKey: string
   prompt: unknown
   options: AudioGenerationOptionsInput
   capabilities?: AudioCapabilities | null
 }): AudioGenerationRequest {
-  const prompt = compact(input.prompt, 30_000)
-  if (!prompt) throw new Error('音频生成提示词不能为空。')
+  const rawPrompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
+  if (!rawPrompt) throw new Error('音频生成提示词不能为空。')
 
   const capabilities = input.capabilities === undefined
     ? audioCapabilitiesForModel(input.modelKey)
@@ -88,6 +104,11 @@ export function normalizeAudioGenerationRequest(input: {
   if (!modes.includes(mode)) {
     throw new Error(`当前音频模型不支持“${mode}”模式。`)
   }
+
+  if (mode === 'tts' && rawPrompt.length > TTS_MAX_PROMPT_CHARS) {
+    throw new Error(`配音文本过长，单次最多支持 ${TTS_MAX_PROMPT_CHARS} 个字符。`)
+  }
+  const prompt = compact(rawPrompt, mode === 'tts' ? TTS_MAX_PROMPT_CHARS : 30_000)
 
   const voice = compact(input.options.voice, 240) || null
   const genre = compact(input.options.genre, 240) || null

@@ -15,7 +15,11 @@ const loggingMock = vi.hoisted(() => ({
 const storageMock = vi.hoisted(() => ({
   getSignedObjectUrl: vi.fn(async (key: string, ttl: number) => `https://signed.example/${key}?expires=${ttl}`),
   getObjectBuffer: vi.fn(async () => Buffer.from([0xff, 0xd8, 0xff, 0xd9])),
-  getStorageType: () => 'tos',
+  getStorageType: vi.fn(() => 'tos'),
+}))
+
+const accessGuardMock = vi.hoisted(() => ({
+  assertAuthorizedStorageKeyForSession: vi.fn(async (key: string) => key),
 }))
 
 vi.mock('@/lib/api-auth', () => {
@@ -28,13 +32,22 @@ vi.mock('@/lib/api-auth', () => {
     isErrorResponse: (value: unknown) => value instanceof Response,
     requireUserAuth: async () => {
       if (!authState.authenticated) return unauthorized()
-      return { session: { user: { id: 'user-1' } } }
+      return { session: { user: { id: 'user-1', role: 'personal' } } }
+    },
+    requireAdminAuth: async () => {
+      if (!authState.authenticated) return unauthorized()
+      return { session: { user: { id: 'admin-1', role: 'super_admin' } } }
+    },
+    requireSuperAdminAuth: async () => {
+      if (!authState.authenticated) return unauthorized()
+      return { session: { user: { id: 'admin-1', role: 'super_admin' } } }
     },
   }
 })
 
 vi.mock('@/lib/logging/file-writer', () => loggingMock)
 vi.mock('@/lib/storage', () => storageMock)
+vi.mock('@/lib/storage/access-guard', () => accessGuardMock)
 
 describe('api contract - infra routes (behavior)', () => {
   const routes = ROUTE_CATALOG.filter((entry) => entry.contractGroup === 'infra-routes')
@@ -47,6 +60,7 @@ describe('api contract - infra routes (behavior)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     authState.authenticated = false
+    storageMock.getStorageType.mockReturnValue('tos')
     vi.resetModules()
   })
 
@@ -112,6 +126,7 @@ describe('api contract - infra routes (behavior)', () => {
   })
 
   it('GET /api/cos/image redirects to signed storage route with normalized query', async () => {
+    authState.authenticated = true
     const mod = await import('@/app/api/cos/image/route')
     const req = buildMockRequest({
       path: '/api/cos/image?key=folder/a.png&expires=7200',
@@ -124,8 +139,15 @@ describe('api contract - infra routes (behavior)', () => {
     expect(res.headers.get('location')).toBe('http://localhost:3000/api/storage/sign?key=folder%2Fa.png&expires=7200')
   })
 
-  it('GET /api/storage/sign redirects to signed object url with default ttl', async () => {
+  it('GET /api/storage/sign rejects unauthenticated requests and redirects when authorized', async () => {
     const mod = await import('@/app/api/storage/sign/route')
+    const unauthReq = buildMockRequest({
+      path: '/api/storage/sign?key=folder/a.png',
+      method: 'GET',
+    })
+    expect((await mod.GET(unauthReq, { params: Promise.resolve({}) })).status).toBe(401)
+
+    authState.authenticated = true
     const req = buildMockRequest({
       path: '/api/storage/sign?key=folder/a.png',
       method: 'GET',
@@ -142,6 +164,7 @@ describe('api contract - infra routes (behavior)', () => {
   })
 
   it('GET /api/storage/sign serves same-origin image bytes for WebGL textures', async () => {
+    authState.authenticated = true
     const mod = await import('@/app/api/storage/sign/route')
     const req = buildMockRequest({
       path: '/api/storage/sign?key=images/panorama.jpg&inline=1',
@@ -188,6 +211,8 @@ describe('api contract - infra routes (behavior)', () => {
   })
 
   it('GET /api/files/[...path] rejects path traversal attempts', async () => {
+    authState.authenticated = true
+    storageMock.getStorageType.mockReturnValue('local')
     await prepareUploadDir()
     const mod = await import('@/app/api/files/[...path]/route')
     const req = buildMockRequest({
@@ -198,13 +223,16 @@ describe('api contract - infra routes (behavior)', () => {
     const res = await mod.GET(req, {
       params: Promise.resolve({ path: ['..', 'secret.txt'] }),
     })
-    const json = await res.json() as { error: string }
+    const json = await res.json() as { error: { code?: string; message?: string } }
 
     expect(res.status).toBe(403)
-    expect(json.error).toBe('Access denied')
+    expect(json.error.code).toBe('FORBIDDEN')
+    expect(json.error.message).toBe('Access denied')
   })
 
   it('GET /api/files/[...path] returns 404 when the file is missing', async () => {
+    authState.authenticated = true
+    storageMock.getStorageType.mockReturnValue('local')
     await prepareUploadDir()
     const mod = await import('@/app/api/files/[...path]/route')
     const req = buildMockRequest({
@@ -215,13 +243,16 @@ describe('api contract - infra routes (behavior)', () => {
     const res = await mod.GET(req, {
       params: Promise.resolve({ path: ['missing.txt'] }),
     })
-    const json = await res.json() as { error: string }
+    const json = await res.json() as { error: { code?: string; message?: string } }
 
     expect(res.status).toBe(404)
-    expect(json.error).toBe('File not found')
+    expect(json.error.code).toBe('NOT_FOUND')
+    expect(json.error.message).toBe('File not found')
   })
 
   it('GET /api/files/[...path] serves local files from the configured upload dir', async () => {
+    authState.authenticated = true
+    storageMock.getStorageType.mockReturnValue('local')
     await prepareUploadDir()
     const nestedDir = path.join(tempState.uploadDirAbs, 'folder')
     await fs.mkdir(nestedDir, { recursive: true })
@@ -241,6 +272,6 @@ describe('api contract - infra routes (behavior)', () => {
     expect(res.status).toBe(200)
     expect(text).toBe('hello local file')
     expect(res.headers.get('content-type')).toBe('text/plain')
-    expect(res.headers.get('cache-control')).toBe('public, max-age=31536000')
+    expect(res.headers.get('cache-control')).toBe('private, max-age=86400')
   })
 })

@@ -1,6 +1,7 @@
 import { UnrecoverableError, type Job } from 'bullmq'
 import { prisma } from '@/lib/prisma'
 import { createScopedLogger } from '@/lib/logging/core'
+import { withLogContext } from '@/lib/logging/context'
 import type { LLMStreamChunk } from '@/lib/llm-observe/types'
 import { TaskTerminatedError } from '@/lib/task/errors'
 import { promptContextStorage } from '@/lib/prompt-i18n/prompt-context'
@@ -15,7 +16,7 @@ import {
   updateTaskBillingInfo,
 } from '@/lib/task/service'
 import { publishTaskEvent, publishTaskStreamEvent } from '@/lib/task/publisher'
-import { TASK_EVENT_TYPE, TASK_SSE_EVENT_TYPE, TASK_TYPE, type SSEEvent, type TaskBillingInfo, type TaskJobData } from '@/lib/task/types'
+import { TASK_EVENT_TYPE, TASK_SSE_EVENT_TYPE, TASK_STATUS, TASK_TYPE, type SSEEvent, type TaskBillingInfo, type TaskJobData } from '@/lib/task/types'
 import { buildTaskProgressMessage, getTaskStageLabel } from '@/lib/task/progress-message'
 import { normalizeAnyError } from '@/lib/errors/normalize'
 import { rollbackTaskBilling, settleTaskBilling } from '@/lib/billing'
@@ -29,7 +30,7 @@ import { recordServiceUsage } from '@/lib/platform-services/usage'
 import { parseModelKeyStrict } from '@/lib/model-config-contract'
 import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
 import { resolveExecutedModelKeyFromExternalId } from '@/lib/async-poll'
-import { withTaskQuotaContext } from '@/lib/account/request-context'
+import * as requestContext from '@/lib/account/request-context'
 
 function toObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
@@ -360,8 +361,40 @@ async function resolveProjectNameForLogging(projectId: string): Promise<void> {
   }
 }
 
+function readOptionalResolveTaskActorId(): typeof requestContext.resolveTaskActorId | undefined {
+  try {
+    const candidate = (requestContext as unknown as Record<string, unknown>).resolveTaskActorId
+    return typeof candidate === 'function' ? (candidate as typeof requestContext.resolveTaskActorId) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function resolveTaskBillingActorId(data: TaskJobData): string {
+  const resolveActorId = readOptionalResolveTaskActorId()
+  if (resolveActorId) {
+    return resolveActorId(data.userId, data.payload)
+  }
+  const payloadObj = toObject(data.payload)
+  const metaObj = toObject(payloadObj.meta)
+  return (
+    readStringField(metaObj, 'quotaUserId')
+    || readStringField(payloadObj, 'actorId')
+    || readStringField(payloadObj, 'personalOwnerId')
+    || data.userId
+  )
+}
+
 export async function withTaskLifecycle(job: Job<TaskJobData>, handler: (job: Job<TaskJobData>) => Promise<Record<string, unknown> | void>) {
-  return await withTaskQuotaContext(job.data.userId, job.data.payload, () => runTaskLifecycle(job, handler))
+  const actorId = resolveTaskBillingActorId(job.data)
+  return await withLogContext(
+    {
+      taskId: job.data.taskId,
+      projectId: job.data.projectId,
+      userId: actorId,
+    },
+    () => requestContext.withTaskQuotaContext(job.data.userId, job.data.payload, () => runTaskLifecycle(job, handler)),
+  )
 }
 
 async function runTaskLifecycle(job: Job<TaskJobData>, handler: (job: Job<TaskJobData>) => Promise<Record<string, unknown> | void>) {
@@ -374,8 +407,20 @@ async function runTaskLifecycle(job: Job<TaskJobData>, handler: (job: Job<TaskJo
   // Register project name for per-project log file routing
   void resolveProjectNameForLogging(data.projectId)
 
+  let heartbeatInFlight = false
   const heartbeatTimer = setInterval(() => {
+    if (heartbeatInFlight) return
+    heartbeatInFlight = true
     void touchTaskHeartbeat(taskId)
+      .catch((error: unknown) => {
+        logger.warn({
+          action: 'worker.heartbeat.failed',
+          message: error instanceof Error ? error.message : 'task heartbeat failed',
+        })
+      })
+      .finally(() => {
+        heartbeatInFlight = false
+      })
   }, 10_000)
 
   try {
@@ -392,19 +437,23 @@ async function runTaskLifecycle(job: Job<TaskJobData>, handler: (job: Job<TaskJo
     })
     const markedProcessing = await tryMarkTaskProcessing(taskId)
     if (!markedProcessing) {
-      const rollbackResult = await rollbackTaskBillingForTask({
-        taskId,
-        billingInfo,
-      })
-      if (rollbackResult.billingInfo) {
-        billingInfo = rollbackResult.billingInfo
-      }
-      if (rollbackResult.attempted && !rollbackResult.rolledBack) {
-        logger.error({
-          action: 'worker.skip.terminated.rollback_failed',
-          message: 'task is terminal and billing rollback failed',
-          errorCode: 'BILLING_COMPENSATION_FAILED',
+      const currentTask = typeof prisma.task?.findUnique === 'function'
+        ? await prisma.task.findUnique({ where: { id: taskId }, select: { status: true } }).catch(() => null)
+        : null
+      if (currentTask?.status !== TASK_STATUS.COMPLETED) {
+        const rollbackResult = await rollbackTaskBillingForTask({
+          taskId,
         })
+        if (rollbackResult.billingInfo) {
+          billingInfo = rollbackResult.billingInfo
+        }
+        if (rollbackResult.attempted && !rollbackResult.rolledBack) {
+          logger.error({
+            action: 'worker.skip.terminated.rollback_failed',
+            message: 'task is terminal and billing rollback failed',
+            errorCode: 'BILLING_COMPENSATION_FAILED',
+          })
+        }
       }
       logger.info({
         action: 'worker.skip.terminated',
@@ -466,68 +515,138 @@ async function runTaskLifecycle(job: Job<TaskJobData>, handler: (job: Job<TaskJo
         () => handler(job),
       )
     })
-    if (billingInfo?.billable) {
-      billingInfo = (await settleTaskBilling({
-        id: taskId,
-        projectId: data.projectId,
-        userId: data.userId,
-        billingInfo,
-      }, {
-        result: (result || undefined) as Record<string, unknown> | void,
-        textUsage,
-      })) as TaskBillingInfo
-      await updateTaskBillingInfo(taskId, billingInfo)
-    }
+    // Atomically claim COMPLETED before settling billing so a concurrent
+    // cancelTask/reconcile/dismiss cannot race and leave a CANCELED/FAILED task charged.
     const markedCompleted = await tryMarkTaskCompleted(taskId, result || null)
     if (!markedCompleted) {
       logger.info({
         action: 'worker.skip.completed',
-        message: 'task already terminal, skip completed event',
+        message: 'task already terminal, skip billing settlement and completed event',
         durationMs: Date.now() - startedAt,
       })
       return
     }
-    const actualVideoTokens = Number(toObject(result).actualVideoTokens)
-    if (billingInfo?.billable && (billingInfo.apiType === 'video' || billingInfo.apiType === 'voice')) {
-      // 记账必须钉住提交时实际执行的服务商：任务运行期间管理员可能切换视频路由
-      const pinnedExternalId = (await prisma.task.findUnique({ where: { id: taskId }, select: { externalId: true } }))?.externalId ?? null
-      const pinnedModel = resolveExecutedModelKeyFromExternalId(pinnedExternalId)
-      const runtimeModel = pinnedModel || resolveRuntimeModelKey(billingInfo.model) || billingInfo.model
-      const parsedModel = parseModelKeyStrict(runtimeModel)
-      if (billingInfo.apiType === 'video') {
-        const durationSeconds = firstPositiveNumber([completedVideoDurationSeconds(data, result), billingInfo.metadata?.duration])
-        const tokenCount = Number.isFinite(actualVideoTokens) && actualVideoTokens > 0
-          ? Math.floor(actualVideoTokens)
-          : 0
-        await recordServiceUsage({
-          provider: parsedModel?.provider || 'unknown',
-          modelKey: parsedModel?.modelKey || runtimeModel,
-          serviceType: 'video',
-          operation: `${data.type}:${billingInfo.metadata?.containsVideoInput === true ? 'video-input' : 'no-video-input'}`,
-          userId: data.userId,
+    if (billingInfo?.billable) {
+      try {
+        billingInfo = (await settleTaskBilling({
+          id: taskId,
           projectId: data.projectId,
-          outputTokens: tokenCount,
-          units: durationSeconds,
-          metadata: {
-            ...billingInfo.metadata,
-            duration: durationSeconds || billingInfo.metadata?.duration,
-            ...(typeof toObject(result).resolution === 'string' ? { resolution: toObject(result).resolution } : {}),
-            ...(typeof toObject(result).generateAudio === 'boolean' ? { generateAudio: toObject(result).generateAudio } : {}),
+          episodeId: data.episodeId || null,
+          userId: data.userId,
+          billingInfo,
+        }, {
+          result: (result || undefined) as Record<string, unknown> | void,
+          textUsage,
+          deferRollbackOnConfirmFailure: true,
+        })) as TaskBillingInfo
+        await updateTaskBillingInfo(taskId, billingInfo)
+      } catch (settleErr) {
+        logger.error({
+          action: 'worker.billing.settle_after_complete_failed',
+          message: settleErr instanceof Error ? settleErr.message : String(settleErr),
+          durationMs: Date.now() - startedAt,
+          details: {
+            taskId,
+            freezeId: billingInfo.billable ? (billingInfo.freezeId ?? null) : null,
           },
-          latencyMs: Date.now() - startedAt,
         })
-      } else {
-        await recordServiceUsage({
-          provider: parsedModel?.provider || 'unknown',
-          modelKey: parsedModel?.modelKey || runtimeModel,
-          serviceType: 'audio',
-          operation: data.type,
-          userId: data.userId,
-          projectId: data.projectId,
-          units: completedVoiceDurationSeconds(data, result, billingInfo.quantity),
-          latencyMs: Date.now() - startedAt,
-        })
+        // BILL-010: Persist settle failure status on billingInfo instead of leaving it silently stuck as 'frozen'
+        if (billingInfo?.billable) {
+          billingInfo = {
+            ...billingInfo,
+            status: 'failed',
+            metadata: {
+              ...(billingInfo.metadata || {}),
+              settleError: settleErr instanceof Error ? settleErr.message : String(settleErr),
+              settleFailedAt: new Date().toISOString(),
+              ...(result && typeof result === 'object' ? { pendingSettleResult: result } : {}),
+              ...(Array.isArray(textUsage) && textUsage.length > 0 ? { pendingSettleTextUsage: textUsage } : {}),
+            },
+          }
+          await updateTaskBillingInfo(taskId, billingInfo).catch(() => undefined)
+        }
       }
+    }
+    try {
+      const resultObj = toObject(result)
+      const actualVideoTokens = Number(resultObj.actualVideoTokens)
+      if (
+        resultObj.skippedBilling !== true
+        && billingInfo?.billable
+        && (billingInfo.apiType === 'video' || billingInfo.apiType === 'voice')
+      ) {
+        // 记账必须钉住提交时实际执行的服务商：任务运行期间管理员可能切换视频路由
+        const pinnedExternalId = (await prisma.task.findUnique({ where: { id: taskId }, select: { externalId: true } }))?.externalId ?? null
+        const pinnedModel = resolveExecutedModelKeyFromExternalId(pinnedExternalId)
+        const runtimeModel = pinnedModel || resolveRuntimeModelKey(billingInfo.model) || billingInfo.model
+        const parsedModel = parseModelKeyStrict(runtimeModel)
+        if (billingInfo.apiType === 'video') {
+          const durationSeconds = firstPositiveNumber([completedVideoDurationSeconds(data, result), billingInfo.metadata?.duration])
+          const tokenCount = Number.isFinite(actualVideoTokens) && actualVideoTokens > 0
+            ? Math.floor(actualVideoTokens)
+            : 0
+          const rawInputVideoSeconds = typeof resultObj.inputVideoSeconds === 'number' && Number.isFinite(resultObj.inputVideoSeconds) && resultObj.inputVideoSeconds >= 0
+            ? resultObj.inputVideoSeconds
+            : undefined
+          const payloadObj = toObject(data.payload)
+          const isBatchWorkflowVideo = data.type === TASK_TYPE.TOOLBOX_VIDEO && (
+            billingInfo.metadata?.billingOrigin === 'batch-workflow'
+            || billingInfo.metadata?.workflowSource === 'batch_workflow'
+            || payloadObj.billingOrigin === 'batch-workflow'
+            || payloadObj.workflowSource === 'batch_workflow'
+            || typeof payloadObj.batchRunId === 'string'
+          )
+          const videoOperationPrefix = isBatchWorkflowVideo ? 'workflow_video' : data.type
+          const billingActorId = resolveTaskBillingActorId(data)
+          await recordServiceUsage({
+            provider: parsedModel?.provider || 'unknown',
+            modelKey: parsedModel?.modelKey || runtimeModel,
+            serviceType: 'video',
+            operation: `${videoOperationPrefix}:${billingInfo.metadata?.containsVideoInput === true ? 'video-input' : 'no-video-input'}`,
+            userId: billingActorId,
+            projectId: data.projectId,
+            outputTokens: tokenCount,
+            units: durationSeconds,
+            metadata: {
+              ...(billingInfo.model && billingInfo.model !== (parsedModel?.modelKey || runtimeModel)
+                ? { businessModelKey: billingInfo.model }
+                : {}),
+              ...billingInfo.metadata,
+              ...(isBatchWorkflowVideo ? { billingOrigin: 'batch-workflow', workflowSource: 'batch_workflow' } : {}),
+              taskId,
+              duration: durationSeconds || billingInfo.metadata?.duration,
+              ...(rawInputVideoSeconds !== undefined ? { inputVideoSeconds: rawInputVideoSeconds } : {}),
+              ...(typeof resultObj.resolution === 'string' ? { resolution: resultObj.resolution } : {}),
+              ...(typeof resultObj.generateAudio === 'boolean' ? { generateAudio: resultObj.generateAudio } : {}),
+            },
+            latencyMs: Date.now() - startedAt,
+          })
+        } else {
+          await recordServiceUsage({
+            provider: parsedModel?.provider || 'unknown',
+            modelKey: parsedModel?.modelKey || runtimeModel,
+            serviceType: 'audio',
+            operation: data.type,
+            userId: resolveTaskBillingActorId(data),
+            projectId: data.projectId,
+            units: completedVoiceDurationSeconds(data, result, billingInfo.quantity),
+            metadata: {
+              ...(billingInfo.model && billingInfo.model !== (parsedModel?.modelKey || runtimeModel)
+                ? { businessModelKey: billingInfo.model }
+                : {}),
+              ...(billingInfo.metadata || {}),
+              taskId,
+            },
+            latencyMs: Date.now() - startedAt,
+          })
+        }
+      }
+    } catch (usageError) {
+      logger.warn({
+        action: 'worker.completed.usage_record_failed',
+        message: 'failed to record service usage after task completion',
+        error: usageError instanceof Error ? usageError.message : String(usageError),
+      })
     }
     logger.info({
       action: 'worker.completed',
@@ -542,24 +661,32 @@ async function runTaskLifecycle(job: Job<TaskJobData>, handler: (job: Job<TaskJo
         requestId: data.trace?.requestId || null,
       },
     })
-    await publishLifecycleEvent({
-      taskId,
-      projectId: data.projectId,
-      userId: data.userId,
-      type: TASK_EVENT_TYPE.COMPLETED,
-      taskType: data.type,
-      targetType: data.targetType,
-      targetId: data.targetId,
-      episodeId: data.episodeId || null,
-      payload: {
-        ...completedPayload,
-        message: buildTaskProgressMessage({
-          eventType: TASK_EVENT_TYPE.COMPLETED,
-          taskType: data.type,
-          payload: completedPayload,
-        }),
-      },
-    })
+    try {
+      await publishLifecycleEvent({
+        taskId,
+        projectId: data.projectId,
+        userId: data.userId,
+        type: TASK_EVENT_TYPE.COMPLETED,
+        taskType: data.type,
+        targetType: data.targetType,
+        targetId: data.targetId,
+        episodeId: data.episodeId || null,
+        payload: {
+          ...completedPayload,
+          message: buildTaskProgressMessage({
+            eventType: TASK_EVENT_TYPE.COMPLETED,
+            taskType: data.type,
+            payload: completedPayload,
+          }),
+        },
+      })
+    } catch (publishError) {
+      logger.warn({
+        action: 'worker.completed.publish_failed',
+        message: 'failed to publish completed lifecycle event after task completion',
+        error: publishError instanceof Error ? publishError.message : String(publishError),
+      })
+    }
   } catch (error: unknown) {
     if (error instanceof TaskTerminatedError) {
       if (billingInfo?.billable) {
@@ -684,16 +811,18 @@ async function runTaskLifecycle(job: Job<TaskJobData>, handler: (job: Job<TaskJo
         })
       }
 
+      if (typeof prisma.task?.updateMany === 'function') {
+        await prisma.task.updateMany({
+          where: { id: taskId, status: TASK_STATUS.PROCESSING },
+          data: {
+            heartbeatAt: new Date(Date.now() + Math.max(0, retryDecision.nextBackoffMs || 0)),
+          },
+        }).catch(() => {})
+      }
+
       throw (error instanceof Error ? error : new Error(normalizedError.message || 'Task failed'))
     }
 
-    if (billingInfo?.billable) {
-      billingInfo = (await rollbackTaskBilling({
-        id: taskId,
-        billingInfo,
-      })) as TaskBillingInfo
-      await updateTaskBillingInfo(taskId, billingInfo)
-    }
     const markedFailed = await tryMarkTaskFailed(taskId, normalizedError.code, normalizedError.message)
     if (!markedFailed) {
       logger.info({
@@ -702,6 +831,13 @@ async function runTaskLifecycle(job: Job<TaskJobData>, handler: (job: Job<TaskJo
         durationMs: Date.now() - startedAt,
       })
       throw new UnrecoverableError('task already terminal')
+    }
+    if (billingInfo?.billable) {
+      billingInfo = (await rollbackTaskBilling({
+        id: taskId,
+        billingInfo,
+      })) as TaskBillingInfo
+      await updateTaskBillingInfo(taskId, billingInfo)
     }
     const failedPayload = withFlowFields(data, {
       error: normalizedError,

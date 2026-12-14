@@ -71,8 +71,8 @@ export async function requireDyUser(req: NextRequest): Promise<DyAuth> {
   if (!user) throw new MpApiError('MP_UNAUTHORIZED')
   if (user.tokenVersion !== payload.ver) throw new MpApiError('MP_UNAUTHORIZED')
   if (user.status === 'banned') throw new MpApiError('MP_USER_BANNED')
-  // merged 的旧 token 一律失效，客户端会重新登录（N5）。
-  if (user.status === 'merged') throw new MpApiError('MP_UNAUTHORIZED')
+  // ADM-035: Strictly whitelist active users so merged/revoked accounts cannot pass auth.
+  if (user.status !== 'active') throw new MpApiError('MP_UNAUTHORIZED')
   void touchLastSeen(user.id)
   return { user, payload }
 }

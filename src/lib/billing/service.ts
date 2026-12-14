@@ -2,12 +2,21 @@ import { createHash, randomUUID } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { logError as _ulogError } from '@/lib/logging/core'
 import { getLogContext } from '@/lib/logging/context'
+import { getAccountActorContext } from '@/lib/account/request-context'
+import { getServiceLlmConfig } from '@/lib/service-config'
 import { prisma } from '@/lib/prisma'
 import { parseModelKeyStrict } from '@/lib/model-config-contract'
 import {
+  applyMembershipDiscount,
   calcImage,
   calcLipSync,
   calcText,
+  calcUpstreamImage,
+  calcUpstreamText,
+  calcUpstreamVideo,
+  calcUpstreamVideoByDuration,
+  calcUpstreamVideoByTokens,
+  calcUpstreamVoice,
   calcVideo,
   calcVideoByTokens,
   calcVideoByDuration,
@@ -16,6 +25,18 @@ import {
   calcVoiceDesign,
   type ModelCustomPricing,
 } from './cost'
+import { extractPricingSnapshot, type PricingSnapshot, type PricingSnapshotUpstreamOverride } from '@/lib/model-pricing/snapshot'
+import {
+  findCatalogRouteEntry,
+  resolveNoriModelDisplayName,
+  resolveNoriRetailMultiplier,
+  resolveRuntimeModelKey,
+  resolveTeamTargetBusinessKey,
+} from '@/lib/nori-model-catalog'
+import { parseTeamModelKey } from '@/lib/platform-services/team-model-mappings-contract'
+import { readTeamModelMappingsStore } from '@/lib/platform-services/team-model-mappings-store'
+import { getProviderOfficialDiscountRate } from '@/lib/model-pricing/official-video-base'
+import { readOpenLuxLiveModelPrice } from '@/lib/providers/openlux/pricing-sync'
 import {
   confirmChargeWithRecord,
   freezeBalance,
@@ -48,6 +69,7 @@ type CostInput = {
   quotedCost?: number
   maxCost?: number
   customPricing?: ModelCustomPricing | null
+  discountRate?: number
 }
 
 type SyncBillingParams<T> = {
@@ -68,7 +90,184 @@ type SyncBillingParams<T> = {
 type ResolvedActual = {
   actualCost: number
   actualQuantity: number
+  upstreamCost?: number
   metadata?: Record<string, unknown>
+}
+
+function captureUpstreamOverride(runtimeModelKey: string): PricingSnapshotUpstreamOverride | undefined {
+  const parsed = parseModelKeyStrict(runtimeModelKey)
+  if (!parsed) return undefined
+  if (parsed.provider === 'openlux') {
+    const live = readOpenLuxLiveModelPrice(parsed.modelId)
+    if (live && !live.delisted && live.available !== false) {
+      const override: PricingSnapshotUpstreamOverride = {}
+      if (live.modality === 'image' && typeof live.flatCny === 'number' && live.flatCny > 0) {
+        override.flatCny = live.flatCny
+      } else if (live.quotaType === 0) {
+        if (typeof live.inputPerMillionCny === 'number' && live.inputPerMillionCny > 0) {
+          override.inputPerMillionCny = live.inputPerMillionCny
+        }
+        if (typeof live.outputPerMillionCny === 'number' && live.outputPerMillionCny > 0) {
+          override.outputPerMillionCny = live.outputPerMillionCny
+        }
+      } else if (typeof live.flatCny === 'number' && live.flatCny > 0) {
+        override.flatCny = live.flatCny
+      }
+      if (Object.keys(override).length > 0) return override
+    }
+    return undefined
+  }
+  const discountRate = getProviderOfficialDiscountRate(parsed.provider)
+  if (discountRate !== null) {
+    return { officialDiscountRate: discountRate }
+  }
+  return undefined
+}
+
+function resolveTeamAliasSnapshotDisplayName(
+  teamModelKey: string,
+  managerViewer?: { workspaceOwnerId?: string | null },
+): string | undefined {
+  const parsed = parseTeamModelKey(teamModelKey)
+  if (!parsed) return undefined
+  const store = readTeamModelMappingsStore()
+  const actorCtx = getAccountActorContext()
+  const ownerId = (managerViewer?.workspaceOwnerId || actorCtx?.workspaceOwnerId || '').trim()
+  const subaccountId = (actorCtx?.actorId || '').trim()
+  const candidates = ownerId && store.workspaces[ownerId]
+    ? [store.workspaces[ownerId]]
+    : Object.values(store.workspaces)
+  for (const mapping of candidates) {
+    const entry = mapping?.entries?.find((item) => item.aliasId === parsed.aliasId)
+    if (!entry) continue
+    const overrideName = subaccountId && mapping === store.workspaces[ownerId]
+      ? mapping.subaccountOverrides?.[subaccountId]?.[parsed.aliasId]?.displayName?.trim()
+      : undefined
+    const label = overrideName || entry.displayName?.trim()
+    if (label) return label
+  }
+  return undefined
+}
+
+function capturePricingSnapshot(
+  model: string,
+  existingMetadata?: Record<string, unknown>,
+): PricingSnapshot | null {
+  const existing = extractPricingSnapshot(existingMetadata)
+  if (existing) return existing
+  const trimmed = (model || '').trim()
+  if (!trimmed) return null
+  const teamTarget = resolveTeamTargetBusinessKey(trimmed)
+  const businessModelKey = teamTarget ? teamTarget.targetModelKey : trimmed
+  const viewer = teamTarget ? teamTarget.managerViewer : undefined
+  const teamDisplayName = teamTarget ? resolveTeamAliasSnapshotDisplayName(trimmed, viewer) : undefined
+  const parsedBusiness = parseModelKeyStrict(businessModelKey)
+  if (parsedBusiness?.provider !== 'nori') {
+    // BILL-036 defense-in-depth: if a real retail request passes a raw upstream provider::modelId,
+    // reverse-map it to its enabled nori:: catalog route so retailMultiplier / fixedRetailPrice apply.
+    const actorCtx = getAccountActorContext()
+    if (!actorCtx?.workspaceOwnerId) return null
+    const llm = getServiceLlmConfig()
+    const matchedRoute = llm?.catalogRoutes?.find(
+      (entry) => entry.enabled !== false && entry.targetModelKey === businessModelKey,
+    )
+    if (!matchedRoute?.key) return null
+    const pricingMode = matchedRoute.pricingMode || 'multiplier'
+    const retailMultiplier = resolveNoriRetailMultiplier(matchedRoute.key)
+    const fixedRetailPrice = pricingMode === 'fixed' ? matchedRoute.fixedRetailPrice : undefined
+    const upstreamUnitOverride = captureUpstreamOverride(businessModelKey)
+    const resolvedDisplayName = teamDisplayName || matchedRoute.displayName
+    return {
+      businessModelKey: matchedRoute.key,
+      runtimeModelKey: businessModelKey,
+      ...(resolvedDisplayName ? { displayName: resolvedDisplayName } : {}),
+      pricingMode,
+      retailMultiplier,
+      ...(fixedRetailPrice ? { fixedRetailPrice } : {}),
+      ...(upstreamUnitOverride ? { upstreamUnitOverride } : {}),
+      capturedAt: new Date().toISOString(),
+    }
+  }
+  const runtimeModelKey = resolveRuntimeModelKey(businessModelKey, viewer)
+  if (!runtimeModelKey || runtimeModelKey === businessModelKey) return null
+  const displayName = teamDisplayName || resolveNoriModelDisplayName(businessModelKey, viewer) || undefined
+  const routeEntry = findCatalogRouteEntry(businessModelKey)
+  const pricingMode = routeEntry?.pricingMode || 'multiplier'
+  const retailMultiplier = resolveNoriRetailMultiplier(businessModelKey)
+  const fixedRetailPrice = pricingMode === 'fixed' ? routeEntry?.fixedRetailPrice : undefined
+  const upstreamUnitOverride = captureUpstreamOverride(runtimeModelKey)
+  return {
+    businessModelKey,
+    runtimeModelKey,
+    ...(displayName ? { displayName } : {}),
+    pricingMode,
+    retailMultiplier,
+    ...(fixedRetailPrice ? { fixedRetailPrice } : {}),
+    ...(upstreamUnitOverride ? { upstreamUnitOverride } : {}),
+    capturedAt: new Date().toISOString(),
+  }
+}
+
+function withCapturedPricingSnapshot(
+  model: string,
+  metadata?: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const snapshot = capturePricingSnapshot(model, metadata)
+  if (!snapshot) return metadata
+  return {
+    ...(metadata || {}),
+    __pricingSnapshot: snapshot,
+  }
+}
+
+function resolveUpstreamCostSafe(input: {
+  apiType: ApiType
+  model: string
+  quantity: number
+  metadata?: Record<string, unknown>
+  customPricing?: ModelCustomPricing | null
+  textUsage?: TextUsageEntry[]
+  actualVideoTokens?: number | null
+  durationSeconds?: number | null
+  resolution?: string
+}): number | undefined {
+  try {
+    if (input.apiType === 'text') {
+      if (Array.isArray(input.textUsage) && input.textUsage.length > 0) {
+        let sum = 0
+        for (const item of input.textUsage) {
+          const inTok = Math.max(0, Math.floor(Number(item.inputTokens || 0)))
+          const outTok = Math.max(0, Math.floor(Number(item.outputTokens || 0)))
+          if (inTok > 0 || outTok > 0) {
+            sum += calcUpstreamText(input.model || item.model || 'unknown', inTok, outTok, input.customPricing, input.metadata)
+          }
+        }
+        return normalizeMoney(sum)
+      }
+      const inTok = Number(input.metadata?.actualInputTokens ?? input.metadata?.inputTokens ?? input.metadata?.maxInputTokens ?? Math.floor(input.quantity * 0.7))
+      const outTok = Number(input.metadata?.actualOutputTokens ?? input.metadata?.outputTokens ?? input.metadata?.maxOutputTokens ?? Math.max(input.quantity - inTok, 0))
+      return normalizeMoney(calcUpstreamText(input.model, Math.max(inTok, 0), Math.max(outTok, 0), input.customPricing, input.metadata))
+    }
+    if (input.apiType === 'image') {
+      return normalizeMoney(calcUpstreamImage(input.model, input.quantity, input.metadata, input.customPricing))
+    }
+    if (input.apiType === 'video') {
+      const res = input.resolution || (typeof input.metadata?.resolution === 'string' ? input.metadata.resolution : '720p')
+      if (isSeedance2TokenPricedModel(input.model, input.metadata) && typeof input.actualVideoTokens === 'number' && input.actualVideoTokens >= 0) {
+        return normalizeMoney(calcUpstreamVideoByTokens(input.model, input.actualVideoTokens, input.metadata))
+      }
+      if (typeof input.durationSeconds === 'number' && input.durationSeconds > 0 && !isSeedance2TokenPricedModel(input.model, input.metadata)) {
+        return normalizeMoney(calcUpstreamVideoByDuration(input.model, input.durationSeconds, res, input.quantity, input.metadata, input.customPricing))
+      }
+      return normalizeMoney(calcUpstreamVideo(input.model, res, input.quantity, input.metadata, input.customPricing))
+    }
+    if (input.apiType === 'voice') {
+      return normalizeMoney(calcUpstreamVoice(input.quantity, input.model, input.metadata))
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
 }
 
 type UsageByModel = Record<string, { inputTokens: number; outputTokens: number; cost: number }>
@@ -89,22 +288,32 @@ function asNumber(value: unknown): number | null {
   return n
 }
 
+/**
+ * 全站统一模型单价：取消会员等级与消费折扣差异，所有账号均按 1.0x 原价计费。
+ */
+export async function resolveActiveMembershipDiscountRate(_userId: string): Promise<number> {
+  return 1.0
+}
+
 function resolveCost(input: CostInput) {
-  const asMoney = (value: number) => normalizeMoney(value)
+  const discountRate = typeof input.discountRate === 'number' && Number.isFinite(input.discountRate)
+    ? input.discountRate
+    : 1.0
+  const asMoney = (value: number) => normalizeMoney(applyMembershipDiscount(value, discountRate))
 
   if (typeof input.maxCost === 'number' && input.maxCost >= 0) {
-    return asMoney(input.maxCost)
+    return normalizeMoney(input.maxCost)
   }
 
   if (typeof input.quotedCost === 'number' && input.quotedCost >= 0) {
-    return asMoney(input.quotedCost)
+    return normalizeMoney(input.quotedCost)
   }
 
   switch (input.apiType) {
     case 'text': {
-      const inputTokens = Number(input.metadata?.inputTokens ?? Math.floor(input.quantity * 0.7))
-      const outputTokens = Number(input.metadata?.outputTokens ?? Math.max(input.quantity - inputTokens, 0))
-      return asMoney(calcText(input.model, Math.max(inputTokens, 0), Math.max(outputTokens, 0), input.customPricing))
+      const inputTokens = Number(input.metadata?.inputTokens ?? input.metadata?.maxInputTokens ?? Math.floor(input.quantity * 0.7))
+      const outputTokens = Number(input.metadata?.outputTokens ?? input.metadata?.maxOutputTokens ?? Math.max(input.quantity - inputTokens, 0))
+      return asMoney(calcText(input.model, Math.max(inputTokens, 0), Math.max(outputTokens, 0), input.customPricing, input.metadata))
     }
     case 'image':
       return asMoney(calcImage(input.model, input.quantity, input.metadata, input.customPricing))
@@ -113,7 +322,7 @@ function resolveCost(input: CostInput) {
       return asMoney(calcVideo(input.model, resolution, input.quantity, input.metadata, input.customPricing))
     }
     case 'voice':
-      return asMoney(calcVoice(input.quantity, input.model))
+      return asMoney(calcVoice(input.quantity, input.model, input.metadata))
     case 'voice-design':
       return asMoney(calcVoiceDesign())
     case 'lip-sync':
@@ -130,6 +339,8 @@ function resolveTextCostFromUsage(
   usage: TextUsageEntry[],
   customPricing?: ModelCustomPricing | null,
   billingModel?: string,
+  discountRate = 1.0,
+  metadata?: Record<string, unknown>,
 ): ResolvedActual | null {
   if (!Array.isArray(usage) || usage.length === 0) return null
 
@@ -150,7 +361,7 @@ function resolveTextCostFromUsage(
     // billing identity.
     const pricingModel = billingModel || model
     const itemCost = hasBillableTokens
-      ? normalizeMoney(calcText(pricingModel, inTokens, outTokens, customPricing))
+      ? normalizeMoney(applyMembershipDiscount(calcText(pricingModel, inTokens, outTokens, customPricing, metadata), discountRate))
       : 0
 
     inputTokens += inTokens
@@ -165,13 +376,24 @@ function resolveTextCostFromUsage(
     byModel[model].cost += itemCost
   }
 
+  const upstreamCost = resolveUpstreamCostSafe({
+    apiType: 'text',
+    model: billingModel || usage[0]?.model || 'unknown',
+    quantity: inputTokens + outputTokens,
+    metadata,
+    customPricing,
+    textUsage: usage,
+  })
+
   return {
     actualCost: normalizeMoney(cost),
     actualQuantity: inputTokens + outputTokens,
+    ...(upstreamCost !== undefined ? { upstreamCost } : {}),
     metadata: {
       actualInputTokens: inputTokens,
       actualOutputTokens: outputTokens,
       usageByModel: byModel,
+      ...(upstreamCost !== undefined ? { upstreamCost } : {}),
     },
   }
 }
@@ -234,20 +456,47 @@ async function ensureFreezeCoverage(params: {
   freezeId: string
   actualCost: number
   quotedCost: number
-}): Promise<number> {
+  allowPartialSettle?: boolean
+}): Promise<{ chargedCost: number; uncollectedOverage: number }> {
   const normalizedQuoted = normalizeMoney(params.quotedCost)
   const chargedCost = clampChargedCost(params.actualCost, normalizedQuoted)
   if (chargedCost <= normalizedQuoted + MONEY_EPSILON) {
-    return chargedCost
+    return { chargedCost, uncollectedOverage: 0 }
   }
 
   const overage = normalizeMoney(chargedCost - normalizedQuoted)
   if (overage <= MONEY_EPSILON) {
-    return chargedCost
+    return { chargedCost, uncollectedOverage: 0 }
   }
-  const expanded = await increasePendingFreezeAmount(params.freezeId, overage)
+  let expanded = false
+  try {
+    expanded = await increasePendingFreezeAmount(params.freezeId, overage)
+  } catch (error) {
+    if (error instanceof DailyLimitExceededError && params.allowPartialSettle) {
+      _ulogError('[Billing] overage freeze expansion hit daily limit on completed task; settling up to frozen amount', {
+        freezeId: params.freezeId,
+        actualCost: chargedCost,
+        frozenCost: normalizedQuoted,
+        uncollectedOverage: overage,
+      })
+      return { chargedCost: normalizedQuoted, uncollectedOverage: overage }
+    }
+    throw error
+  }
   if (expanded) {
-    return chargedCost
+    return { chargedCost, uncollectedOverage: 0 }
+  }
+
+  // BILL-010: For already-completed async tasks, NEVER roll back the entire freeze when overage
+  // cannot be expanded — settle up to the frozen amount and record uncollectedOverage instead of giving the asset away free.
+  if (params.allowPartialSettle) {
+    _ulogError('[Billing] overage freeze expansion failed on completed task; settling up to frozen amount', {
+      freezeId: params.freezeId,
+      actualCost: chargedCost,
+      frozenCost: normalizedQuoted,
+      uncollectedOverage: overage,
+    })
+    return { chargedCost: normalizedQuoted, uncollectedOverage: overage }
   }
 
   // The freeze row owns the payer; a task frozen before the payer switch is
@@ -270,8 +519,9 @@ function resolveActualForSync<T>(
   result: T,
   textUsage: TextUsageEntry[],
   quotedCost: number,
+  discountRate = 1.0,
 ): ResolvedActual {
-  const textResolved = resolveTextCostFromUsage(textUsage, params.customPricing, params.model)
+  const textResolved = resolveTextCostFromUsage(textUsage, params.customPricing, params.model, discountRate, params.metadata)
   if (params.apiType === 'text' && textResolved) {
     if (textResolved.actualQuantity > 0) {
       return textResolved
@@ -279,6 +529,7 @@ function resolveActualForSync<T>(
     return {
       actualCost: quotedCost,
       actualQuantity: params.quantity,
+      upstreamCost: textResolved.upstreamCost,
       metadata: {
         ...(textResolved.metadata || {}),
       },
@@ -288,6 +539,13 @@ function resolveActualForSync<T>(
   if (params.extractActualQuantity) {
     const actualQuantity = asNumber(params.extractActualQuantity(result))
     if (actualQuantity !== null && actualQuantity >= 0) {
+      const upstreamCost = resolveUpstreamCostSafe({
+        apiType: params.apiType,
+        model: params.model,
+        quantity: actualQuantity,
+        metadata: params.metadata,
+        customPricing: params.customPricing,
+      })
       return {
         actualCost: resolveCost({
           apiType: params.apiType,
@@ -296,15 +554,25 @@ function resolveActualForSync<T>(
           unit: params.unit,
           metadata: params.metadata,
           customPricing: params.customPricing,
+          discountRate,
         }),
         actualQuantity,
+        ...(upstreamCost !== undefined ? { upstreamCost } : {}),
       }
     }
   }
 
+  const upstreamCost = resolveUpstreamCostSafe({
+    apiType: params.apiType,
+    model: params.model,
+    quantity: params.quantity,
+    metadata: params.metadata,
+    customPricing: params.customPricing,
+  })
   return {
     actualCost: quotedCost,
     actualQuantity: params.quantity,
+    ...(upstreamCost !== undefined ? { upstreamCost } : {}),
   }
 }
 
@@ -316,11 +584,25 @@ function resolveTaskActual(
     textUsage?: TextUsageEntry[]
   },
   customPricing?: ModelCustomPricing | null,
+  discountRate = 1.0,
 ): ResolvedActual {
+  const payload = options?.result && typeof options.result === 'object' ? options.result : null
+  // BILL-003: Short-circuit superseded/already-ready tasks that performed zero upstream work
+  if (payload?.skippedBilling === true) {
+    return {
+      actualCost: 0,
+      actualQuantity: 0,
+      upstreamCost: 0,
+      metadata: { skippedBilling: true },
+    }
+  }
+
   const textResolved = resolveTextCostFromUsage(
     options?.textUsage || [],
     customPricing,
     info.model,
+    discountRate,
+    info.metadata,
   )
   if (info.apiType === 'text' && textResolved) {
     if (textResolved.actualQuantity > 0) {
@@ -329,44 +611,94 @@ function resolveTaskActual(
     return {
       actualCost: quotedCost,
       actualQuantity: info.quantity,
+      upstreamCost: textResolved.upstreamCost,
       metadata: {
         ...(textResolved.metadata || {}),
       },
     }
   }
 
-  const payload = options?.result && typeof options.result === 'object' ? options.result : null
   const actualVideoTokens = payload
     ? asNumber((payload as Record<string, unknown>).actualVideoTokens)
     : null
-  if (info.apiType === 'video' && isSeedance2TokenPricedModel(info.model)
+  if (info.apiType === 'video' && isSeedance2TokenPricedModel(info.model, info.metadata)
     && actualVideoTokens !== null && actualVideoTokens >= 0) {
+    // BILL-018: Merge actual resolution from worker result into Seedance token settlement metadata
+    const tokenResolution = typeof payload?.resolution === 'string' && payload.resolution.trim()
+      ? payload.resolution.trim()
+      : (typeof info.metadata?.resolution === 'string' ? info.metadata.resolution : undefined)
+    const tokenMetadata = {
+      ...(info.metadata || {}),
+      ...(tokenResolution ? { resolution: tokenResolution } : {}),
+    }
+    const upstreamCost = resolveUpstreamCostSafe({
+      apiType: 'video',
+      model: info.model,
+      quantity: info.quantity,
+      metadata: tokenMetadata,
+      customPricing,
+      actualVideoTokens,
+      ...(tokenResolution ? { resolution: tokenResolution } : {}),
+    })
     return {
-      actualCost: calcVideoByTokens(info.model, actualVideoTokens, info.metadata),
+      actualCost: normalizeMoney(applyMembershipDiscount(calcVideoByTokens(info.model, actualVideoTokens, tokenMetadata), discountRate)),
       actualQuantity: actualVideoTokens,
+      ...(upstreamCost !== undefined ? { upstreamCost } : {}),
       metadata: {
+        ...(tokenResolution ? { resolution: tokenResolution } : {}),
         actualVideoTokens,
+        ...(upstreamCost !== undefined ? { upstreamCost } : {}),
       },
     }
   }
   if (info.apiType === 'video') {
     const duration = asNumber(payload?.durationSeconds ?? payload?.actualDurationSeconds ?? payload?.duration)
+    const actualInputVideoSeconds = asNumber(payload?.inputVideoSeconds)
     const resolution = typeof payload?.resolution === 'string' ? payload.resolution : info.metadata?.resolution
     const metadata = {
       ...info.metadata,
       ...(typeof resolution === 'string' ? { resolution } : {}),
       ...(duration !== null && duration > 0 ? { duration } : {}),
+      // BILL-017: Honor explicit 0 inputVideoSeconds to overwrite pre-frozen inputVideoSeconds when provider duration already includes total
+      ...(actualInputVideoSeconds !== null && actualInputVideoSeconds >= 0
+        ? (actualInputVideoSeconds > 0
+          ? { inputVideoSeconds: actualInputVideoSeconds, containsVideoInput: true }
+          : { inputVideoSeconds: 0 })
+        : {}),
       ...(typeof payload?.generateAudio === 'boolean' ? { generateAudio: payload.generateAudio } : {}),
       ...(actualVideoTokens !== null ? { actualVideoTokens } : {}),
     }
+    const isTokenPriced = isSeedance2TokenPricedModel(info.model, metadata)
+    const upstreamCost = resolveUpstreamCostSafe({
+      apiType: 'video',
+      model: info.model,
+      quantity: info.quantity,
+      metadata,
+      customPricing,
+      durationSeconds: duration,
+      resolution: typeof resolution === 'string' ? resolution : '720p',
+    })
     return {
-      actualCost: duration !== null && duration > 0 && !isSeedance2TokenPricedModel(info.model)
-        ? calcVideoByDuration(info.model, duration, typeof resolution === 'string' ? resolution : '720p',
-          info.quantity, metadata, customPricing)
-        : resolveCost({ apiType: 'video', model: info.model, quantity: info.quantity, unit: info.unit, metadata, customPricing }),
+      actualCost: duration !== null && duration > 0 && !isTokenPriced
+        ? normalizeMoney(applyMembershipDiscount(
+            calcVideoByDuration(
+              info.model,
+              duration,
+              typeof resolution === 'string' ? resolution : '720p',
+              info.quantity,
+              metadata,
+              customPricing,
+            ),
+            discountRate,
+          ))
+        : resolveCost({ apiType: 'video', model: info.model, quantity: info.quantity, unit: info.unit, metadata: { ...metadata, __measuredDuration: true }, customPricing, discountRate }),
       // Video count is not a duration or token count on duration-priced models.
       actualQuantity: info.quantity,
-      metadata,
+      ...(upstreamCost !== undefined ? { upstreamCost } : {}),
+      metadata: {
+        ...metadata,
+        ...(upstreamCost !== undefined ? { upstreamCost } : {}),
+      },
     }
   }
   const actualQuantity = payload
@@ -379,6 +711,13 @@ function resolveTaskActual(
     : null
 
   if (actualQuantity !== null && actualQuantity >= 0) {
+    const upstreamCost = resolveUpstreamCostSafe({
+      apiType: info.apiType,
+      model: info.model,
+      quantity: actualQuantity,
+      metadata: info.metadata,
+      customPricing,
+    })
     return {
       actualCost: resolveCost({
         apiType: info.apiType,
@@ -386,11 +725,21 @@ function resolveTaskActual(
         quantity: actualQuantity,
         unit: info.unit,
         metadata: info.metadata,
+        customPricing,
+        discountRate,
       }),
       actualQuantity,
+      ...(upstreamCost !== undefined ? { upstreamCost } : {}),
     }
   }
 
+  const upstreamCost = resolveUpstreamCostSafe({
+    apiType: info.apiType,
+    model: info.model,
+    quantity: info.quantity,
+    metadata: info.metadata,
+    customPricing,
+  })
   return {
     actualCost: resolveCost({
       apiType: info.apiType,
@@ -399,8 +748,11 @@ function resolveTaskActual(
       unit: info.unit,
       metadata: info.metadata,
       quotedCost: info.maxFrozenCost,
+      customPricing,
+      discountRate,
     }),
     actualQuantity: info.quantity,
+    ...(upstreamCost !== undefined ? { upstreamCost } : {}),
   }
 }
 
@@ -444,25 +796,31 @@ async function withSyncBillingCore<T>(
     return await execute()
   }
 
+  const discountRateSnapshot = await resolveActiveMembershipDiscountRate(params.userId)
+  const enrichedMetadata = withCapturedPricingSnapshot(params.model, params.metadata)
+  const effectiveParams: SyncBillingParams<T> = enrichedMetadata === params.metadata
+    ? params
+    : { ...params, metadata: enrichedMetadata }
   const quotedCost = resolveCost({
-    apiType: params.apiType,
-    model: params.model,
-    quantity: params.quantity,
-    unit: params.unit,
-    metadata: params.metadata,
-    quotedCost: params.quotedCost,
-    maxCost: params.maxCost,
-    customPricing: params.customPricing,
+    apiType: effectiveParams.apiType,
+    model: effectiveParams.model,
+    quantity: effectiveParams.quantity,
+    unit: effectiveParams.unit,
+    metadata: effectiveParams.metadata,
+    quotedCost: effectiveParams.quotedCost,
+    maxCost: effectiveParams.maxCost,
+    customPricing: effectiveParams.customPricing,
+    discountRate: discountRateSnapshot,
   })
 
   if (quotedCost <= 0) {
     if (mode === 'ENFORCE') {
       throw new BillingOperationError(
         'BILLING_UNKNOWN_MODEL',
-        `Refusing unpriced ${params.apiType} model in ENFORCE mode: ${params.model}`,
+        `Refusing unpriced ${effectiveParams.apiType} model in ENFORCE mode: ${effectiveParams.model}`,
         {
-          apiType: params.apiType,
-          model: params.model,
+          apiType: effectiveParams.apiType,
+          model: effectiveParams.model,
           quotedCost,
         },
       )
@@ -471,23 +829,26 @@ async function withSyncBillingCore<T>(
   }
 
   if (mode === 'SHADOW') {
-    const { result, textUsage } = await executeWithUsage(params.apiType, execute)
-    const actual = resolveActualForSync(params, result, textUsage, quotedCost)
+    const { result, textUsage } = await executeWithUsage(effectiveParams.apiType, execute)
+    const actual = resolveActualForSync(effectiveParams, result, textUsage, quotedCost, discountRateSnapshot)
     await recordShadowUsage(payerId, {
-      projectId: params.projectId,
-      taskType: params.action || null,
-      action: params.action,
-      apiType: params.apiType,
-      model: params.model,
+      projectId: effectiveParams.projectId,
+      taskType: effectiveParams.action || null,
+      action: effectiveParams.action,
+      apiType: effectiveParams.apiType,
+      model: effectiveParams.model,
       quantity: actual.actualQuantity,
-      unit: params.unit,
+      unit: effectiveParams.unit,
       cost: actual.actualCost,
       metadata: {
         ...(recordParams.metadata || {}),
-        ...(params.metadata || {}),
+        ...(effectiveParams.metadata || {}),
         ...(actual.metadata || {}),
         mode: 'SHADOW',
         quotedCost,
+        actualCost: actual.actualCost,
+        ...(actual.upstreamCost !== undefined ? { upstreamCost: actual.upstreamCost } : {}),
+        discountRateSnapshot,
         pricingVersion,
         pricingSelections,
       },
@@ -528,16 +889,17 @@ async function withSyncBillingCore<T>(
     idempotencyKey: billingKey,
     rejectExisting: true,
     metadata: {
-      projectId: params.projectId,
-      action: params.action,
-      apiType: params.apiType,
-      model: params.model,
-      unit: params.unit,
-      quantity: params.quantity,
+      projectId: effectiveParams.projectId,
+      action: effectiveParams.action,
+      apiType: effectiveParams.apiType,
+      model: effectiveParams.model,
+      unit: effectiveParams.unit,
+      quantity: effectiveParams.quantity,
       billingKey,
       requestId,
       ...(recordParams.metadata || {}),
-      ...(params.metadata || {}),
+      ...(effectiveParams.metadata || {}),
+      discountRateSnapshot,
       pricingVersion,
       pricingSelections,
     },
@@ -548,31 +910,38 @@ async function withSyncBillingCore<T>(
   }
 
   try {
-    const { result, textUsage } = await executeWithUsage(params.apiType, execute)
-    const actual = resolveActualForSync(params, result, textUsage, quotedCost)
-    const recordModel = resolveRecordModel(params.model, actual.metadata)
-    const chargedCost = await ensureFreezeCoverage({
+    const { result, textUsage } = await executeWithUsage(effectiveParams.apiType, execute)
+    const actual = resolveActualForSync(effectiveParams, result, textUsage, quotedCost, discountRateSnapshot)
+    const recordModel = resolveRecordModel(effectiveParams.model, actual.metadata)
+    // BILL-062: Once upstream synchronous AI execution has succeeded, never roll back the
+    // initial freeze to ¥0 when overage expansion fails on a low-balance wallet; settle at
+    // least up to the already-frozen amount and record uncollectedOverage for audit.
+    const { chargedCost, uncollectedOverage } = await ensureFreezeCoverage({
       freezeId,
       actualCost: actual.actualCost,
       quotedCost,
+      allowPartialSettle: true,
     })
     await confirmChargeWithRecord(
       freezeId,
       {
-        projectId: params.projectId,
-        action: params.action,
-        apiType: params.apiType,
+        projectId: effectiveParams.projectId,
+        action: effectiveParams.action,
+        apiType: effectiveParams.apiType,
         model: recordModel.model,
         quantity: actual.actualQuantity,
-        unit: params.unit,
+        unit: effectiveParams.unit,
         metadata: {
           ...(recordParams.metadata || {}),
-          ...(params.metadata || {}),
+          ...(effectiveParams.metadata || {}),
           ...(actual.metadata || {}),
           mode: 'ENFORCE',
           quotedCost,
           actualCost: actual.actualCost,
+          ...(actual.upstreamCost !== undefined ? { upstreamCost: actual.upstreamCost } : {}),
           chargedCost,
+          ...(uncollectedOverage > 0 ? { uncollectedOverage, partialSettle: true } : {}),
+          discountRateSnapshot,
           pricingVersion,
           pricingSelections,
           billingKey,
@@ -582,9 +951,36 @@ async function withSyncBillingCore<T>(
       },
       { chargedAmount: chargedCost },
     )
+    if (typeof recordParams.onChargedCost === 'function' && Number.isFinite(chargedCost) && chargedCost >= 0) {
+      try {
+        recordParams.onChargedCost(chargedCost)
+      } catch {
+        // Non-fatal observer callback
+      }
+    }
     return result
   } catch (error) {
-    await rollbackFreeze(freezeId)
+    try {
+      const rolledBack = await rollbackFreeze(freezeId)
+      if (!rolledBack) {
+        _ulogError('[Billing] sync billing rollback returned false', {
+          freezeId,
+          billingKey,
+          projectId: effectiveParams.projectId,
+          action: effectiveParams.action,
+          userId: payerId,
+        })
+      }
+    } catch (rollbackError) {
+      _ulogError('[Billing] sync billing rollback threw error', {
+        freezeId,
+        billingKey,
+        projectId: effectiveParams.projectId,
+        action: effectiveParams.action,
+        userId: payerId,
+        error: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+      })
+    }
     if (error instanceof BillingOperationError) {
       throw new BillingOperationError(error.code, error.message, {
         ...(error.details || {}),
@@ -687,6 +1083,19 @@ async function loadUserCustomPricing(
   }
 }
 
+async function resolveEffectiveCustomPricing(
+  payerId: string,
+  ownerUserId: string,
+  model: string,
+): Promise<ModelCustomPricing | null> {
+  const payerPricing = await loadUserCustomPricing(payerId, model)
+  if (payerPricing) return payerPricing
+  if (ownerUserId && ownerUserId !== payerId) {
+    return await loadUserCustomPricing(ownerUserId, model)
+  }
+  return null
+}
+
 export async function withTextBilling<T>(
   userId: string,
   model: string,
@@ -695,8 +1104,9 @@ export async function withTextBilling<T>(
   recordParams: BillingRecordParams,
   generateFn: () => Promise<T>,
 ): Promise<T> {
-  const customPricing = await loadUserCustomPricing(userId, model)
-  const quotedCost = calcText(model, maxInputTokens, maxOutputTokens, customPricing)
+  const payerId = resolveGenerationPayerId(userId)
+  const customPricing = await resolveEffectiveCustomPricing(payerId, userId, model)
+  // BILL-016: Let withSyncBillingCore resolve quotedCost with membership discount & __pricingSnapshot
   return await withSyncBillingCore(
     {
       userId,
@@ -708,10 +1118,10 @@ export async function withTextBilling<T>(
       unit: 'token',
       metadata: {
         ...recordParams.metadata,
+        payerId,
         maxInputTokens,
         maxOutputTokens,
       },
-      maxCost: quotedCost,
       customPricing,
     },
     recordParams,
@@ -726,7 +1136,8 @@ export async function withImageBilling<T>(
   recordParams: BillingRecordParams,
   generateFn: () => Promise<T>,
 ): Promise<T> {
-  const customPricing = await loadUserCustomPricing(userId, model)
+  const payerId = resolveGenerationPayerId(userId)
+  const customPricing = await resolveEffectiveCustomPricing(payerId, userId, model)
   return await withSyncBillingCore(
     {
       userId,
@@ -736,7 +1147,10 @@ export async function withImageBilling<T>(
       model,
       quantity: count,
       unit: 'image',
-      metadata: recordParams.metadata,
+      metadata: {
+        ...recordParams.metadata,
+        payerId,
+      },
       customPricing,
     },
     recordParams,
@@ -752,7 +1166,8 @@ export async function withVideoBilling<T>(
   recordParams: BillingRecordParams,
   generateFn: () => Promise<T>,
 ): Promise<T> {
-  const customPricing = await loadUserCustomPricing(userId, model)
+  const payerId = resolveGenerationPayerId(userId)
+  const customPricing = await resolveEffectiveCustomPricing(payerId, userId, model)
   return await withSyncBillingCore(
     {
       userId,
@@ -762,7 +1177,7 @@ export async function withVideoBilling<T>(
       model,
       quantity: maxCount,
       unit: 'video',
-      metadata: { ...recordParams.metadata, resolution },
+      metadata: { ...recordParams.metadata, payerId, resolution },
       customPricing,
     },
     recordParams,
@@ -789,7 +1204,6 @@ export async function withVoiceBilling<T>(
       quantity: maxFreezeSeconds,
       unit: 'second',
       metadata: recordParams.metadata,
-      maxCost: calcVoice(maxFreezeSeconds, model),
       extractActualQuantity: (result) => {
         if (!result || typeof result !== 'object') return null
         const value =
@@ -886,6 +1300,8 @@ export async function prepareStreamingTextBilling(params: {
       action: params.action,
       metadata: {
         ...(params.metadata || {}),
+        inputTokens: maxInputTokens,
+        outputTokens: maxOutputTokens,
         maxInputTokens,
         maxOutputTokens,
       },
@@ -986,7 +1402,18 @@ export async function prepareTaskBilling(task: {
     return next
   }
 
-  const customPricing = await loadUserCustomPricing(task.userId, info.model)
+  const payerId = resolveGenerationPayerId(task.userId)
+  const [customPricing, discountRateSnapshot] = await Promise.all([
+    resolveEffectiveCustomPricing(payerId, task.userId, info.model),
+    resolveActiveMembershipDiscountRate(task.userId),
+  ])
+  const pricingSnapshot = capturePricingSnapshot(info.model, info.metadata)
+  next.metadata = {
+    ...(info.metadata || {}),
+    ...(pricingSnapshot ? { __pricingSnapshot: pricingSnapshot } : {}),
+    discountRateSnapshot,
+    payerId,
+  }
   let quotedCost: number
   try {
     quotedCost = resolveCost({
@@ -994,9 +1421,12 @@ export async function prepareTaskBilling(task: {
       model: info.model,
       quantity: info.quantity,
       unit: info.unit,
-      metadata: info.metadata,
-      quotedCost: info.maxFrozenCost > 0 ? info.maxFrozenCost : undefined,
+      metadata: next.metadata,
+      quotedCost: info.maxFrozenCost > 0
+        ? applyMembershipDiscount(info.maxFrozenCost, discountRateSnapshot)
+        : undefined,
       customPricing,
+      discountRate: discountRateSnapshot,
     })
   } catch (error) {
     if (mode !== 'ENFORCE' && error instanceof BillingOperationError && error.code === 'BILLING_UNKNOWN_MODEL') {
@@ -1029,7 +1459,6 @@ export async function prepareTaskBilling(task: {
     return next
   }
 
-  const payerId = resolveGenerationPayerId(task.userId)
   const freezeId = await freezeBalance(payerId, quotedCost, {
     source: 'task',
     taskId: task.id,
@@ -1044,7 +1473,7 @@ export async function prepareTaskBilling(task: {
       billingKey: info.billingKey || task.id,
       pricingVersion: info.pricingVersion || BUILTIN_PRICING_VERSION,
       pricingSelections: info.metadata || {},
-      ...(info.metadata || {}),
+      ...(next.metadata || {}),
     },
   })
   if (!freezeId) {
@@ -1067,6 +1496,7 @@ export async function settleTaskBilling(task: {
 }, options?: {
   result?: Record<string, unknown> | void
   textUsage?: TextUsageEntry[]
+  deferRollbackOnConfirmFailure?: boolean
 }) {
   const info = task.billingInfo
   if (!info || !info.billable) return info
@@ -1095,7 +1525,27 @@ export async function settleTaskBilling(task: {
     } satisfies TaskBillingInfo
   }
 
-  const customPricing = await loadUserCustomPricing(task.userId, info.model)
+  let payerId = typeof info.metadata?.payerId === 'string' && info.metadata.payerId.trim()
+    ? info.metadata.payerId.trim()
+    : ''
+  if (!payerId && info.freezeId && typeof prisma.balanceFreeze?.findUnique === 'function') {
+    const freezeRow = await prisma.balanceFreeze.findUnique({
+      where: { id: info.freezeId },
+      select: { userId: true },
+    }).catch(() => null)
+    if (freezeRow?.userId) {
+      payerId = freezeRow.userId
+    }
+  }
+  if (!payerId) {
+    payerId = resolveGenerationPayerId(task.userId)
+  }
+
+  const customPricing = await resolveEffectiveCustomPricing(payerId, task.userId, info.model)
+  const discountRateSnapshot =
+    typeof info.metadata?.discountRateSnapshot === 'number' && Number.isFinite(info.metadata.discountRateSnapshot)
+      ? info.metadata.discountRateSnapshot
+      : 1.0
   let quotedCost: number
   try {
     quotedCost = resolveCost({
@@ -1106,6 +1556,7 @@ export async function settleTaskBilling(task: {
       metadata: info.metadata,
       quotedCost: info.maxFrozenCost,
       customPricing,
+      discountRate: discountRateSnapshot,
     })
   } catch (error) {
     if (mode === 'SHADOW' && error instanceof BillingOperationError && error.code === 'BILLING_UNKNOWN_MODEL') {
@@ -1130,7 +1581,7 @@ export async function settleTaskBilling(task: {
 
   let actual: ResolvedActual
   try {
-    actual = resolveTaskActual(info, quotedCost, options, customPricing)
+    actual = resolveTaskActual(info, quotedCost, options, customPricing, discountRateSnapshot)
   } catch (error) {
     if (mode === 'SHADOW' && error instanceof BillingOperationError && error.code === 'BILLING_UNKNOWN_MODEL') {
       return {
@@ -1144,7 +1595,7 @@ export async function settleTaskBilling(task: {
   }
 
   if (mode === 'SHADOW') {
-    await recordShadowUsage(resolveGenerationPayerId(task.userId), {
+    await recordShadowUsage(payerId, {
       projectId: task.projectId,
       episodeId: typeof task.episodeId === 'string' ? task.episodeId : null,
       taskType: info.taskType || null,
@@ -1189,10 +1640,11 @@ export async function settleTaskBilling(task: {
     } satisfies TaskBillingInfo
   }
 
-  const chargedCost = await ensureFreezeCoverage({
+  const { chargedCost, uncollectedOverage } = await ensureFreezeCoverage({
     freezeId: info.freezeId,
     actualCost: actual.actualCost,
     quotedCost,
+    allowPartialSettle: true,
   })
   const recordModel = resolveRecordModel(info.model, actual.metadata)
   try {
@@ -1215,7 +1667,9 @@ export async function settleTaskBilling(task: {
           mode: 'ENFORCE',
           quotedCost,
           actualCost: actual.actualCost,
+          ...(actual.upstreamCost !== undefined ? { upstreamCost: actual.upstreamCost } : {}),
           chargedCost,
+          ...(uncollectedOverage > 0 ? { uncollectedOverage } : {}),
           pricingVersion: info.pricingVersion || BUILTIN_PRICING_VERSION,
           pricingSelections: info.metadata || {},
           ...(recordModel.actualModels.length > 0 ? { actualModels: recordModel.actualModels } : {}),
@@ -1224,6 +1678,21 @@ export async function settleTaskBilling(task: {
       { chargedAmount: chargedCost },
     )
   } catch (error) {
+    if (options?.deferRollbackOnConfirmFailure) {
+      _ulogError('[Billing] confirm task charge failed; deferring rollback so completed task is not given free', {
+        taskId: task.id,
+        freezeId: info.freezeId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      if (error instanceof BillingOperationError) {
+        throw new BillingOperationError(error.code, error.message, {
+          ...(error.details || {}),
+          taskId: task.id,
+          freezeId: info.freezeId,
+        }, error)
+      }
+      throw error
+    }
     const rolledBack = (await rollbackTaskBilling({
       id: task.id,
       billingInfo: info,
@@ -1257,11 +1726,27 @@ export async function rollbackTaskBilling(task: {
 }) {
   const info = task.billingInfo
   if (!info || !info.billable) return info
+  if (info.status === 'settled' || info.status === 'rolled_back') return info
   if (!info.freezeId) return info
   if (info.modeSnapshot !== 'ENFORCE') return info
 
   try {
-    await rollbackFreeze(info.freezeId)
+    const rolledBack = await rollbackFreeze(info.freezeId)
+    if (!rolledBack) {
+      _ulogError('[Billing] rollback task freeze returned false', {
+        taskId: task.id,
+        freezeId: info.freezeId,
+      })
+      return {
+        ...info,
+        status: 'failed',
+        metadata: {
+          ...(info.metadata || {}),
+          rollbackError: 'rollbackFreeze returned false',
+          rollbackFailedAt: new Date().toISOString(),
+        },
+      } satisfies TaskBillingInfo
+    }
     return {
       ...info,
       status: 'rolled_back',
@@ -1271,6 +1756,11 @@ export async function rollbackTaskBilling(task: {
     return {
       ...info,
       status: 'failed',
+      metadata: {
+        ...(info.metadata || {}),
+        rollbackError: error instanceof Error ? error.message : String(error),
+        rollbackFailedAt: new Date().toISOString(),
+      },
     } satisfies TaskBillingInfo
   }
 }

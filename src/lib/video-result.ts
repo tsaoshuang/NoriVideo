@@ -2,6 +2,7 @@
 export interface VideoResultMetadata {
   actualVideoTokens?: number
   durationSeconds?: number
+  inputVideoSeconds?: number
   resolution?: string
   aspectRatio?: string
   frames?: number
@@ -13,10 +14,10 @@ export interface VideoResultMetadata {
 
 export function pickVideoResultMetadata(value: VideoResultMetadata): VideoResultMetadata {
   const result: VideoResultMetadata = {}
-  for (const key of ['actualVideoTokens', 'durationSeconds', 'frames', 'fps', 'seed'] as const) {
+  for (const key of ['actualVideoTokens', 'durationSeconds', 'inputVideoSeconds', 'frames', 'fps', 'seed'] as const) {
     const number = value[key]
     if (typeof number === 'number' && Number.isFinite(number)
-      && (key === 'seed' || (key === 'actualVideoTokens' ? number >= 0 : number > 0))) {
+      && (key === 'seed' || ((key === 'actualVideoTokens' || key === 'inputVideoSeconds') ? number >= 0 : number > 0))) {
       result[key] = number
     }
   }

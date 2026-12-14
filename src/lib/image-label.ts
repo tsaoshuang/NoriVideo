@@ -1,6 +1,6 @@
 import { logError as _ulogError } from '@/lib/logging/core'
 import sharp from 'sharp'
-import { uploadObject, getSignedUrl, generateUniqueKey, toFetchableUrl } from '@/lib/storage'
+import { uploadObject, getObjectBuffer, generateUniqueKey } from '@/lib/storage'
 import { decodeImageUrlsFromDb, encodeImageUrls } from '@/lib/contracts/image-urls-contract'
 import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
 import { initializeFonts, createLabelSVG } from '@/lib/fonts'
@@ -11,13 +11,7 @@ async function downloadImageBuffer(imageUrl: string): Promise<Buffer> {
     throw new Error(`无法归一化媒体 key: ${imageUrl}`)
   }
 
-  const signedUrl = getSignedUrl(storageKey, 3600)
-  const response = await fetch(toFetchableUrl(signedUrl))
-  if (!response.ok) {
-    throw new Error(`Failed to download image: ${response.status}`)
-  }
-
-  return Buffer.from(await response.arrayBuffer())
+  return await getObjectBuffer(storageKey)
 }
 
 async function createLabeledImageBuffer(sourceBuffer: Buffer, labelText: string): Promise<Buffer> {

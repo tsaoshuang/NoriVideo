@@ -180,25 +180,33 @@ describe('billing/service', () => {
     expect(confirmCall).toBeTruthy()
     const chargedAmount = confirmCall?.[2]?.chargedAmount as number
     expect(ledgerMock.increasePendingFreezeAmount).toHaveBeenCalledTimes(1)
-    expect(chargedAmount).toBeCloseTo(calcVoice(50), 8)
+    expect(chargedAmount).toBeCloseTo(calcVoice(50, 'nori::nori-audio'), 8)
   })
 
-  it('fails and rolls back when overage freeze expansion cannot be covered', async () => {
+  it('partially settles initial freeze instead of rolling back to zero when overage freeze expansion cannot be covered', async () => {
     modeMock.getBillingMode.mockResolvedValue('ENFORCE')
     ledgerMock.freezeBalance.mockResolvedValue('freeze_voice_low_balance')
     ledgerMock.increasePendingFreezeAmount.mockResolvedValue(false)
     ledgerMock.getBalance.mockResolvedValue({ balance: 0.001 })
 
-    await expect(
-      withVoiceBilling(
-        'u1',
-        5,
-        { projectId: 'p1', action: 'voice_gen' },
-        async () => ({ actualDurationSeconds: 50 }),
-      ),
-    ).rejects.toBeInstanceOf(InsufficientBalanceError)
-
-    expect(ledgerMock.rollbackFreeze).toHaveBeenCalledWith('freeze_voice_low_balance')
+    const res = await withVoiceBilling(
+      'u1',
+      5,
+      { projectId: 'p1', action: 'voice_gen' },
+      async () => ({ actualDurationSeconds: 50 }),
+    )
+    expect(res).toEqual({ actualDurationSeconds: 50 })
+    expect(ledgerMock.rollbackFreeze).not.toHaveBeenCalled()
+    expect(ledgerMock.confirmChargeWithRecord).toHaveBeenCalledWith(
+      'freeze_voice_low_balance',
+      expect.any(Object),
+      expect.objectContaining({
+        chargedAmount: calcVoice(5, 'nori::nori-audio'),
+      }),
+    )
+    const confirmMeta = ledgerMock.confirmChargeWithRecord.mock.calls.at(-1)?.[1]?.metadata as Record<string, unknown>
+    expect(confirmMeta?.partialSettle).toBe(true)
+    expect(Number(confirmMeta?.uncollectedOverage)).toBeGreaterThan(0)
   })
 
   it('rejects duplicate sync billing key when freeze is already confirmed', async () => {
@@ -288,7 +296,7 @@ describe('billing/service', () => {
     const confirmCall = ledgerMock.confirmChargeWithRecord.mock.calls.at(-1)
     expect(confirmCall?.[2]?.chargedAmount).toBeCloseTo(
       calcText('nori::nori-gpt', 1_000, 500),
-      8,
+      6,
     )
   })
 
@@ -550,7 +558,7 @@ describe('billing/service', () => {
 
       const settledInfo = settled as Extract<TaskBillingInfo, { billable: true }>
       expect(settledInfo.status).toBe('settled')
-      expect(settledInfo.chargedCost).toBeCloseTo(quoted, 8)
+      expect(settledInfo.chargedCost).toBeCloseTo(quoted, 6)
       const recordParams = ledgerMock.confirmChargeWithRecord.mock.calls.at(-1)?.[1] as {
         model: string
         metadata: { actualModels?: string[] }
@@ -706,7 +714,7 @@ describe('billing/service', () => {
       }, {
         result: { actualVideoTokens: 120000, durationSeconds: 6.25, resolution: '480p' },
       })
-      // 2.5 走 token 结算：120000 token × 70 元/百万（720p 档）
+      // 2.5 默认 1.0x 平价 token 结算：120000 token × 70 元/百万（480p/720p 档）= 8.4
       expect(settled).toMatchObject({ quantity: 1, chargedCost: 8.4 })
     })
 

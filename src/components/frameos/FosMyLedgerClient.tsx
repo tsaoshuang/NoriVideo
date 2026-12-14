@@ -13,7 +13,7 @@ import { createLatestRequestTracker } from '@/lib/api/latest-request'
 import { addDaysKey, todayKey } from '@/lib/compute-ledger/calc'
 import { FosShell } from './FosShell'
 import { RecordEntryDialog } from './compute-ledger/RecordEntryDialog'
-import { ENTRY_KIND_LABELS, formatCny, formatDateShort, formatMoney, formatPoints, formatQuantity, formatTokens } from './compute-ledger/ledger-format'
+import { ENTRY_KIND_LABELS, formatCnyAsPoints, formatDateShort, formatPoints, formatQuantity, formatTokens } from './compute-ledger/ledger-format'
 import type { EntryView, MeResponse } from './compute-ledger/ledger-types'
 
 type RangeKey = '14d' | '30d' | 'month'
@@ -88,9 +88,9 @@ export function FosMyLedgerClient() {
   const referenceYear = Number(todayKey().slice(0, 4))
   const summary = data?.summary
   const tiles: Array<[string, string, string]> = [
-    ['total', '区间合计', formatCny(summary?.totalCny)],
-    ['visual', '平台自动', formatCny(summary?.platformCny)],
-    ['renders', '手填', formatCny(summary?.externalCny)],
+    ['total', '区间合计', formatCnyAsPoints(summary?.totalCny)],
+    ['visual', '平台自动', formatCnyAsPoints(summary?.platformCny)],
+    ['renders', '手填', formatCnyAsPoints(summary?.externalCny)],
   ]
 
   return (
@@ -134,9 +134,9 @@ export function FosMyLedgerClient() {
             <div className="overflow-x-auto">
               <div className="min-w-[1000px] w-full" role="table" aria-label="我的每日算力">
                 <div role="row" className="grid gap-3 border-b border-white/[.055] px-5 py-2 text-[11px] font-semibold text-white/40 [&>*]:min-w-0" style={{ gridTemplateColumns: DAY_GRID }}>
-                  <span role="columnheader">日期</span><span role="columnheader">项目</span><span role="columnheader" className="text-right">平台自动（元）</span>
+                  <span role="columnheader">日期</span><span role="columnheader">项目</span><span role="columnheader" className="text-right">平台自动（积分）</span>
                   <span role="columnheader" className="text-right">token</span><span role="columnheader" className="text-right">即梦</span>
-                  <span role="columnheader" className="text-right">其它（元）</span><span role="columnheader" className="text-right">当天合计（元）</span><span role="columnheader">备注</span>
+                  <span role="columnheader" className="text-right">其它（积分）</span><span role="columnheader" className="text-right">当天合计（积分）</span><span role="columnheader">备注</span>
                 </div>
                 {loading && !data ? <div className="px-5 py-12 text-center text-[11px] text-white/30">正在加载…</div>
                   : (data?.rows.length ?? 0) === 0 ? <div className="px-5 py-12 text-center text-[11px] text-white/25">该区间没有你的消耗记录</div>
@@ -144,11 +144,11 @@ export function FosMyLedgerClient() {
                     <div key={`${row.dateKey}-${row.projectId}-${index}`} role="row" className="fos-activity-row grid items-center gap-3 px-5 py-2.5 text-[12px] [&>*]:min-w-0" style={{ gridTemplateColumns: DAY_GRID }}>
                       <span role="cell" className="text-white/75">{formatDateShort(row.dateKey, referenceYear)}</span>
                       <span role="cell" className="truncate text-white">{row.projectName}</span>
-                      <span role="cell" className="fos-ledger-num text-white/75">{blank(row.platformCny, formatMoney(row.platformCny))}</span>
+                      <span role="cell" className="fos-ledger-num text-white/75">{blank(row.platformCny, formatCnyAsPoints(row.platformCny, { unit: false }))}</span>
                       <span role="cell" className="fos-ledger-num text-white/75">{blank(row.apiTokens, formatTokens(row.apiTokens))}</span>
                       <span role="cell" className="fos-ledger-num text-white/75">{blank(row.jimengPoints, formatPoints(row.jimengPoints))}</span>
-                      <span role="cell" className="fos-ledger-num text-white/75">{blank(row.otherCny, formatMoney(row.otherCny))}</span>
-                      <span role="cell" className="fos-ledger-num font-semibold text-white">{formatMoney(row.totalCny)}</span>
+                      <span role="cell" className="fos-ledger-num text-white/75">{blank(row.otherCny, formatCnyAsPoints(row.otherCny, { unit: false }))}</span>
+                      <span role="cell" className="fos-ledger-num font-semibold text-white">{formatCnyAsPoints(row.totalCny, { unit: false })}</span>
                       <span role="cell" className="truncate text-white/55" title={row.remark ?? ''}>{row.remark ?? ''}</span>
                     </div>
                   ))}
@@ -162,7 +162,7 @@ export function FosMyLedgerClient() {
               <div className="min-w-[900px] w-full" role="table" aria-label="我的手填条目">
                 <div role="row" className="grid gap-3 border-b border-white/[.055] px-5 py-2 text-[11px] font-semibold text-white/40 [&>*]:min-w-0" style={{ gridTemplateColumns: ENTRY_GRID }}>
                   <span role="columnheader">日期</span><span role="columnheader">项目</span><span role="columnheader">类型</span>
-                  <span role="columnheader" className="text-right">数量</span><span role="columnheader" className="text-right">金额（元）</span><span role="columnheader">备注</span><span role="columnheader">操作</span>
+                  <span role="columnheader" className="text-right">数量</span><span role="columnheader" className="text-right">消耗（积分）</span><span role="columnheader">备注</span><span role="columnheader">操作</span>
                 </div>
                 {(data?.entries.length ?? 0) === 0 ? <div className="px-5 py-10 text-center text-[11px] text-white/25">还没有手填条目</div>
                   : (data?.entries ?? []).map((entry) => (
@@ -171,7 +171,7 @@ export function FosMyLedgerClient() {
                       <span role="cell" className="truncate text-white">{entry.projectName}</span>
                       <span role="cell" className="text-white/60">{ENTRY_KIND_LABELS[entry.kind]}</span>
                       <span role="cell" className="fos-ledger-num text-white/75">{formatQuantity(entry.kind, entry.quantity)}</span>
-                      <span role="cell" className="fos-ledger-num text-white">{formatMoney(entry.amountCny)}</span>
+                      <span role="cell" className="fos-ledger-num text-white">{formatCnyAsPoints(entry.amountCny, { unit: false })}</span>
                       <span role="cell" className="truncate text-white/55" title={entry.remark ?? ''}>{entry.remark ?? ''}</span>
                       <span role="cell" className="flex items-center gap-1.5">
                         {voidConfirmId === entry.id ? (
@@ -197,7 +197,7 @@ export function FosMyLedgerClient() {
 
       {dialog ? (
         <RecordEntryDialog isAdmin={false} initial={dialog.initial} existingEntries={data?.entries ?? []} onClose={() => setDialog(null)}
-          onSaved={(entry) => { showToast(`已记录 ${formatCny(entry.amountCny)}`); void load() }} />
+          onSaved={(entry) => { showToast(`已记录 ${formatCnyAsPoints(entry.amountCny)}`); void load() }} />
       ) : null}
       {toast ? <div className="fixed bottom-6 left-1/2 z-[100200] -translate-x-1/2 rounded-[9px] border border-white/[.12] bg-[rgb(var(--nori-bg-3))] px-4 py-2 text-[12px] text-white shadow-lg" role="status">{toast}</div> : null}
     </FosShell>

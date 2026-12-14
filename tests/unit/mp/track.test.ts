@@ -126,21 +126,23 @@ describe('ingestEvents', () => {
     expect(rows[3].clientTs.getTime()).toBe(NOW)
   })
 
-  it('truncates values to int32 and only accepts boolean flags', async () => {
+  it('clamps event values per event type and only accepts boolean flags', async () => {
     await ingestEvents({
       anonId: 'anon1',
       events: [
         event({ name: 'rate', v: 4.9, f: true }),
         event({ name: 'rate', v: 3e9 }),
-        event({ name: 'rate', v: -3e9 }),
+        event({ name: 'play_exit', v: 99_999 }),
+        event({ name: 'play_exit', v: -50 }),
         event({ name: 'rate', v: '5', f: 'true' }),
       ],
     }, null)
     const rows = prismaMock.mpEvent.createMany.mock.calls[0][0].data as Array<{ value: number | null; flag: boolean | null }>
     expect(rows[0]).toMatchObject({ value: 4, flag: true })
-    expect(rows[1].value).toBe(2147483647)
-    expect(rows[2].value).toBe(-2147483648)
-    expect(rows[3]).toMatchObject({ value: null, flag: null })
+    expect(rows[1].value).toBeNull()
+    expect(rows[2].value).toBe(7200)
+    expect(rows[3].value).toBe(0)
+    expect(rows[4]).toMatchObject({ value: null, flag: null })
   })
 
   it('truncates strings to column widths by code point', async () => {

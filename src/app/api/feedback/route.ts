@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
+import { getWorkspaceActor } from '@/lib/collaboration/access'
 import {
   appendFeedbackRecord,
   isFeedbackStatus,
@@ -16,7 +18,7 @@ function trimText(value: unknown, limit: number) {
 }
 
 function makeId() {
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  return `fb_${randomUUID()}`
 }
 
 export const GET = apiHandler(async () => {
@@ -34,6 +36,7 @@ export const POST = apiHandler(async (request: NextRequest) => {
   const authResult = await requireUserAuth()
   if (isErrorResponse(authResult)) return authResult
 
+  const actor = getWorkspaceActor(authResult.session)
   const userId = authResult.session.user.id
   const body = await request.json().catch(() => ({})) as Record<string, unknown>
   const type = isFeedbackType(body.type) ? body.type : 'bug'
@@ -44,7 +47,11 @@ export const POST = apiHandler(async (request: NextRequest) => {
   const title = rawTitle || (rawDescription ? rawDescription.split('\n')[0].slice(0, 40) : (attachments.length > 0 ? `截图反馈（${attachments.length} 张）` : ''))
   const route = trimText(body.route, 240)
   const userAgent = trimText(body.userAgent, 320)
-  const context = normalizeFeedbackContext(body.context)
+  const sanitizedContext = normalizeFeedbackContext(body.context)
+  const context = {
+    ...(sanitizedContext || {}),
+    submittedByActorId: actor.actorId,
+  }
 
   if (!title || !description) {
     throw new ApiError('INVALID_PARAMS', {
@@ -53,8 +60,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
   }
 
   const createdAt = new Date().toISOString()
+  // ADM-050: Always generate server-side ID so callers cannot overwrite existing feedback entries.
   const records = await appendFeedbackRecord(userId, {
-    id: trimText(body.id, 80) || makeId(),
+    id: makeId(),
     type,
     title,
     description,
@@ -86,7 +94,17 @@ export const PATCH = apiHandler(async (request: NextRequest) => {
     })
   }
 
-  const records = await updateFeedbackRecordStatus(authResult.session.user.id, id, status)
+  const actor = getWorkspaceActor(authResult.session)
+  const records = await updateFeedbackRecordStatus(authResult.session.user.id, id, status, {
+    actorId: actor.actorId,
+    isManagement: actor.isManagement,
+  })
+  if (records === null) {
+    throw new ApiError('NOT_FOUND', { message: '反馈记录不存在。' })
+  }
+  if (records === 'FORBIDDEN') {
+    throw new ApiError('FORBIDDEN', { message: '仅管理员或反馈提交者本人可修改状态。' })
+  }
   return NextResponse.json({
     success: true,
     records,

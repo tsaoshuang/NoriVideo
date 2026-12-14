@@ -12,6 +12,9 @@ vi.mock('next-auth/react', () => ({
 vi.mock('@/contexts/ToastContext', () => ({ ToastProvider: () => null }))
 vi.mock('@/components/providers/QueryProvider', () => ({ QueryProvider: () => null }))
 vi.mock('@/components/OldBrowserNotice', () => ({ OldBrowserNotice: () => null }))
+vi.mock('@/components/billing/GlobalPaywallModal', () => ({ GlobalPaywallModal: () => null }))
+vi.mock('@/components/billing/PersonalAccessGateModal', () => ({ PersonalAccessGateModal: () => null }))
+vi.mock('@/components/distribution/ReferralCaptureBootstrap', () => ({ ReferralCaptureBootstrap: () => null }))
 
 describe('account session refresh', () => {
   it('refreshes changed staff roles without requiring a manual page reload', () => {

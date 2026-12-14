@@ -1,7 +1,25 @@
-import type { DeleteObjectsResult, SignedUrlParams, StorageProvider, UploadObjectParams, UploadObjectResult } from '@/lib/storage/types'
+import { createWriteStream } from 'node:fs'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { Readable, Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web'
+import type {
+  AbortMultipartUploadParams,
+  CompleteMultipartUploadParams,
+  DeleteObjectsResult,
+  InitiateMultipartUploadParams,
+  SignedMultipartPartUrlParams,
+  SignedPutObjectUrlParams,
+  SignedUrlParams,
+  StorageProvider,
+  UploadMultipartPartParams,
+  UploadObjectParams,
+  UploadObjectResult,
+} from '@/lib/storage/types'
 import { normalizeKey, requireEnv, streamToBuffer, toFetchableUrl } from '@/lib/storage/utils'
 import { createHash, createHmac } from 'node:crypto'
-import { getServiceStorageConfig, type ServiceConfigStorageTos } from '@/lib/service-config'
+import { getServiceStorageConfig, type ServiceConfigStorageTos, type TosCdnAuthType } from '@/lib/service-config'
 
 interface NormalizedEndpoint {
   endpoint: string
@@ -40,12 +58,27 @@ function readConfiguredOptionalEndpoint(config: ServiceConfigStorageTos | undefi
   return readOptionalEndpoint(envName)
 }
 
+function normalizeOptionalCdnDomain(raw: string | undefined): string | null {
+  const trimmed = raw?.trim().replace(/\/+$/, '') || ''
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+    return parsed.origin.replace(/\/+$/, '')
+  } catch {
+    return null
+  }
+}
+
 export class TosStorageProvider implements StorageProvider {
   readonly kind = 'tos' as const
 
   private readonly bucket: string
   private readonly endpoint: NormalizedEndpoint
   private readonly publicEndpoint: NormalizedEndpoint | null
+  private readonly cdnDomain: string | null
+  private readonly cdnAuthType: TosCdnAuthType
+  private readonly cdnAuthKey: string | null
   private readonly region: string
   private readonly accessKeyId: string
   private readonly secretAccessKey: string
@@ -55,13 +88,57 @@ export class TosStorageProvider implements StorageProvider {
     const tosConfig = getServiceStorageConfig()?.tos
     this.endpoint = normalizeEndpoint(readConfiguredValue(tosConfig, 'endpoint', 'TOS_ENDPOINT'))
     this.publicEndpoint = readConfiguredOptionalEndpoint(tosConfig, 'publicEndpoint', 'TOS_PUBLIC_ENDPOINT')
+    this.cdnDomain = normalizeOptionalCdnDomain(
+      (typeof tosConfig?.cdnDomain === 'string' && tosConfig.cdnDomain.trim())
+        ? tosConfig.cdnDomain
+        : process.env.TOS_CDN_DOMAIN,
+    )
+    const rawAuthType = (typeof tosConfig?.cdnAuthType === 'string' && tosConfig.cdnAuthType.trim())
+      ? tosConfig.cdnAuthType.trim()
+      : (process.env.TOS_CDN_AUTH_TYPE?.trim() || 'none')
+    this.cdnAuthType = rawAuthType === 'volc-type-a' ? 'volc-type-a' : 'none'
+    const rawAuthKey = (typeof tosConfig?.cdnAuthKey === 'string' && tosConfig.cdnAuthKey.trim())
+      ? tosConfig.cdnAuthKey.trim()
+      : (process.env.TOS_CDN_AUTH_KEY?.trim() || '')
+    this.cdnAuthKey = rawAuthKey || null
     this.accessKeyId = readConfiguredValue(tosConfig, 'accessKey', 'TOS_ACCESS_KEY')
     this.secretAccessKey = readConfiguredValue(tosConfig, 'secretKey', 'TOS_SECRET_KEY')
     this.bucket = readConfiguredValue(tosConfig, 'bucket', 'TOS_BUCKET')
     this.region = readConfiguredValue(tosConfig, 'region', 'TOS_REGION')
+    if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(this.bucket)) {
+      throw new Error('INVALID_TOS_BUCKET')
+    }
+    if (!/^[a-z0-9-]{2,64}$/.test(this.region)) {
+      throw new Error('INVALID_TOS_REGION')
+    }
     this.forcePathStyle = typeof tosConfig?.forcePathStyle === 'boolean'
       ? tosConfig.forcePathStyle
       : process.env.TOS_FORCE_PATH_STYLE === 'true'
+  }
+
+  /**
+   * Builds a clean Volcengine CDN read/playback URL without TOS SigV4 params
+   * or `<bucket>.` prefix so CDN edge cache hit rate reaches 100%.
+   * Strictly read-only: write/upload/delete/server-fetch paths always hit TOS origin.
+   */
+  buildCdnPlaybackUrl(key: string, expiresInSeconds: number, signingBucketSeconds?: number): string | null {
+    if (!this.cdnDomain) return null
+    const encodedKey = encodeStoragePath(normalizeKey(key))
+    const baseUrl = `${this.cdnDomain}/${encodedKey}`
+    if (this.cdnAuthType === 'volc-type-a' && this.cdnAuthKey) {
+      const bucket = typeof signingBucketSeconds === 'number' && Number.isFinite(signingBucketSeconds) && signingBucketSeconds > 0
+        ? Math.floor(signingBucketSeconds)
+        : 0
+      const nowMs = bucket > 0
+        ? Math.floor(Date.now() / (bucket * 1000)) * bucket * 1000
+        : Date.now()
+      const ttl = Math.max(1, Math.floor(expiresInSeconds)) + bucket
+      const exp = Math.floor(nowMs / 1000) + ttl
+      const t = exp.toString(16)
+      const sign = md5Hex(`${this.cdnAuthKey}/${encodedKey}${t}`)
+      return `${baseUrl}?sign=${sign}&t=${t}`
+    }
+    return baseUrl
   }
 
   private objectUrl(key: string, endpoint: NormalizedEndpoint = this.endpoint): URL {
@@ -121,6 +198,8 @@ export class TosStorageProvider implements StorageProvider {
     body?: Buffer
     contentType?: string
     unsignedPayload?: boolean
+    timeoutMs?: number
+    signal?: AbortSignal
   }): Promise<Response> {
     const headers = this.signRequest({
       method: input.method,
@@ -129,10 +208,20 @@ export class TosStorageProvider implements StorageProvider {
       unsignedPayload: input.unsignedPayload,
       headers: input.contentType ? { 'content-type': input.contentType } : undefined,
     })
+    const timeoutMs = input.timeoutMs ?? (input.method === 'DELETE' ? 30_000 : 180_000)
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
+    const signal = input.signal
+      ? AbortSignal.any([input.signal, timeoutSignal])
+      : timeoutSignal
+    const bodyView = input.body
+      ? new Uint8Array(input.body.buffer as ArrayBuffer, input.body.byteOffset, input.body.byteLength)
+      : undefined
     const res = await fetch(input.url, {
       method: input.method,
       headers,
-      body: input.body ? new Uint8Array(input.body) : undefined,
+      body: bodyView,
+      redirect: 'error',
+      signal,
     })
     if (!res.ok) {
       const text = await res.text().catch(() => '')
@@ -217,6 +306,163 @@ export class TosStorageProvider implements StorageProvider {
     return await streamToBuffer(res.body)
   }
 
+  async downloadObjectToFile(
+    key: string,
+    destPath: string,
+    signal?: AbortSignal,
+  ): Promise<{ sizeBytes: number }> {
+    const res = await this.signedFetch({
+      method: 'GET',
+      url: this.objectUrl(normalizeKey(key)),
+      unsignedPayload: true,
+      timeoutMs: 15 * 60_000,
+      signal,
+    })
+    if (!res.body) {
+      throw new Error('TOS_GET_EMPTY_BODY: 对象存储下载流为空')
+    }
+    await fs.mkdir(path.dirname(destPath), { recursive: true })
+    let sizeBytes = 0
+    const counter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        sizeBytes += chunk.byteLength
+        callback(null, chunk)
+      },
+    })
+    const source = Readable.fromWeb(res.body as unknown as NodeWebReadableStream<Uint8Array>)
+    const sink = createWriteStream(destPath)
+    try {
+      await pipeline(source, counter, sink, ...(signal ? [{ signal }] : []))
+      return { sizeBytes }
+    } catch (error) {
+      await fs.rm(destPath, { force: true }).catch(() => undefined)
+      throw error
+    }
+  }
+
+  async initiateMultipartUpload(params: InitiateMultipartUploadParams): Promise<{ uploadId: string }> {
+    const key = normalizeKey(params.key)
+    const url = this.objectUrl(key)
+    url.searchParams.set('uploads', '')
+    const res = await this.signedFetch({
+      method: 'POST',
+      url,
+      contentType: params.contentType,
+      unsignedPayload: true,
+      timeoutMs: 30_000,
+    })
+    const rawText = await res.text()
+    let uploadId = ''
+    try {
+      const parsed = JSON.parse(rawText) as { UploadId?: unknown; uploadId?: unknown }
+      if (typeof parsed.UploadId === 'string') uploadId = parsed.UploadId.trim()
+      else if (typeof parsed.uploadId === 'string') uploadId = parsed.uploadId.trim()
+    } catch {
+      const xmlMatch = rawText.match(/<UploadId>([^<]+)<\/UploadId>/i)
+      if (xmlMatch?.[1]) uploadId = xmlMatch[1].trim()
+    }
+    if (!uploadId) {
+      throw new Error(`TOS_MULTIPART_INIT_INVALID: 未返回 UploadId (${rawText.slice(0, 200)})`)
+    }
+    return { uploadId }
+  }
+
+  private signPresignedPutUrl(url: URL, expiresInSeconds: number): string {
+    const now = new Date()
+    const amzDate = toAmzDate(now)
+    const dateStamp = amzDate.slice(0, 8)
+    const credentialScope = `${dateStamp}/${this.region}/tos/request`
+    url.searchParams.set('X-Tos-Algorithm', 'TOS4-HMAC-SHA256')
+    url.searchParams.set('X-Tos-Content-Sha256', 'UNSIGNED-PAYLOAD')
+    url.searchParams.set('X-Tos-Credential', `${this.accessKeyId}/${credentialScope}`)
+    url.searchParams.set('X-Tos-Date', amzDate)
+    url.searchParams.set('X-Tos-Expires', String(Math.min(604800, Math.max(60, Math.floor(expiresInSeconds)))))
+    url.searchParams.set('X-Tos-SignedHeaders', 'host')
+    const canonicalRequest = [
+      'PUT',
+      url.pathname,
+      canonicalTosQuery(url.searchParams),
+      `host:${url.host}\n`,
+      'host',
+      'UNSIGNED-PAYLOAD',
+    ].join('\n')
+    const stringToSign = [
+      'TOS4-HMAC-SHA256',
+      amzDate,
+      credentialScope,
+      sha256Hex(canonicalRequest),
+    ].join('\n')
+    url.searchParams.set('X-Tos-Signature', hmacHex(signingKey(this.secretAccessKey, dateStamp, this.region, 'tos'), stringToSign))
+    return url.toString()
+  }
+
+  async getSignedPutObjectUrl(params: SignedPutObjectUrlParams): Promise<string> {
+    const key = normalizeKey(params.key)
+    const url = this.objectUrl(key, this.publicEndpoint || this.endpoint)
+    return this.signPresignedPutUrl(url, params.expiresInSeconds)
+  }
+
+  async getSignedMultipartPartUrl(params: SignedMultipartPartUrlParams): Promise<string> {
+    const key = normalizeKey(params.key)
+    const url = this.objectUrl(key, this.publicEndpoint || this.endpoint)
+    url.searchParams.set('partNumber', String(Math.floor(params.partNumber)))
+    url.searchParams.set('uploadId', params.uploadId)
+    return this.signPresignedPutUrl(url, params.expiresInSeconds)
+  }
+
+  async uploadMultipartPart(params: UploadMultipartPartParams): Promise<{ etag: string }> {
+    const key = normalizeKey(params.key)
+    const url = this.objectUrl(key)
+    url.searchParams.set('partNumber', String(Math.floor(params.partNumber)))
+    url.searchParams.set('uploadId', params.uploadId)
+    const res = await this.signedFetch({
+      method: 'PUT',
+      url,
+      body: params.body,
+      unsignedPayload: true,
+      timeoutMs: 180_000,
+    })
+    const etag = res.headers.get('etag')?.trim() || ''
+    if (!etag) {
+      throw new Error(`TOS_MULTIPART_PART_MISSING_ETAG: 分片 ${params.partNumber} 未返回 ETag`)
+    }
+    return { etag }
+  }
+
+  async completeMultipartUpload(params: CompleteMultipartUploadParams): Promise<{ key: string }> {
+    const key = normalizeKey(params.key)
+    const url = this.objectUrl(key)
+    url.searchParams.set('uploadId', params.uploadId)
+    const sortedParts = [...params.parts]
+      .sort((a, b) => a.partNumber - b.partNumber)
+      .map((part) => ({
+        PartNumber: Math.floor(part.partNumber),
+        ETag: part.etag.trim(),
+      }))
+    const payload = Buffer.from(JSON.stringify({ Parts: sortedParts }), 'utf8')
+    await this.signedFetch({
+      method: 'POST',
+      url,
+      body: payload,
+      contentType: 'application/json',
+      unsignedPayload: true,
+      timeoutMs: 120_000,
+    })
+    return { key }
+  }
+
+  async abortMultipartUpload(params: AbortMultipartUploadParams): Promise<void> {
+    const key = normalizeKey(params.key)
+    const url = this.objectUrl(key)
+    url.searchParams.set('uploadId', params.uploadId)
+    await this.signedFetch({
+      method: 'DELETE',
+      url,
+      unsignedPayload: true,
+      timeoutMs: 30_000,
+    })
+  }
+
   async objectExists(key: string): Promise<boolean> {
     const url = this.objectUrl(normalizeKey(key))
     const headers = this.signRequest({
@@ -224,7 +470,12 @@ export class TosStorageProvider implements StorageProvider {
       url,
       unsignedPayload: true,
     })
-    const res = await fetch(url, { method: 'HEAD', headers })
+    const res = await fetch(url, {
+      method: 'HEAD',
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000),
+    })
     if (res.ok) return true
     if (res.status === 404) return false
     const text = await res.text().catch(() => '')
@@ -233,18 +484,59 @@ export class TosStorageProvider implements StorageProvider {
 
   extractStorageKey(input: string | null | undefined): string | null {
     if (!input) return null
-    if (!input.startsWith('http') && !input.startsWith('/')) {
-      return normalizeKey(input)
+    const trimmed = input.trim()
+    if (!trimmed) return null
+    if (trimmed.startsWith('/')) return null
+
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+      try {
+        return normalizeKey(trimmed) || null
+      } catch {
+        return null
+      }
+    }
+
+    if (!/^https?:\/\//i.test(trimmed)) {
+      return null
     }
 
     try {
-      const parsed = new URL(input)
-      let pathname = parsed.pathname.replace(/^\/+/, '')
+      const parsed = new URL(trimmed)
+      const host = parsed.host.toLowerCase()
+      const endpoints = [this.endpoint, this.publicEndpoint].filter(
+        (ep): ep is NormalizedEndpoint => Boolean(ep),
+      )
+      const decodedPath = parsed.pathname
+        .replace(/^\/+/, '')
+        .split('/')
+        .map((segment) => decodeURIComponent(segment))
+        .join('/')
+      const bucketLower = this.bucket.toLowerCase()
       const bucketPrefix = `${this.bucket}/`
-      if (pathname.startsWith(bucketPrefix)) {
-        pathname = pathname.slice(bucketPrefix.length)
+
+      if (this.cdnDomain) {
+        try {
+          const cdnHost = new URL(this.cdnDomain).host.toLowerCase()
+          if (host === cdnHost) {
+            return decodedPath ? normalizeKey(decodedPath) || null : null
+          }
+        } catch {
+          // ignore malformed cdnDomain
+        }
       }
-      return normalizeKey(pathname) || null
+
+      for (const ep of endpoints) {
+        const epHost = ep.endpoint.toLowerCase()
+        if (host === `${bucketLower}.${epHost}`) {
+          return decodedPath ? normalizeKey(decodedPath) || null : null
+        }
+        if (host === epHost) {
+          if (!decodedPath.startsWith(bucketPrefix)) return null
+          const keyPart = decodedPath.slice(bucketPrefix.length)
+          return keyPart ? normalizeKey(keyPart) || null : null
+        }
+      }
+      return null
     } catch {
       return null
     }
@@ -259,6 +551,10 @@ export class TosStorageProvider implements StorageProvider {
     const random = Math.random().toString(36).slice(2, 8)
     return `images/${params.prefix}-${timestamp}-${random}.${params.ext}`
   }
+}
+
+function md5Hex(value: string | Buffer): string {
+  return createHash('md5').update(value).digest('hex')
 }
 
 function sha256Hex(value: string | Buffer): string {

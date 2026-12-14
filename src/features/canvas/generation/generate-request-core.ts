@@ -10,8 +10,12 @@ export type CanvasGenerationModelOption = {
   tier?: 'mini' | 'fast' | 'standard' | 'pro'
   options: Record<string, Array<string | number | boolean>>
   firstLastFrame?: boolean
+  soundPolicy?: 'default-on' | 'provider' | null
   supportGenerateAudio?: boolean
   supportsInpaint?: boolean
+  supportsOmniReferenceTaskMode?: boolean
+  supportsAdaptiveAspectRatio?: boolean
+  supportsAudioOnlyReference?: boolean
   inputSchema?: CanvasGenerationInputSchema
   audioModes?: AudioMode[]
   configured?: boolean
@@ -21,6 +25,7 @@ export type CanvasGenerationModelOption = {
   healthMessage?: string | null
   healthCheckedAt?: string | null
   runtimeModelKey?: string | null
+  referenceSyntax?: 'seedance' | 'wan'
   minDurationSeconds?: number | null
   maxDurationSeconds?: number | null
   durationStepSeconds?: number | null
@@ -191,7 +196,7 @@ export function buildCanvasGenerateRequest(input: CanvasGenerateRequest): Canvas
   return { ...input, count: input.storyboard ? normalizeStoryboardCount(input.count) : input.count }
 }
 
-type QuoteInput = Pick<CanvasGenerateRequest, 'type' | 'modelKey' | 'count' | 'storyboard' | 'resolution' | 'quality' | 'duration' | 'superresolveTarget' | 'inputMode' | 'generateAudio' | 'referenceNodeIds' | 'audioMode' | 'prompt'>
+type QuoteInput = { providerControlsSound?: boolean } & Pick<CanvasGenerateRequest, 'type' | 'modelKey' | 'count' | 'storyboard' | 'resolution' | 'quality' | 'duration' | 'superresolveTarget' | 'inputMode' | 'generateAudio' | 'referenceNodeIds' | 'audioMode' | 'prompt'>
 
 export function buildQuoteParams(input: QuoteInput, referenceNodes: CanvasFlowNode[]) {
   const { type, modelKey, count, storyboard, resolution, quality, duration, superresolveTarget, inputMode, generateAudio, referenceNodeIds, audioMode, prompt } = input
@@ -206,7 +211,7 @@ export function buildQuoteParams(input: QuoteInput, referenceNodes: CanvasFlowNo
     if (superresolveTarget) params.set('superresolveTarget', superresolveTarget)
     params.set('duration', String(duration))
     params.set('generationMode', inputMode === 'firstlastframe' ? 'firstlastframe' : 'normal')
-    params.set('generateAudio', String(generateAudio))
+    if (!input.providerControlsSound) params.set('generateAudio', String(generateAudio))
     const inputVideoSeconds = quoteInputVideoSeconds(referenceNodeIds, referenceNodes)
     if (inputVideoSeconds > 0) {
       params.set('containsVideoInput', 'true')

@@ -31,6 +31,7 @@ export const POST = apiHandler(async (
       kind: type,
       assetId: id,
       projectId,
+      userId: authResult.session.user.id,
       newName,
     })
     return NextResponse.json({ success: true })

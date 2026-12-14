@@ -5,6 +5,7 @@ import { apiHandler, ApiError } from '@/lib/api-errors'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { requireCanvasInProject } from '@/lib/canvas/access'
 import { recordCanvasSnapshotInTransaction } from '@/lib/canvas/persistence'
+import { sortAndStripCreatedAt } from '@/lib/canvas/sort-rows'
 import { canvasProductionEdgeId, canvasProductionNodeId } from '@/lib/canvas/production-ids'
 import { removeDeletedCanvasGroupMembers } from '@/lib/canvas/group-membership'
 import { projectReadWhere } from '@/lib/collaboration/access'
@@ -367,7 +368,7 @@ export const POST = apiHandler(async (
       })
     }
 
-    const [canvas, syncedNodes, syncedEdges] = await Promise.all([
+    const [canvas, rawSyncedNodes, rawSyncedEdges] = await Promise.all([
       tx.canvas.findUniqueOrThrow({
         where: { id: canvasId },
         select: {
@@ -385,7 +386,6 @@ export const POST = apiHandler(async (
       }),
       tx.canvasNode.findMany({
         where: { canvasId },
-        orderBy: { createdAt: 'asc' },
         select: {
           id: true,
           canvasId: true,
@@ -398,11 +398,11 @@ export const POST = apiHandler(async (
           runId: true,
           mediaObjectId: true,
           parentNodeId: true,
+          createdAt: true,
         },
       }),
       tx.canvasEdge.findMany({
         where: { canvasId },
-        orderBy: { createdAt: 'asc' },
         select: {
           id: true,
           canvasId: true,
@@ -411,9 +411,12 @@ export const POST = apiHandler(async (
           sourceHandle: true,
           targetHandle: true,
           role: true,
+          createdAt: true,
         },
       }),
     ])
+    const syncedNodes = sortAndStripCreatedAt(rawSyncedNodes)
+    const syncedEdges = sortAndStripCreatedAt(rawSyncedEdges)
 
     await recordCanvasSnapshotInTransaction(tx, {
       canvasId,

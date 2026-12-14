@@ -7,6 +7,7 @@ type MessageHandler = (message: string) => void
 class SharedSubscriber {
   private readonly subscriber: Redis
   private readonly listeners = new Map<string, Map<number, MessageHandler>>()
+  private readonly subscribePromises = new Map<string, Promise<void>>()
   private listenerSeq = 1
 
   constructor() {
@@ -40,11 +41,18 @@ class SharedSubscriber {
     const listenerId = this.listenerSeq++
     channelListeners.set(listenerId, handler)
 
+    let subscribePromise = this.subscribePromises.get(channel)
+    if (!subscribePromise) {
+      subscribePromise = this.subscriber.subscribe(channel).then(() => undefined)
+      this.subscribePromises.set(channel, subscribePromise)
+    }
+
     try {
-      if (channelListeners.size === 1) {
-        await this.subscriber.subscribe(channel)
-      }
+      await subscribePromise
     } catch (error) {
+      if (this.subscribePromises.get(channel) === subscribePromise) {
+        this.subscribePromises.delete(channel)
+      }
       channelListeners.delete(listenerId)
       if (channelListeners.size === 0) {
         this.listeners.delete(channel)
@@ -60,6 +68,7 @@ class SharedSubscriber {
       if (listeners.size > 0) return
 
       this.listeners.delete(channel)
+      this.subscribePromises.delete(channel)
       try {
         await this.subscriber.unsubscribe(channel)
       } catch {}

@@ -4,6 +4,7 @@ import { prisma } from '@/lib/prisma'
 import { requireProjectAuth, requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { encodeImageUrls } from '@/lib/contracts/image-urls-contract'
 import { resolveMediaRefFromLegacyValue } from '@/lib/media/service'
+import { assertOwnedMediaValueForWrite } from '@/lib/media/storage-ownership'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { PRIMARY_APPEARANCE_INDEX, isArtStyleValue, isCustomArtStyleValue, type ArtStyleValue } from '@/lib/constants'
 import { resolveTaskLocale } from '@/lib/task/resolve-locale'
@@ -183,6 +184,17 @@ export const POST = apiHandler(async (
       }),
     }
   })
+
+  if (uploadDirect && allReferenceImages.length > 0) {
+    for (const img of allReferenceImages) {
+      await assertOwnedMediaValueForWrite({
+        rawValue: img,
+        workspaceOwnerId: authResult.session.user.id,
+        projectId,
+        allowExternalHttps: false,
+      })
+    }
+  }
 
   // 创建初始形象（独立表）
   const descText = description || `${name} 的角色设定`

@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
-import { forbidden, isErrorResponse, requireAdminAuth } from '@/lib/api-auth'
+import { forbidden, isErrorResponse, requireTeamManagerAuth } from '@/lib/api-auth'
 import { logInfo } from '@/lib/logging/core'
-import { normalizeAccountRole } from '@/lib/account/permissions'
 import { getActivityOverview } from '@/lib/account/activity-stats'
 import {
   buildActivityCsv,
@@ -16,12 +15,11 @@ const NO_STORE_HEADERS = {
 }
 
 export const GET = apiHandler(async (request: NextRequest) => {
-  const authResult = await requireAdminAuth()
+  const authResult = await requireTeamManagerAuth()
   if (isErrorResponse(authResult)) return authResult
 
-  // 工作监督只对管理员开放；平台超管与项目组长都不可见。
-  if (normalizeAccountRole(authResult.session.user.role) !== 'admin') {
-    return forbidden('仅管理员可以查看工作监督。')
+  if (authResult.session.user.role === 'super_admin') {
+    return forbidden('仅团队管理员可以查看工作监督。')
   }
 
   const managerId = authResult.session.user.actorId || authResult.session.user.id

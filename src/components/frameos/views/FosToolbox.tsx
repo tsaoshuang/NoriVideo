@@ -44,6 +44,8 @@ import {
   CANVAS_IMAGE_ASPECT_RATIOS,
   CANVAS_IMAGE_QUALITIES,
   CANVAS_IMAGE_RESOLUTIONS,
+  CANVAS_VIDEO_DURATION_MAX,
+  CANVAS_VIDEO_DURATION_MIN,
   CANVAS_VIDEO_RESOLUTIONS,
   canvasVideoAspectRatioOptions,
   isSeedance25VideoModelKey,
@@ -75,6 +77,9 @@ interface ModelItem {
   options: Record<string, Array<string | number | boolean>>
   firstLastFrame: boolean
   supportGenerateAudio: boolean
+  supportsOmniReferenceTaskMode?: boolean
+  supportsAdaptiveAspectRatio?: boolean
+  supportsAudioOnlyReference?: boolean
   inputSchema?: CanvasGenerationInputSchema
   configured?: boolean
   available?: boolean
@@ -105,10 +110,19 @@ const TABS: Array<{ key: ToolTab; label: string; icon: AppIconName }> = [
   { key: 'video', label: '视频生成', icon: 'videoWide' },
   { key: 'material', label: '资产库', icon: 'folderOpen' },
 ]
-const TOOLBOX_VIDEO_DURATIONS = Array.from({ length: 27 }, (_, index) => index + 4)
+const TOOLBOX_VIDEO_DURATIONS = Array.from(
+  { length: CANVAS_VIDEO_DURATION_MAX - CANVAS_VIDEO_DURATION_MIN + 1 },
+  (_, index) => index + CANVAS_VIDEO_DURATION_MIN,
+)
 
 function modelSelectLabel(model: ModelItem) {
   return model.name
+}
+
+function parsePositiveIntegerOptions(values: readonly unknown[] | undefined): number[] {
+  return Array.from(new Set(
+    (values || []).map(Number).filter((value) => Number.isInteger(value) && value > 0),
+  )).sort((left, right) => left - right)
 }
 
 function resolutionLabel(value: string) {
@@ -117,7 +131,7 @@ function resolutionLabel(value: string) {
 
 function SelectField({ label, value, options, onChange, loading = false }: { label: string; value: string; options: Array<{ value: string; label: string; disabled?: boolean }>; onChange: (value: string) => void; loading?: boolean }) {
   const hasSelectable = options.some((option) => !option.disabled)
-  return <label className="block"><span className="mb-2 block text-[13px] font-medium text-white">{label}</span><select className="fos-input" disabled={loading || !hasSelectable} value={value} onChange={(event) => onChange(event.target.value)}>{!hasSelectable ? <option value="">{loading ? '正在读取模型…' : '暂无已配置模型'}</option> : null}{options.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}</select>{!loading && !hasSelectable ? <span className="mt-1.5 block text-[11px] leading-5 text-amber-300/80">请让平台管理员先在“服务配置 → 业务模型路由”中接入对应模型。</span> : null}</label>
+  return <label className="block"><span className="mb-2 block text-[13px] font-medium text-white">{label}</span><select className="fos-input" disabled={loading || !hasSelectable} value={value} onChange={(event) => onChange(event.target.value)}>{!hasSelectable ? <option value="">{loading ? '正在读取模型…' : '暂无已配置模型'}</option> : null}{options.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}</select>{!loading && !hasSelectable ? <span className="mt-1.5 block text-[11px] leading-5 text-[var(--fos-warning)]">请让平台管理员先在“服务配置 → 业务模型路由”中接入对应模型。</span> : null}</label>
 }
 
 function SegRow({ label, options, value, onChange, formatOption }: { label: string; options: string[]; value: string; onChange: (value: string) => void; formatOption?: (value: string) => string }) {
@@ -182,11 +196,11 @@ function ReferenceStrip({ materials, onAdd, onRemove, label, limit, hint, hintAc
           const voiceState = characterVoiceBindingState(material)
           const typeLabel = material.type === 'image' ? '图' : material.type === 'video' ? '视频' : material.type === 'audio' ? '音频' : '3D'
           return (
-            <div key={material.id} className="relative flex h-[72px] w-[72px] items-center justify-center overflow-hidden rounded-lg border border-[var(--fos-border-mid)] bg-black/30" title={`${index + 1}. ${material.title || '未命名素材'} · ${material.type}`}>
-              {src && material.type === 'image' ? <MediaImage src={src} alt={material.title || ''} fill sizes="72px" style={{ objectFit: 'cover' }} /> : poster ? <img src={poster} alt="" loading="lazy" decoding="async" className="pointer-events-none h-full w-full object-cover" /> : material.type === 'video' ? <AppIcon name="video" className="h-7 w-7 text-violet-200/60" /> : material.type === 'audio' ? <AppIcon name="audioWave" className="h-7 w-7 text-emerald-200/60" /> : <AppIcon name="image" className="h-7 w-7 text-sky-200/45" />}
+            <div key={material.id} className="relative flex h-[72px] w-[72px] items-center justify-center overflow-hidden rounded-lg border border-[var(--fos-border-mid)] bg-[var(--fos-bg-4)]" title={`${index + 1}. ${material.title || '未命名素材'} · ${material.type}`}>
+              {src && material.type === 'image' ? <MediaImage src={src} alt={material.title || ''} fill sizes="72px" style={{ objectFit: 'cover' }} /> : poster ? <img src={poster} alt="" loading="lazy" decoding="async" className="pointer-events-none h-full w-full object-cover" /> : material.type === 'video' ? <AppIcon name="video" className="h-7 w-7 text-[var(--fos-hue-video)] opacity-75" /> : material.type === 'audio' ? <AppIcon name="audioWave" className="h-7 w-7 text-[var(--fos-hue-audio)] opacity-75" /> : <AppIcon name="image" className="h-7 w-7 text-[var(--fos-hue-image)] opacity-75" />}
               {voiceState ? (
                 <span
-                  className={`toolbox-ref-voice-badge absolute left-1 top-1 z-[2] inline-flex max-w-[44px] items-center gap-px overflow-hidden rounded border px-0.5 py-0.5 text-[8px] font-bold leading-none${voiceState === 'bound' ? ' border-violet-300/40 bg-violet-950/90 text-violet-100' : ' border-amber-300/45 bg-amber-950/90 text-amber-200'}`}
+                  className={`toolbox-ref-voice-badge absolute left-1 top-1 z-[2] inline-flex max-w-[44px] items-center gap-px overflow-hidden rounded border px-0.5 py-0.5 text-[8px] font-bold leading-none backdrop-blur-[3px]${voiceState === 'bound' ? ' border-[color-mix(in_srgb,var(--fos-info)_35%,transparent)] bg-[var(--fos-info-soft,rgb(15_23_42_/_0.88))] text-[var(--fos-info)]' : ' border-[color-mix(in_srgb,var(--fos-warning)_45%,transparent)] bg-[var(--fos-warning-soft)] text-[var(--fos-warning)]'}`}
                   title={voiceState === 'bound'
                     ? `已绑定角色音色${material.voice?.title ? `：${material.voice.title}` : ''}；全能参考且开启声音时会自动带入`
                     : '该角色未绑定音色；全能参考时不会带入音频'}
@@ -195,16 +209,16 @@ function ReferenceStrip({ materials, onAdd, onRemove, label, limit, hint, hintAc
                   <span className="truncate">{voiceState === 'bound' ? '音色' : '缺音色'}</span>
                 </span>
               ) : (
-                <span className="absolute left-1 top-1 rounded bg-black/70 px-1 text-[8px] text-white/70">{typeLabel}</span>
+                <span className="absolute left-1 top-1 rounded border border-[var(--fos-border-soft)] bg-[rgb(var(--nori-bg-2)/0.92)] px-1 text-[8px] text-[var(--fos-text-2)]">{typeLabel}</span>
               )}
-              <span className="absolute bottom-1 left-1 max-w-[54px] truncate rounded bg-black/70 px-1 text-[9px] text-white">{index + 1}. {material.title}</span>
-              <button type="button" className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white" onClick={() => onRemove(material.id)}><AppIcon name="close" className="h-3 w-3" /></button>
+              <span className="absolute bottom-1 left-1 max-w-[54px] truncate rounded border border-[var(--fos-border-soft)] bg-[rgb(var(--nori-bg-2)/0.92)] px-1 text-[9px] text-[var(--fos-text-1)]">{index + 1}. {material.title}</span>
+              <button type="button" className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full border border-[var(--fos-border-soft)] bg-[rgb(var(--nori-bg-2)/0.92)] text-[var(--fos-text-1)]" onClick={() => onRemove(material.id)}><AppIcon name="close" className="h-3 w-3" /></button>
             </div>
           )
         })}
         <button type="button" disabled={disabled || limit <= 0 || materials.length >= limit} aria-label={`选择${label.replace(/（.*?）/g, '')}`} onClick={onAdd} className="flex h-[72px] w-[72px] flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-[var(--fos-border-strong)] text-[var(--fos-text-4)] hover:border-[var(--fos-primary-border)] hover:text-[var(--fos-primary-text)] disabled:cursor-not-allowed disabled:opacity-40"><AppIcon name="plus" className="h-5 w-5" /><span className="text-[10px]">{disabled ? '模型不支持' : '素材库/本地'}</span></button>
       </div>
-      {hint ? <p className={`mt-1.5 text-[10px] leading-4${hintTone === 'warning' ? ' text-amber-300/90' : ' text-[var(--fos-text-4)]'}`}>{hint}{hintAction}</p> : null}
+      {hint ? <p className={`mt-1.5 text-[10px] leading-4${hintTone === 'warning' ? ' text-[var(--fos-warning)]' : ' text-[var(--fos-text-4)]'}`}>{hint}{hintAction}</p> : null}
     </div>
   )
 }
@@ -240,7 +254,7 @@ function ResultPane({ type, history, selectedAsset, loading, refreshRevision, pa
       <div className="relative flex min-h-[390px] flex-1 items-center justify-center overflow-hidden rounded-[12px] border border-[var(--fos-border-mid)] bg-[var(--fos-bg-2)]">
         {src && type === 'image' ? <MediaImage key={`${selected?.id}:${refreshRevision}`} src={src} alt="最近生成结果" fill sizes="900px" style={{ objectFit: 'contain' }} /> : null}
         {src && type === 'video' ? <video key={`${selected?.id}:${refreshRevision}`} src={src} controls playsInline className="h-full max-h-[560px] w-full object-contain" /> : null}
-        {!src ? <div className="max-w-[620px] px-8 text-center text-[var(--fos-text-4)]"><AppIcon name={type === 'image' ? 'imageLandscape' : 'videoWide'} className="mx-auto mb-3 h-16 w-16" /><div className="text-[14px]">{selectedStatus === 'failed' ? '本次生成失败' : latestActive ? `正在生成 ${latestActive.task?.progress || 0}%` : '设置参数后点击生成'}</div>{selectedStatus === 'failed' ? <div className="mt-3 break-words rounded-lg border border-red-400/20 bg-red-500/[.08] px-4 py-3 text-left text-[12px] leading-5 text-red-100"><div className="mb-1 font-bold text-red-200">失败原因{selectedFailureCode ? ` · ${selectedFailureCode}` : ''}</div><p>{selectedFailureMessage || '生成服务没有返回错误详情。请检查所选模型的服务状态、参考素材格式与账户余额后重试。'}</p>{selected?.task?.id ? <p className="mt-2 text-[10px] text-red-200/55">任务 ID：{selected.task.id}</p> : null}</div> : null}</div> : null}
+        {!src ? <div className="max-w-[620px] px-8 text-center text-[var(--fos-text-4)]"><AppIcon name={type === 'image' ? 'imageLandscape' : 'videoWide'} className="mx-auto mb-3 h-16 w-16" /><div className="text-[14px]">{selectedStatus === 'failed' ? '本次生成失败' : latestActive ? `正在生成 ${latestActive.task?.progress || 0}%` : '设置参数后点击生成'}</div>{selectedStatus === 'failed' ? <div className="mt-3 break-words rounded-lg border border-[color-mix(in_srgb,var(--fos-danger)_28%,transparent)] bg-[var(--fos-danger-soft)] px-4 py-3 text-left text-[12px] leading-5 text-[var(--fos-danger-text)]"><div className="mb-1 font-bold text-[var(--fos-danger-text)]">失败原因{selectedFailureCode ? ` · ${selectedFailureCode}` : ''}</div><p>{selectedFailureMessage || '生成服务没有返回错误详情。请检查所选模型的服务状态、参考素材格式与账户余额后重试。'}</p>{selected?.task?.id ? <p className="mt-2 text-[10px] text-[var(--fos-danger-text)] opacity-80">任务 ID：{selected.task.id}</p> : null}</div> : null}</div> : null}
       </div>
       {src && selected?.materialId ? <button type="button" className="fos-btn fos-btn-soft mt-3 self-start" disabled={downloading} onClick={() => {
         setDownloading(true)
@@ -254,7 +268,7 @@ function ResultPane({ type, history, selectedAsset, loading, refreshRevision, pa
           const resultPoster = asset.type === 'video' ? toVideoPosterUrl(asset.url, 480) : null
           const status = asset.task?.status || asset.status
           const summary = [trace.mode, trace.references.length > 0 ? `${trace.references.length} 个参考` : '', trace.costPoints !== null ? trace.costLabel : ''].filter(Boolean).join(' · ')
-          return <button type="button" key={asset.id} aria-label={`选择历史素材：${trace.title}`} aria-pressed={selected?.id === asset.id} onClick={() => onSelect(asset)} className={`overflow-hidden rounded-lg border bg-[var(--fos-bg-2)] text-left transition${selected?.id === asset.id ? ' border-[var(--fos-primary)] ring-1 ring-[var(--fos-primary-border)]' : ' border-[var(--fos-border-soft)] hover:border-[var(--fos-border-strong)]'}`}><div className="relative flex aspect-video items-center justify-center overflow-hidden bg-black/35">{resultSrc && asset.type === 'image' ? <MediaImage src={resultSrc} alt={trace.title} fill sizes="240px" style={{ objectFit: 'cover' }} /> : resultPoster ? <img src={resultPoster} alt="" loading="lazy" decoding="async" className="pointer-events-none h-full w-full object-cover" /> : <AppIcon name={asset.type === 'image' ? 'image' : 'video'} className="h-7 w-7 text-white/15" />}<span className="absolute right-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[9px] text-white">{status === 'completed' || status === 'ready' ? '完成' : status === 'failed' ? '失败' : `${asset.task?.progress || 0}%`}</span></div><div className="truncate px-2 pt-2 text-[11px] font-bold text-white" title={trace.title}>{trace.title}</div><div className="truncate px-2 pt-0.5 text-[9px] text-[var(--fos-text-4)]" title={summary}>{summary}</div>{status === 'failed' ? <p className="line-clamp-3 px-2 pb-2 pt-1 text-[10px] leading-4 text-red-200/80" title={trace.errorMessage || '生成服务未返回错误详情。'}>{trace.errorMessage || '生成服务未返回错误详情。'}</p> : <div className="h-2" />}</button>
+          return <button type="button" key={asset.id} aria-label={`选择历史素材：${trace.title}`} aria-pressed={selected?.id === asset.id} onClick={() => onSelect(asset)} className={`overflow-hidden rounded-lg border bg-[var(--fos-bg-2)] text-left transition${selected?.id === asset.id ? ' border-[var(--fos-primary)] ring-1 ring-[var(--fos-primary-border)]' : ' border-[var(--fos-border-soft)] hover:border-[var(--fos-border-strong)]'}`}><div className="relative flex aspect-video items-center justify-center overflow-hidden bg-[var(--fos-bg-4)]">{resultSrc && asset.type === 'image' ? <MediaImage src={resultSrc} alt={trace.title} fill sizes="240px" style={{ objectFit: 'cover' }} /> : resultPoster ? <img src={resultPoster} alt="" loading="lazy" decoding="async" className="pointer-events-none h-full w-full object-cover" /> : <AppIcon name={asset.type === 'image' ? 'image' : 'video'} className="h-7 w-7 text-[var(--fos-text-5)]" />}<span className="absolute right-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[9px] text-[#ffffff]">{status === 'completed' || status === 'ready' ? '完成' : status === 'failed' ? '失败' : `${asset.task?.progress || 0}%`}</span></div><div className="truncate px-2 pt-2 text-[11px] font-bold text-white" title={trace.title}>{trace.title}</div><div className="truncate px-2 pt-0.5 text-[9px] text-[var(--fos-text-4)]" title={summary}>{summary}</div>{status === 'failed' ? <p className="line-clamp-3 px-2 pb-2 pt-1 text-[10px] leading-4 text-[var(--fos-danger-text)]" title={trace.errorMessage || '生成服务未返回错误详情。'}>{trace.errorMessage || '生成服务未返回错误详情。'}</p> : <div className="h-2" />}</button>
         })}
       </div>
       <nav className="mt-4 flex items-center justify-between gap-3" aria-label="生成历史分页">
@@ -312,6 +326,8 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
   const hydratedDraftKeyRef = useRef('')
   const skipDraftWriteRef = useRef(false)
   const submitLockRef = useRef(false)
+  const explicitAudioModelSwitchRef = useRef('')
+  const prevVideoModelAudioRef = useRef<{ modelKey: string; supportGenerateAudio: boolean } | null>(null)
   const draftKey = useMemo(() => createToolboxDraftKey(
     // Browser sessions retain the actual login id. actorId is only injected
     // into server API auth contexts when ownership is remapped to a workspace.
@@ -362,6 +378,8 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
     const draft = readToolboxDraft(window.localStorage, draftKey, defaultToolboxInputMode(activeType))
     hydratedDraftKeyRef.current = draftKey
     skipDraftWriteRef.current = true
+    explicitAudioModelSwitchRef.current = ''
+    prevVideoModelAudioRef.current = null
     setTitle(draft?.title || '')
     setPrompt(draft?.prompt || '')
     setModelKey(draft?.modelKey || '')
@@ -433,8 +451,8 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
     if (selectedHistoryAsset?.type && selectedHistoryAsset.type !== activeType) setSelectedHistoryAsset(null)
   }, [activeType, selectedHistoryAsset?.type])
   const videoAspectRatios = useMemo(
-    () => canvasVideoAspectRatioOptions(modelKey, apiInputMode),
-    [apiInputMode, modelKey],
+    () => canvasVideoAspectRatioOptions(modelKey, apiInputMode, currentModel?.supportsAdaptiveAspectRatio),
+    [apiInputMode, currentModel?.supportsAdaptiveAspectRatio, modelKey],
   )
   const resolutionOptions = useMemo(() => {
     const configured = (currentModel?.options.resolution || []).map(String)
@@ -443,19 +461,14 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
       ? surface.filter((value) => configured.some((candidate) => candidate.toLowerCase() === value.toLowerCase()))
       : [...surface]
   }, [activeType, currentModel])
-  const durationOptions = useMemo(
-    () => (currentModel?.options.duration || []).map(Number).filter(Number.isFinite),
-    [currentModel],
-  )
   const fpsOptions = useMemo(
     () => (currentModel?.options.fps || []).map(Number).filter((value) => Number.isInteger(value) && value > 0),
     [currentModel],
   )
   const toolboxDurationOptions = useMemo(() => {
-    if (durationOptions.length === 0) return TOOLBOX_VIDEO_DURATIONS
-    const supported = new Set(durationOptions)
-    return TOOLBOX_VIDEO_DURATIONS.filter((duration) => supported.has(duration))
-  }, [durationOptions])
+    const parsed = parsePositiveIntegerOptions(currentModel?.options?.duration)
+    return parsed.length > 0 ? parsed : TOOLBOX_VIDEO_DURATIONS
+  }, [currentModel])
   const imageReferences = useMemo(() => references.filter((item) => item.type === 'image'), [references])
   const videoReferences = useMemo(() => references.filter((item) => item.type === 'video'), [references])
   const audioReferences = useMemo(() => references.filter((item) => item.type === 'audio'), [references])
@@ -509,6 +522,25 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
 
   const supportsGenerateAudio = currentModel?.supportGenerateAudio === true
   useEffect(() => {
+    if (configLoading || !currentModel) return
+    const prev = prevVideoModelAudioRef.current
+    prevVideoModelAudioRef.current = {
+      modelKey,
+      supportGenerateAudio: supportsGenerateAudio,
+    }
+    if (activeType !== 'video' || !supportsGenerateAudio) {
+      setGenerateAudio(false)
+      return
+    }
+    if (explicitAudioModelSwitchRef.current === modelKey) {
+      explicitAudioModelSwitchRef.current = ''
+      setGenerateAudio(true)
+      return
+    }
+    if (prev !== null && (!prev.supportGenerateAudio || prev.modelKey !== modelKey)) {
+      setGenerateAudio(true)
+      return
+    }
     const draft = draftKey ? readToolboxDraft(window.localStorage, draftKey) : null
     setGenerateAudio(resolveToolboxGenerateAudio({
       type: activeType,
@@ -517,7 +549,7 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
       draft,
     }))
     // Changing mode/resolution must not reset an unsaved sound checkbox.
-  }, [activeType, draftKey, modelKey, supportsGenerateAudio])
+  }, [activeType, configLoading, currentModel, draftKey, modelKey, supportsGenerateAudio])
 
   useEffect(() => {
     if (activeType !== 'video' || (inputMode !== 'firstlastframe' && inputMode !== 'image')) return
@@ -536,7 +568,7 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
   }, [activeType])
 
   useEffect(() => {
-    if (!draftKey || hydratedDraftKeyRef.current !== draftKey) return
+    if (!draftKey || hydratedDraftKeyRef.current !== draftKey || configLoading) return
     if (skipDraftWriteRef.current) {
       skipDraftWriteRef.current = false
       return
@@ -557,7 +589,7 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
       references,
     }), 180)
     return () => window.clearTimeout(timer)
-  }, [assetCategory, draftKey, duration, fps, generateAudio, inputMode, modelKey, prompt, quality, ratio, references, resolution, title])
+  }, [assetCategory, configLoading, draftKey, duration, fps, generateAudio, inputMode, modelKey, prompt, quality, ratio, references, resolution, title])
 
   const loadHistory = useCallback(async (manual = false, targetPage = historyPage) => {
     if (!workId || !projectId || tab === 'material') return
@@ -643,16 +675,39 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
 
   const applyHistoryAsset = useCallback((asset: ToolboxAsset) => {
     if (asset.type !== activeType) return
-    const draft = buildToolboxRegenerationDraft(asset, activeType)
-    if (!draft) return
+    const requestedModelKey = typeof asset.params?.modelKey === 'string' ? asset.params.modelKey : ''
     const availableModelKeys = currentModels
       .filter((model) => model.available !== false)
       .map((model) => model.modelKey)
     const effectiveModelKey = resolveToolboxRegenerationModelKey({
-      requestedModelKey: draft.modelKey,
+      requestedModelKey,
       modelId: asset.modelId,
       availableModelKeys,
     }) || modelKey
+    const targetModel = currentModels.find((model) => model.modelKey === effectiveModelKey)
+    const targetDurationOptions = activeType === 'video'
+      ? parsePositiveIntegerOptions(targetModel?.options?.duration)
+      : undefined
+    const draft = buildToolboxRegenerationDraft(asset, activeType, {
+      durationOptions: targetDurationOptions && targetDurationOptions.length > 0 ? targetDurationOptions : undefined,
+    })
+    if (!draft) return
+    const sameModelFamily = Boolean(
+      draft.modelKey
+      && (
+        effectiveModelKey === draft.modelKey
+        || effectiveModelKey.split('::').pop() === draft.modelKey.split('::').pop()
+      ),
+    )
+    const nextGenerateAudio = activeType !== 'video'
+      ? false
+      : targetModel?.supportGenerateAudio === true
+        ? (sameModelFamily ? draft.generateAudio : true)
+        : false
+    explicitAudioModelSwitchRef.current = ''
+    prevVideoModelAudioRef.current = targetModel
+      ? { modelKey: effectiveModelKey, supportGenerateAudio: targetModel.supportGenerateAudio === true }
+      : null
     setSelectedHistoryAsset(asset)
     setTitle(draft.title)
     setPrompt(draft.prompt)
@@ -663,7 +718,7 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
     setInputMode(draft.inputMode)
     setDuration(draft.duration)
     setFps(draft.fps)
-    setGenerateAudio(draft.generateAudio)
+    setGenerateAudio(nextGenerateAudio)
     setAssetCategory(draft.assetCategory)
     setReferences(draft.references)
     setMessage(null)
@@ -684,7 +739,7 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
         inputMode: draft.inputMode,
         duration: draft.duration,
         fps: draft.fps,
-        generateAudio: draft.generateAudio,
+        generateAudio: nextGenerateAudio,
         assetCategory: draft.assetCategory,
         references: draft.references,
       })
@@ -721,7 +776,7 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
     if (referenceErrors[0]) { setError(referenceErrors[0]); return }
     if (activeType === 'video') {
       const combinationError = validateVideoReferenceMediaCombination(submittedReferences, {
-        allowAudioOnly: isSeedance25VideoModelKey(modelKey),
+        allowAudioOnly: currentModel?.supportsAudioOnlyReference === true || isSeedance25VideoModelKey(modelKey),
       })[0]
       if (combinationError) { setError(combinationError); return }
     }
@@ -823,7 +878,7 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
             onChange={(next) => { if (!next || next === projectId) return; setProjectId(next); setSelectedHistoryAsset(null); setReferences([]) }}
           />
         </div>
-        {projectsError ? <div className="flex min-w-0 items-center gap-2 text-[12px] text-red-300" role="alert">
+        {projectsError ? <div className="flex min-w-0 items-center gap-2 text-[12px] text-[var(--fos-danger-text)]" role="alert">
           <span>{projectsError}</span>
           <button type="button" className="fos-btn fos-btn-ghost" onClick={() => setProjectListRevision((revision) => revision + 1)}>重新加载作品</button>
         </div> : null}
@@ -857,15 +912,29 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
                   <dt className="text-[var(--fos-text-4)]">提交时间</dt><dd className="min-w-0 break-words font-semibold text-[var(--fos-text-2)]">{selectedHistoryTrace.createdAtLabel}</dd>
                   {selectedHistoryTrace.taskId ? <><dt className="text-[var(--fos-text-4)]">任务 ID</dt><dd className="min-w-0 break-all font-mono text-[9px] leading-4 text-[var(--fos-text-3)]">{selectedHistoryTrace.taskId}</dd></> : null}
                 </dl>
-                {selectedHistoryTrace.errorMessage || selectedHistoryTrace.errorCode ? <p className="mt-2 break-words rounded-md border border-red-400/20 bg-red-500/[.08] px-2 py-1.5 text-[10px] leading-4 text-red-100">{selectedHistoryTrace.errorCode ? `[${selectedHistoryTrace.errorCode}] ` : ''}{selectedHistoryTrace.errorMessage || '生成服务未返回错误详情。'}</p> : null}
-                <p className="mt-2 rounded-md border border-amber-300/20 bg-amber-500/[.06] px-2 py-1.5 text-[10px] leading-4 text-amber-100/80">提示词和参数已载入左侧编辑器。修改名称或提示词后生成，会创建新的生成记录和新素材；原记录和原素材不会被覆盖。</p>
+                {selectedHistoryTrace.errorMessage || selectedHistoryTrace.errorCode ? <p className="mt-2 break-words rounded-md border border-[color-mix(in_srgb,var(--fos-danger)_28%,transparent)] bg-[var(--fos-danger-soft)] px-2 py-1.5 text-[10px] leading-4 text-[var(--fos-danger-text)]">{selectedHistoryTrace.errorCode ? `[${selectedHistoryTrace.errorCode}] ` : ''}{selectedHistoryTrace.errorMessage || '生成服务未返回错误详情。'}</p> : null}
+                <p className="mt-2 rounded-md border border-[color-mix(in_srgb,var(--fos-warning)_28%,transparent)] bg-[var(--fos-warning-soft)] px-2 py-1.5 text-[10px] leading-4 text-[var(--fos-warning)]">提示词和参数已载入左侧编辑器。修改名称或提示词后生成，会创建新的生成记录和新素材；原记录和原素材不会被覆盖。</p>
               </section>
             ) : null}
-            <label className="block"><span className="mb-2 block text-[13px] font-medium text-white">生成名称 <span className="text-red-400">*</span></span><input className="fos-input" value={title} onChange={(event) => setTitle(event.target.value)} placeholder={activeType === 'image' ? '例如：雨夜街巷概念图' : '例如：雨夜奔逃镜头'} /></label>
-            <SelectField label="模型" value={modelKey} options={currentModels.map((model) => ({ value: model.modelKey, label: `${modelSelectLabel(model)}${model.available === false ? ' · 未接入' : ''}`, disabled: model.available === false }))} onChange={setModelKey} loading={configLoading} />
+            <label className="block"><span className="mb-2 block text-[13px] font-medium text-white">生成名称 <span className="text-[var(--fos-danger-text)]">*</span></span><input className="fos-input" value={title} onChange={(event) => setTitle(event.target.value)} placeholder={activeType === 'image' ? '例如：雨夜街巷概念图' : '例如：雨夜奔逃镜头'} /></label>
+            <SelectField
+              label="模型"
+              value={modelKey}
+              options={currentModels.map((model) => ({ value: model.modelKey, label: `${modelSelectLabel(model)}${model.available === false ? ' · 未接入' : ''}`, disabled: model.available === false }))}
+              onChange={(nextModelKey) => {
+                if (nextModelKey === modelKey) return
+                const nextModel = currentModels.find((model) => model.modelKey === nextModelKey)
+                if (activeType === 'video' && nextModel?.supportGenerateAudio === true) {
+                  explicitAudioModelSwitchRef.current = nextModelKey
+                  setGenerateAudio(true)
+                }
+                setModelKey(nextModelKey)
+              }}
+              loading={configLoading}
+            />
             {currentModel?.description ? <p className="-mt-2 text-[10px] leading-4 text-[var(--fos-text-4)]">{currentModel.description}</p> : null}
             <label className="block"><span className="mb-2 block text-[13px] font-medium text-white">归入资产库</span><select className="fos-input" value={assetCategory} onChange={(event) => setAssetCategory(event.target.value as FrameosAssetCategory)}>{(activeType === 'video' ? ['shot', 'other'] : ['character', 'location', 'prop', 'other']).map((category) => <option key={category} value={category}>{FRAMEOS_ASSET_CATEGORY_LABELS[category as FrameosAssetCategory]}</option>)}</select><span className="mt-1.5 block text-[10px] leading-4 text-[var(--fos-text-4)]">生成完成后自动进入当前作品的对应分类。</span></label>
-            <div><div className="mb-2 text-[13px] font-medium text-white">提示词 <span className="text-red-400">*</span></div><MentionPromptEditor value={prompt} assets={mentionAssets} onChange={setPrompt} minHeight={170} placeholder={activeType === 'image' ? '描述想要生成的图片内容…' : '描述镜头、动作、光影与声音；输入 @ 可引用下方素材…'} /></div>
+            <div><div className="mb-2 text-[13px] font-medium text-white">提示词 <span className="text-[var(--fos-danger-text)]">*</span></div><MentionPromptEditor value={prompt} assets={mentionAssets} onChange={setPrompt} minHeight={170} placeholder={activeType === 'image' ? '描述想要生成的图片内容…' : '描述镜头、动作、光影与声音；输入 @ 可引用下方素材…'} /></div>
             {activeType === 'video' ? <SelectField label="视频生成模式" value={inputMode} options={[{ value: 'text', label: '文生视频（仅提示词）' }, { value: 'reference', label: '全能参考（图片 / 视频 / 音色）' }, { value: 'image', label: '图生视频' }, ...(currentModel?.firstLastFrame ? [{ value: 'firstlastframe', label: '首尾帧' }] : [])]} onChange={(value) => setInputMode(value as typeof inputMode)} /> : null}
             {activeType === 'image' ? (
               categorizedImageReferences
@@ -878,13 +947,13 @@ export function FosToolbox({ initialTab }: { projectName?: string; initialTab?: 
                 <div className="border-b border-[var(--fos-border-soft)] py-3"><div className="text-[12px] font-bold text-white">{inputMode === 'image' ? '图片参考' : '多模态参考'}</div><p className="mt-1 text-[10px] leading-4 text-[var(--fos-text-4)]">按人物、场景、道具选择素材；所有图片合计最多 {referenceLimits.image} 张。全能参考且开启声音时，角色卡已绑定的音色会自动加入。</p></div>
                 {categorizedImageReferences}
                 {inputMode === 'reference' && referenceLimits.video > 0 ? <ReferenceStrip materials={videoReferences} label="参考视频" limit={referenceLimits.video} hint="用于动作、运镜或节奏参考。" onAdd={() => openReferencePicker('video')} onRemove={removeReference} /> : null}
-                {inputMode === 'reference' && referenceLimits.audio > 0 ? <p className="mt-2 text-[10px] leading-4 text-[var(--fos-text-4)]">{referenceSchema.audio.maxTotalDurationSeconds ? `音色总时长不超过 ${referenceSchema.audio.maxTotalDurationSeconds} 秒；` : ''}{isSeedance25VideoModelKey(modelKey) ? 'Seedance 2.5 支持音色配合提示词单独提交。' : '音色需和图片或视频一起提交。'}</p> : null}
+                {inputMode === 'reference' && referenceLimits.audio > 0 ? <p className="mt-2 text-[10px] leading-4 text-[var(--fos-text-4)]">{referenceSchema.audio.maxTotalDurationSeconds ? `音色总时长不超过 ${referenceSchema.audio.maxTotalDurationSeconds} 秒；` : ''}{(currentModel?.supportsAudioOnlyReference === true || isSeedance25VideoModelKey(modelKey)) ? '当前模型支持音色配合提示词单独提交。' : '音色需和图片或视频一起提交。'}</p> : null}
               </section>
             )}
             <SegRow label={activeType === 'image' ? '图片比例' : '视频比例'} options={[...(activeType === 'image' ? CANVAS_IMAGE_ASPECT_RATIOS : videoAspectRatios)]} value={ratio} onChange={setRatio} formatOption={(value) => value === 'adaptive' ? '自适应' : value} />
             {resolutionOptions.length > 0 ? <SegRow label={activeType === 'image' ? '图片分辨率' : '视频分辨率'} options={resolutionOptions} value={resolution} onChange={setResolution} formatOption={activeType === 'video' ? resolutionLabel : undefined} /> : null}
             {activeType === 'image' ? <SegRow label="图片质量" options={[...CANVAS_IMAGE_QUALITIES]} value={quality} onChange={(value) => setQuality(value as CanvasImageQuality)} formatOption={(value) => value === 'low' ? '低' : value === 'medium' ? '中' : '高'} /> : <><DurationSelect value={duration} options={toolboxDurationOptions} onChange={setDuration} />{fpsOptions.length > 0 ? <SegRow label="视频帧率" options={fpsOptions.map(String)} value={String(fps || fpsOptions[0])} onChange={(value) => setFps(Number(value))} formatOption={(value) => `${value} FPS`} /> : null}{currentModel?.supportGenerateAudio ? <label className="flex items-center gap-2 text-[12px] text-[var(--fos-text-2)]"><input type="checkbox" checked={generateAudio} onChange={(event) => setGenerateAudio(event.target.checked)} className="accent-[var(--fos-primary)]" />同步生成声音</label> : null}</>}
-            {error ? <div className="rounded-lg border border-red-400/25 bg-red-500/10 px-3 py-2 text-[12px] text-red-200">{error}</div> : null}
+            {error ? <div className="rounded-lg border border-[color-mix(in_srgb,var(--fos-danger)_28%,transparent)] bg-[var(--fos-danger-soft)] px-3 py-2 text-[12px] text-[var(--fos-danger-text)]">{error}</div> : null}
             {message ? <div className="rounded-lg border border-[var(--fos-primary-border)] bg-[var(--fos-primary-soft)] px-3 py-2 text-[12px] text-[var(--fos-text-1)]">{message}</div> : null}
           </div>
           <div className="border-t border-[var(--fos-border-soft)] p-4"><button type="button" className="fos-btn fos-btn-primary fos-btn-lg w-full" disabled={isToolboxGenerationSubmitDisabled({ submitting, generationAllowed, projectsLoading, projectsError, workId, projectId, modelKey, configLoading, modelAvailable: currentModel?.available })} title={!generationAllowed ? generationDisabledReason || undefined : undefined} onClick={() => void submit()}>{submitting ? '提交中…' : !generationAllowed ? generationDisabledLabel : activeType === 'image' ? '生成图片' : '生成视频'}</button></div>

@@ -9,9 +9,141 @@ import {
   generateBatchItemVideos,
   selectShotTake,
 } from '@/lib/batch-workflow/executor'
+import {
+  isValidVideoAspectRatioInput,
+  type VideoAspectRatio,
+  type VideoGenShotOverride,
+  type VideoGenStageParams,
+  type VideoInputMode,
+} from '@/lib/batch-workflow/types'
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isValidVideoInputMode(value: unknown): value is VideoInputMode {
+  return value === 'text' || value === 'image' || value === 'firstlastframe'
+}
+
+function parseStageParamsOverride(raw: unknown): VideoGenStageParams {
+  if (!isPlainObject(raw)) {
+    throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride 必须为对象或 null。' })
+  }
+  const out: VideoGenStageParams = {}
+  if (raw.videoModelKey !== undefined) {
+    if (typeof raw.videoModelKey !== 'string' || !raw.videoModelKey.trim()) {
+      throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.videoModelKey 必须为非空字符串。' })
+    }
+    out.videoModelKey = raw.videoModelKey.trim()
+  }
+  if (raw.aspectRatio !== undefined) {
+    if (!isValidVideoAspectRatioInput(raw.aspectRatio)) {
+      throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.aspectRatio 无效。' })
+    }
+    out.aspectRatio = raw.aspectRatio.trim() as VideoAspectRatio
+  }
+  if (raw.resolution !== undefined) {
+    if (typeof raw.resolution !== 'string' || !raw.resolution.trim() || raw.resolution.trim().length > 32) {
+      throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.resolution 必须为有效的分辨率字符串。' })
+    }
+    out.resolution = raw.resolution.trim()
+  }
+  if (raw.durationSeconds !== undefined) {
+    if (
+      typeof raw.durationSeconds !== 'number'
+      || !Number.isFinite(raw.durationSeconds)
+      || raw.durationSeconds <= 0
+      || raw.durationSeconds > 120
+    ) {
+      throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.durationSeconds 必须为 1–120 之间的正数。' })
+    }
+    out.durationSeconds = raw.durationSeconds
+  }
+  if (raw.generateAudio !== undefined) {
+    if (typeof raw.generateAudio !== 'boolean') {
+      throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.generateAudio 必须为布尔值。' })
+    }
+    out.generateAudio = raw.generateAudio
+  }
+  if (raw.inputMode !== undefined) {
+    if (!isValidVideoInputMode(raw.inputMode)) {
+      throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.inputMode 必须为 text、image 或 firstlastframe。' })
+    }
+    out.inputMode = raw.inputMode
+  }
+  if (raw.promptExtend !== undefined) {
+    if (typeof raw.promptExtend !== 'boolean') {
+      throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.promptExtend 必须为布尔值。' })
+    }
+    out.promptExtend = raw.promptExtend
+  }
+  if (raw.referenceSyntax !== undefined) {
+    if (raw.referenceSyntax !== 'auto' && raw.referenceSyntax !== 'seedance' && raw.referenceSyntax !== 'wan') {
+      throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.referenceSyntax 必须为 auto、seedance 或 wan。' })
+    }
+    out.referenceSyntax = raw.referenceSyntax
+  }
+  if (raw.customInstruction !== undefined) {
+    if (typeof raw.customInstruction !== 'string') {
+      throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.customInstruction 必须为字符串。' })
+    }
+    out.customInstruction = raw.customInstruction
+  }
+  return out
+}
+
+function parseShotOverrides(raw: unknown): Record<string, VideoGenShotOverride> {
+  if (!isPlainObject(raw)) {
+    throw new ApiError('INVALID_PARAMS', { message: 'shotOverrides 必须为以 shotId 为键的对象。' })
+  }
+  const out: Record<string, VideoGenShotOverride> = {}
+  for (const [rawShotId, entry] of Object.entries(raw)) {
+    const shotId = rawShotId.trim()
+    if (!shotId) {
+      throw new ApiError('INVALID_PARAMS', { message: 'shotOverrides 包含空的 shotId 键。' })
+    }
+    if (!isPlainObject(entry)) {
+      throw new ApiError('INVALID_PARAMS', { message: `shotOverrides.${shotId} 必须为对象。` })
+    }
+    const cleanOverride: VideoGenShotOverride = {}
+    if (entry.videoModelKey !== undefined) {
+      if (typeof entry.videoModelKey !== 'string' || !entry.videoModelKey.trim()) {
+        throw new ApiError('INVALID_PARAMS', { message: `shotOverrides.${shotId}.videoModelKey 必须为非空字符串。` })
+      }
+      cleanOverride.videoModelKey = entry.videoModelKey.trim()
+    }
+    if (entry.durationSeconds !== undefined) {
+      if (
+        typeof entry.durationSeconds !== 'number'
+        || !Number.isFinite(entry.durationSeconds)
+        || entry.durationSeconds <= 0
+        || entry.durationSeconds > 120
+      ) {
+        throw new ApiError('INVALID_PARAMS', { message: `shotOverrides.${shotId}.durationSeconds 必须为 1–120 之间的正数。` })
+      }
+      cleanOverride.durationSeconds = entry.durationSeconds
+    }
+    if (entry.prompt !== undefined) {
+      if (typeof entry.prompt !== 'string') {
+        throw new ApiError('INVALID_PARAMS', { message: `shotOverrides.${shotId}.prompt 必须为字符串。` })
+      }
+      cleanOverride.prompt = entry.prompt
+    }
+    if (entry.inputMode !== undefined) {
+      if (!isValidVideoInputMode(entry.inputMode)) {
+        throw new ApiError('INVALID_PARAMS', { message: `shotOverrides.${shotId}.inputMode 必须为 text、image 或 firstlastframe。` })
+      }
+      cleanOverride.inputMode = entry.inputMode
+    }
+    if (entry.generateAudio !== undefined) {
+      if (typeof entry.generateAudio !== 'boolean') {
+        throw new ApiError('INVALID_PARAMS', { message: `shotOverrides.${shotId}.generateAudio 必须为布尔值。` })
+      }
+      cleanOverride.generateAudio = entry.generateAudio
+    }
+    out[shotId] = cleanOverride
+  }
+  return out
 }
 
 export const POST = apiHandler(async (
@@ -64,8 +196,15 @@ export const POST = apiHandler(async (
     if (body.expectedRevision !== undefined && (typeof body.expectedRevision !== 'number' || !Number.isInteger(body.expectedRevision) || body.expectedRevision < 0)) {
       throw new ApiError('INVALID_PARAMS', { message: 'expectedRevision 必须为非负整数。' })
     }
-    if (body.shotOverrides !== undefined && !isPlainObject(body.shotOverrides)) {
-      throw new ApiError('INVALID_PARAMS', { message: 'shotOverrides 必须为以 shotId 为键的对象。' })
+    let shotOverrides: Record<string, VideoGenShotOverride> | undefined
+    if (body.shotOverrides !== undefined) {
+      shotOverrides = parseShotOverrides(body.shotOverrides)
+    }
+    let stageParamsOverride: VideoGenStageParams | null | undefined
+    if (body.stageParamsOverride !== undefined) {
+      stageParamsOverride = body.stageParamsOverride === null
+        ? null
+        : parseStageParamsOverride(body.stageParamsOverride)
     }
 
     const locale = resolveTaskLocale(request, body) ?? 'zh'
@@ -76,7 +215,8 @@ export const POST = apiHandler(async (
       itemId: trimmedItemId,
       ...(shotIds !== undefined ? { shotIds } : {}),
       ...(body.regenerateAll !== undefined ? { regenerateAll: body.regenerateAll as boolean } : {}),
-      ...(isPlainObject(body.shotOverrides) ? { shotOverrides: body.shotOverrides as Record<string, { durationSeconds?: number; prompt?: string; inputMode?: 'text' | 'image' | 'firstlastframe' }> } : {}),
+      ...(shotOverrides !== undefined ? { shotOverrides } : {}),
+      ...(stageParamsOverride !== undefined ? { stageParamsOverride } : {}),
       ...(typeof body.expectedRevision === 'number' ? { expectedRevision: body.expectedRevision } : {}),
       forceRerun: body.forceRerun === true,
       locale,
@@ -98,6 +238,12 @@ export const POST = apiHandler(async (
     }
     if (typeof body.takeIndex !== 'number' || !Number.isInteger(body.takeIndex) || body.takeIndex < 0) {
       throw new ApiError('INVALID_PARAMS', { message: 'takeIndex 必须为非负整数。' })
+    }
+    if (
+      body.expectedRevision !== undefined
+      && (typeof body.expectedRevision !== 'number' || !Number.isInteger(body.expectedRevision) || body.expectedRevision < 0)
+    ) {
+      throw new ApiError('INVALID_PARAMS', { message: 'expectedRevision 必须为非负整数。' })
     }
 
     const result = await selectShotTake({

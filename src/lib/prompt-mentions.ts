@@ -104,7 +104,16 @@ export function scanPromptMentions(prompt: string, names: Iterable<string>): Pro
   return matches
 }
 
-const QUOTE_PAIRS: Record<string, string> = { '“': '”', '‘': '’', '「': '」', '"': '"', "'": "'" }
+const QUOTE_PAIRS: Record<string, string> = {
+  '“': '”',
+  '‘': '’',
+  '「': '」',
+  '『': '』',
+  '{': '}',
+  '｛': '｝',
+  '"': '"',
+  "'": "'",
+}
 
 export interface QuotedDialogueRange {
   /** Index of the opening quote. */
@@ -115,11 +124,11 @@ export interface QuotedDialogueRange {
 
 /**
  * Dialogue protection, mirroring the 字字动画 Seedance plugin rule
- * "引号里的内容按台词处理，不参与裸词资产匹配": text inside quotes is spoken
- * dialogue, so asset names there must never be rewritten into 图N（名） bindings.
- * Covered quote pairs: “” ‘’ 「」 and straight "" '' — some authors write
- * dialogue in 「」 or English double quotes instead of “”.
- * An unclosed quote shields the rest of its line (CJK quotes “ ‘ 「: the rest
+ * "引号里的内容按台词处理，不参与裸词资产匹配": text inside quotes or
+ * workflow spoken-dialogue braces `{...}` is spoken dialogue, so asset names
+ * there must never be rewritten into 图N（名） bindings.
+ * Covered pairs: “” ‘’ 「」 『』 {} ｛｝ and straight "" ''.
+ * An unclosed quote shields the rest of its line (CJK quotes “ ‘ 「 『: the rest
  * of the paragraph) so a missing closing mark cannot leak bindings into dialogue.
  */
 export function findQuotedDialogueRanges(prompt: string): QuotedDialogueRange[] {
@@ -127,15 +136,36 @@ export function findQuotedDialogueRanges(prompt: string): QuotedDialogueRange[] 
   const ranges: QuotedDialogueRange[] = []
   let index = 0
   while (index < prompt.length) {
-    const closer = QUOTE_PAIRS[prompt[index]]
+    const ch = prompt[index]
+    const closer = QUOTE_PAIRS[ch]
     if (!closer) { index += 1; continue }
-    const isCjkQuote = prompt[index] === '“' || prompt[index] === '‘' || prompt[index] === '「'
+    // Do not treat English contractions or possessives (It's, Lin's, don't) as opening dialogue quotes.
+    if (ch === "'" && index > 0 && /[\p{L}\p{N}]/u.test(prompt[index - 1])) {
+      index += 1
+      continue
+    }
+    const isCjkQuote = ch === '“' || ch === '‘' || ch === '「' || ch === '『'
     const stop = isCjkQuote ? /\n{2,}/u : /\n/u
     const rest = prompt.slice(index + 1)
     const stopIndex = rest.search(stop)
     const limit = stopIndex >= 0 ? index + 1 + stopIndex : prompt.length
     let end = index + 1
-    while (end < limit && prompt[end] !== closer) end += 1
+    while (end < limit) {
+      if (prompt[end] === closer) {
+        if (
+          closer === "'"
+          && end > index + 1
+          && end + 1 < limit
+          && /[A-Za-z0-9]/.test(prompt[end - 1])
+          && /[A-Za-z0-9]/.test(prompt[end + 1])
+        ) {
+          end += 1
+          continue
+        }
+        break
+      }
+      end += 1
+    }
     if (end < limit && prompt[end] === closer) {
       ranges.push({ start: index, end: end + 1 })
       index = end + 1

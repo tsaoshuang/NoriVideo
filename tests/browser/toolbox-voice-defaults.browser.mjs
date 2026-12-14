@@ -177,15 +177,15 @@ try {
     }
   }))
   assert.deepEqual(badgeState.map((item) => item.text).sort(), ['缺音色', '音色'])
-  assert.ok(badgeState.some((item) => item.tone.includes('border-violet-300/40')))
-  assert.ok(badgeState.some((item) => item.tone.includes('border-amber-300/45')))
+  assert.ok(badgeState.some((item) => item.tone.includes('text-[var(--fos-info)]')))
+  assert.ok(badgeState.some((item) => item.tone.includes('text-[var(--fos-warning)]')))
   assert.ok(badgeState.every((item) => item.insideCard), 'toolbox voice badges must not be clipped by the 72px card')
   assert.ok(badgeState.every((item) => item.clearOfRemove), 'toolbox voice badges must not overlap the remove button')
   assert.ok(badgeState.every((item) => item.fullLabel), 'toolbox voice labels must not truncate')
 
   const hint = page.getByText('角色音色 1/2；顾北辰 缺音色，不会自动带入音频。')
   await hint.waitFor()
-  assert.ok((await hint.getAttribute('class'))?.includes('text-amber-300/90'), 'missing character voice must be warned')
+  assert.ok((await hint.getAttribute('class'))?.includes('text-[var(--fos-warning)]'), 'missing character voice must be warned')
   const voiceLink = page.getByRole('link', { name: '配置角色音色', exact: true })
   assert.equal(await voiceLink.getAttribute('href'), '/workflow/project-1/workbench-premium2/assets/timbre?characterId=char-2')
   assert.equal(await page.locator('[aria-label="工作留痕"]').count(), 1, 'voice configuration only adds a navigation link')

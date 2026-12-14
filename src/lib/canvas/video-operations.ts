@@ -24,6 +24,8 @@ export type CanvasVideoInfo = {
 export type CanvasVideoResult = CanvasVideoInfo & {
   body: Buffer
   enhanced?: boolean
+  subtitlesBurned?: boolean
+  warning?: string
 }
 
 export type CanvasVideoOperationHooks = {
@@ -40,6 +42,12 @@ function finite(value: unknown): value is number {
 function even(value: number) {
   const rounded = Math.max(2, Math.round(value))
   return rounded % 2 === 0 ? rounded : rounded - 1
+}
+
+function evenUp(value: number) {
+  const rounded = Math.max(2, Math.ceil(value))
+  const aligned = rounded % 2 === 0 ? rounded : rounded + 1
+  return Math.min(MAX_OUTPUT_EDGE, aligned)
 }
 
 function parseRate(value: unknown) {
@@ -137,13 +145,13 @@ function run(binary: string, args: string[], options?: {
   })
 }
 
-type CanvasProbedMedia = {
+export type CanvasProbedMedia = {
   video: { width: number; height: number; fps: number } | null
   audio: boolean
   duration: number
 }
 
-async function probeStreams(filePath: string): Promise<CanvasProbedMedia> {
+export async function probeStreams(filePath: string): Promise<CanvasProbedMedia> {
   const ffprobe = process.env.FFPROBE_PATH?.trim() || 'ffprobe'
   const output: string[] = []
   await new Promise<void>((resolve, reject) => {
@@ -308,29 +316,130 @@ export async function extractCanvasVideoAudio(
 }
 
 export type CanvasPlaylistRenderInput = {
-  body: Buffer
+  body?: Buffer
+  filePath?: string
   trimStartMs: number
   trimEndMs: number
+}
+
+export type CanvasPlaylistRenderOptions = {
+  targetWidth?: number
+  targetHeight?: number
+  fps?: number
+  subtitleSrtPath?: string
+}
+
+export function buildPlaylistScaleFilter(
+  options?: Pick<CanvasPlaylistRenderOptions, 'targetWidth' | 'targetHeight' | 'fps'>,
+): string {
+  const width = finite(options?.targetWidth) && options.targetWidth >= 2 ? evenUp(options.targetWidth) : 1920
+  const height = finite(options?.targetHeight) && options.targetHeight >= 2 ? evenUp(options.targetHeight) : 1080
+  const fps = finite(options?.fps) && options.fps >= 1 && options.fps <= 120 ? Math.round(options.fps) : 30
+  return `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,fps=${fps},format=yuv420p`
+}
+
+export function deriveWorkflowExportDimensions(
+  probes: ReadonlyArray<{ width: number; height: number }>,
+  aspectRatio?: string | null,
+): { width: number; height: number } {
+  const valid = probes.filter((p) => finite(p.width) && finite(p.height) && p.width >= 2 && p.height >= 2)
+  const ratio = (aspectRatio || '').trim().toLowerCase()
+  const isPortrait = ratio === '9:16' || ratio === '3:4'
+  const isLandscape = ratio === '16:9' || ratio === '4:3' || ratio === '21:9'
+  const isSquare = ratio === '1:1'
+
+  const orientationMatched = isPortrait
+    ? valid.filter((p) => p.height >= p.width)
+    : isLandscape
+      ? valid.filter((p) => p.width >= p.height)
+      : isSquare
+        ? valid.filter((p) => Math.abs(p.width - p.height) <= Math.max(p.width, p.height) * 0.15)
+        : valid
+
+  const pool = orientationMatched.length > 0 ? orientationMatched : valid
+  if (pool.length === 0) {
+    if (ratio === '9:16') return { width: 720, height: 1280 }
+    if (ratio === '3:4') return { width: 720, height: 960 }
+    if (ratio === '1:1') return { width: 720, height: 720 }
+    if (ratio === '4:3') return { width: 960, height: 720 }
+    if (ratio === '21:9') return { width: 1680, height: 720 }
+    return { width: 1280, height: 720 }
+  }
+
+  let best = pool[0]
+  let bestArea = best.width * best.height
+  for (const item of pool.slice(1)) {
+    const area = item.width * item.height
+    if (area > bestArea) {
+      best = item
+      bestArea = area
+    }
+  }
+
+  const maxW = best.height > best.width ? 1080 : best.width === best.height ? 1080 : 1920
+  const maxH = best.height > best.width ? 1920 : best.width === best.height ? 1080 : 1080
+  const scale = Math.min(1, maxW / best.width, maxH / best.height)
+  return {
+    width: evenUp(best.width * scale),
+    height: evenUp(best.height * scale),
+  }
+}
+
+function escapeFfmpegFilterPath(filePath: string): string {
+  return filePath
+    .replace(/\\/g, '\\\\')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, "\\'")
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]')
+}
+
+export async function extractVideoFirstFrameJpg(
+  inputFilePath: string,
+  outputJpgPath: string,
+): Promise<boolean> {
+  const ffmpeg = process.env.FFMPEG_PATH?.trim() || 'ffmpeg'
+  try {
+    await run(ffmpeg, [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', inputFilePath,
+      '-frames:v', '1',
+      '-q:v', '3',
+      outputJpgPath,
+    ], { timeoutMs: 30_000 })
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** Normalize every clip, fill missing audio with silence, then concatenate losslessly. */
 export async function renderCanvasPlaylistVideo(
   clips: CanvasPlaylistRenderInput[],
   hooks?: CanvasVideoOperationHooks,
+  options?: CanvasPlaylistRenderOptions,
 ): Promise<CanvasVideoResult> {
   if (!clips.length) throw new Error('播放列表为空')
   const directory = await mkdtemp(path.join(tmpdir(), 'nori-canvas-playlist-'))
   const ffmpeg = process.env.FFMPEG_PATH?.trim() || 'ffmpeg'
   const normalizedPaths: string[] = []
   const totalSeconds = clips.reduce((sum, clip) => sum + Math.max(0, clip.trimEndMs - clip.trimStartMs) / 1_000, 0)
+  const scaleFilter = buildPlaylistScaleFilter(options)
   try {
     for (let index = 0; index < clips.length; index += 1) {
       await hooks?.assertActive?.()
       const clip = clips[index]
       const durationSeconds = Math.max(0.034, (clip.trimEndMs - clip.trimStartMs) / 1_000)
-      const inputPath = path.join(directory, `source-${index}.mp4`)
+      let inputPath: string
+      if (clip.filePath) {
+        inputPath = clip.filePath
+      } else if (clip.body) {
+        inputPath = path.join(directory, `source-${index}.mp4`)
+        await writeFile(inputPath, clip.body)
+      } else {
+        throw new Error(`片段 #${index + 1} 缺少视频内容`)
+      }
       const outputPath = path.join(directory, `clip-${String(index).padStart(4, '0')}.mp4`)
-      await writeFile(inputPath, clip.body)
       const hasAudio = await fileHasAudio(inputPath)
       const baseArgs = [
         '-hide_banner', '-loglevel', 'error', '-y',
@@ -339,7 +448,7 @@ export async function renderCanvasPlaylistVideo(
       if (!hasAudio) baseArgs.push('-f', 'lavfi', '-t', durationSeconds.toFixed(3), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000')
       baseArgs.push(
         '-map', '0:v:0', '-map', hasAudio ? '0:a:0' : '1:a:0',
-        '-vf', 'scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p',
+        '-vf', scaleFilter,
         '-c:v', 'libx264', '-preset', 'medium', '-crf', '18',
         '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2',
         '-shortest', '-movflags', '+faststart',
@@ -350,7 +459,7 @@ export async function renderCanvasPlaylistVideo(
         hooks: {
           assertActive: hooks?.assertActive,
           onProgress: hooks?.onProgress
-            ? async (ratio) => await hooks.onProgress?.((index + ratio) / clips.length * 0.9)
+            ? async (ratio) => await hooks.onProgress?.((index + ratio) / clips.length * 0.85)
             : undefined,
         },
       })
@@ -358,23 +467,63 @@ export async function renderCanvasPlaylistVideo(
     }
 
     const concatPath = path.join(directory, 'concat.txt')
-    const outputPath = path.join(directory, 'output.mp4')
-    await writeFile(concatPath, normalizedPaths.map((entry) => `file '${entry}'`).join('\n'))
+    const stitchedPath = path.join(directory, 'output.mp4')
+    await writeFile(concatPath, normalizedPaths.map((entry) => `file '${entry.replace(/'/g, "'\\''")}'`).join('\n'))
     await run(ffmpeg, [
       '-hide_banner', '-loglevel', 'error', '-y',
       '-f', 'concat', '-safe', '0', '-i', concatPath,
       '-c', 'copy', '-movflags', '+faststart',
-      '-progress', 'pipe:2', '-nostats', outputPath,
+      '-progress', 'pipe:2', '-nostats', stitchedPath,
     ], {
       durationSeconds: totalSeconds,
       hooks: {
         assertActive: hooks?.assertActive,
-        onProgress: hooks?.onProgress ? async (ratio) => await hooks.onProgress?.(0.9 + ratio * 0.1) : undefined,
+        onProgress: hooks?.onProgress
+          ? async (ratio) => await hooks.onProgress?.(0.85 + ratio * (options?.subtitleSrtPath ? 0.08 : 0.15))
+          : undefined,
       },
     })
-    const [info, body] = await Promise.all([probeFile(outputPath), readFile(outputPath)])
+
+    let finalPath = stitchedPath
+    let subtitlesBurned: boolean | undefined
+    let warning: string | undefined
+
+    if (options?.subtitleSrtPath) {
+      const burnedPath = path.join(directory, 'output-subtitled.mp4')
+      const escapedSrt = escapeFfmpegFilterPath(options.subtitleSrtPath)
+      const forceStyle = 'FontName=Noto Sans CJK SC,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=42'
+      try {
+        await run(ffmpeg, [
+          '-hide_banner', '-loglevel', 'error', '-y',
+          '-i', stitchedPath,
+          '-vf', `subtitles='${escapedSrt}':charenc=UTF-8:force_style='${forceStyle}'`,
+          '-c:v', 'libx264', '-preset', 'medium', '-crf', '18',
+          '-c:a', 'copy',
+          '-movflags', '+faststart',
+          '-progress', 'pipe:2', '-nostats', burnedPath,
+        ], {
+          durationSeconds: totalSeconds,
+          hooks: {
+            assertActive: hooks?.assertActive,
+            onProgress: hooks?.onProgress ? async (ratio) => await hooks.onProgress?.(0.93 + ratio * 0.07) : undefined,
+          },
+        })
+        finalPath = burnedPath
+        subtitlesBurned = true
+      } catch {
+        subtitlesBurned = false
+        warning = '当前渲染环境缺少字幕烧录字体或组件，已导出无烧录字幕的完整成片（可在剪映工程包或分镜包中获取独立 SRT 字幕）'
+      }
+    }
+
+    const [info, body] = await Promise.all([probeFile(finalPath), readFile(finalPath)])
     await hooks?.onProgress?.(1)
-    return { ...info, body }
+    return {
+      ...info,
+      body,
+      ...(subtitlesBurned !== undefined ? { subtitlesBurned } : {}),
+      ...(warning ? { warning } : {}),
+    }
   } finally {
     await rm(directory, { recursive: true, force: true }).catch(() => undefined)
   }
@@ -419,10 +568,13 @@ export async function eraseCanvasVideoRegion(
   const ffmpeg = process.env.FFMPEG_PATH?.trim() || 'ffmpeg'
   const processed = await withVideoFiles(input, async (inputPath, outputPath) => {
     const source = await probeFile(inputPath)
-    const x = Math.min(source.width - 2, even(source.width * region.x))
-    const y = Math.min(source.height - 2, even(source.height * region.y))
-    const width = Math.max(2, Math.min(source.width - x, even(source.width * region.width)))
-    const height = Math.max(2, Math.min(source.height - y, even(source.height * region.height)))
+    // FFmpeg delogo requires at least a 1px border outside the logo box on all sides.
+    const maxX = Math.max(1, source.width - 3)
+    const maxY = Math.max(1, source.height - 3)
+    const x = Math.max(1, Math.min(maxX, even(source.width * region.x)))
+    const y = Math.max(1, Math.min(maxY, even(source.height * region.y)))
+    const width = Math.max(2, Math.min(source.width - 1 - x, even(source.width * region.width)))
+    const height = Math.max(2, Math.min(source.height - 1 - y, even(source.height * region.height)))
     await run(ffmpeg, [
       '-hide_banner', '-loglevel', 'error', '-y',
       '-i', inputPath,

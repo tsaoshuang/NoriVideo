@@ -1,10 +1,15 @@
 import { parseModelKeyStrict, type UnifiedModelType } from '@/lib/model-config-contract'
-import { findNoriBusinessModel } from '@/lib/nori-model-catalog'
 import { sanitizePublicError } from '@/lib/errors/sanitize-public-error'
 import { KUAIZI_SEEDANCE_25_INTL_MODEL_ID } from '@/lib/providers/kuaizi/catalog'
 import { resolveOpenLuxKeyGroupForModel } from '@/lib/providers/openlux/groups'
 import type { PlatformServiceConfigResponse } from './config'
-import { isInternalModelViewer, resolveBusinessModelRouteForViewer, type ModelViewerContext } from './model-selection'
+import {
+  isInternalModelViewer,
+  resolveEffectiveRoute,
+  resolveTeamMappedModelForViewer,
+  type ModelViewerContext,
+} from './model-selection'
+import { isTeamModelKey } from './team-model-mappings-contract'
 
 export type CachedProviderHealth = {
   targetType: string
@@ -54,10 +59,29 @@ export function resolveConfiguredModelAvailability(input: {
   const redact = input.redactProviderNames === true
   const safeReason = (internal: string, generic: string) => (redact ? generic : internal)
   const safeMessage = (message: string | null) => (message && redact ? sanitizePublicError(message) : message)
-  const businessModel = findNoriBusinessModel(input.modelKey)
-  const runtimeModelKey = businessModel
-    ? compact(resolveBusinessModelRouteForViewer(input.config, businessModel.key, input.viewer))
-    : parseModelKeyStrict(input.modelKey)?.modelKey || ''
+  const effectiveRoute = resolveEffectiveRoute(input.config, input.modelKey, input.viewer)
+  const internalViewer = isInternalModelViewer(input.config, input.viewer)
+  const teamMapped = isTeamModelKey(input.modelKey)
+    ? resolveTeamMappedModelForViewer(input.config, input.modelKey, input.type, input.viewer)
+    : null
+  const runtimeModelKey = teamMapped
+    ? compact(teamMapped.runtimeModelKey)
+    : effectiveRoute
+      ? compact(effectiveRoute.targetModelKey)
+      : compact(input.config.modelRouting?.[input.modelKey as keyof typeof input.config.modelRouting])
+        || parseModelKeyStrict(input.modelKey)?.modelKey
+        || ''
+  if (effectiveRoute && !internalViewer && !teamMapped && !effectiveRoute.enabled) {
+    return {
+      configured: true,
+      available: false,
+      runtimeModelKey: runtimeModelKey || null,
+      healthStatus: 'unknown',
+      healthMessage: null,
+      healthCheckedAt: null,
+      unavailableReason: '该模型已在平台下架或未对当前账号开放。',
+    }
+  }
   if (!runtimeModelKey) {
     return {
       configured: false,
@@ -118,9 +142,11 @@ export function resolveConfiguredModelAvailability(input: {
       unavailableReason: safeReason('服务 Kuaizi API 尚未配置 Seedance 2.5 国际版 EP (kzep)。', '该模型暂不可用，请联系管理员。'),
     }
   }
+  const hasV2Routes = Array.isArray(input.config.catalogRoutes) && input.config.catalogRoutes.length > 0
   if (
-    input.type === 'video'
-    && isInternalModelViewer(input.config, input.viewer)
+    !hasV2Routes
+    && input.type === 'video'
+    && internalViewer
     && input.config.modelEnabled?.[runtimeModelKey] !== true
   ) {
     return {

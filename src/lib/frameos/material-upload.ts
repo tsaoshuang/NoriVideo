@@ -68,21 +68,59 @@ function isDisabledStorageAccountError(error: unknown): boolean {
     || normalized.includes('disabled due to overdue bills')
 }
 
+const ALLOWED_AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'aac', 'flac'])
+const ALLOWED_VIDEO_EXTENSIONS = new Set(['mp4', 'mov', 'webm', 'avi', 'mkv'])
+const ALLOWED_IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif'])
+
+export function detectAudioMagicFormat(buffer: Buffer): { extension: string; contentType: string } | null {
+  if (buffer.byteLength < 12) return null
+  // Explicitly reject text/XML/SVG/HTML payloads disguised as audio
+  const headText = buffer.subarray(0, Math.min(256, buffer.byteLength)).toString('utf8').trimStart().toLowerCase()
+  if (headText.startsWith('<svg') || headText.startsWith('<?xml') || headText.startsWith('<!doctype') || headText.startsWith('<html')) {
+    return null
+  }
+  // ID3 tag or MP3/AAC ADTS frame sync
+  if (buffer.subarray(0, 3).toString('ascii') === 'ID3') {
+    return { extension: 'mp3', contentType: 'audio/mpeg' }
+  }
+  if (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0) {
+    return { extension: 'mp3', contentType: 'audio/mpeg' }
+  }
+  // RIFF....WAVE
+  if (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WAVE') {
+    return { extension: 'wav', contentType: 'audio/wav' }
+  }
+  // OggS
+  if (buffer.subarray(0, 4).toString('ascii') === 'OggS') {
+    return { extension: 'ogg', contentType: 'audio/ogg' }
+  }
+  // fLaC
+  if (buffer.subarray(0, 4).toString('ascii') === 'fLaC') {
+    return { extension: 'flac', contentType: 'audio/flac' }
+  }
+  // ISO BMFF (M4A / MP4 audio)
+  if (buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return { extension: 'm4a', contentType: 'audio/mp4' }
+  }
+  return null
+}
+
 function typeFromFile(file: File): FrameosMaterialType | null {
+  const ext = path.extname(file.name).replace(/^\./, '').toLowerCase()
+  if (ext === 'svg' || file.type === 'image/svg+xml') return null
   if (isImageUpload(file)) return 'image'
-  if (file.type.startsWith('video/')) return 'video'
-  if (file.type.startsWith('audio/') || /\.(mp3|wav|m4a|ogg)$/i.test(file.name)) return 'audio'
-  if (file.type === 'model/gltf-binary' || /\.glb$/i.test(file.name)) return 'model3d'
+  if (file.type.startsWith('video/') || ALLOWED_VIDEO_EXTENSIONS.has(ext)) return 'video'
+  if (file.type.startsWith('audio/') || ALLOWED_AUDIO_EXTENSIONS.has(ext)) return 'audio'
+  if (file.type === 'model/gltf-binary' || ext === 'glb') return 'model3d'
   return null
 }
 
 function extensionForFile(file: File, type: FrameosMaterialType): string {
   if (type === 'model3d') return 'glb'
   const ext = path.extname(file.name).replace(/^\./, '').toLowerCase()
-  if (/^[a-z0-9]{2,8}$/.test(ext)) return ext
-  if (type === 'image') return 'jpg'
-  if (type === 'video') return 'mp4'
-  return 'mp3'
+  if (type === 'image') return ALLOWED_IMAGE_EXTENSIONS.has(ext) ? (ext === 'jpeg' ? 'jpg' : ext) : 'jpg'
+  if (type === 'video') return ALLOWED_VIDEO_EXTENSIONS.has(ext) ? ext : 'mp4'
+  return ALLOWED_AUDIO_EXTENSIONS.has(ext) ? ext : 'mp3'
 }
 
 async function assertProjectAccess(session: MaterialUploadSession, projectId: string) {
@@ -241,6 +279,16 @@ async function processFrameosMaterialUpload(
       })
     }
   }
+  if (type === 'audio') {
+    const detectedAudio = detectAudioMagicFormat(original)
+    if (!detectedAudio) {
+      throw new ApiError('INVALID_PARAMS', {
+        message: '音频文件内容无效或格式不受支持，仅支持 MP3、WAV、M4A、OGG、FLAC 等标准音频文件。',
+      })
+    }
+    extension = detectedAudio.extension
+    contentType = detectedAudio.contentType
+  }
   if (type === 'image') {
     const image = await normalizeFrameosImageUpload(original)
     width = image.width
@@ -263,6 +311,7 @@ async function processFrameosMaterialUpload(
     source: 'upload',
     storageKey,
     metadata: {
+      assetAuthor: actor.actorId,
       assetCategory,
       originalName: file.name,
       mimeType: contentType || file.type,

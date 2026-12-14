@@ -2,8 +2,8 @@ import { readFile } from 'fs/promises'
 import path from 'path'
 import { advanceRun, startRun } from '@/lib/interactive/engine'
 import type { StoryProgram } from '@/lib/interactive/types'
-import { uploadObject } from '@/lib/storage'
-import { AIGC_DESCRIPTION, runFfmpeg, signedSourceUrl, withAigcExif } from './transcode'
+import { downloadObjectToFile, uploadObject } from '@/lib/storage'
+import { AIGC_DESCRIPTION, assertValidVideoContainerFile, runFfmpeg, withAigcExif } from './transcode'
 import type { ReleaseManifest } from './types'
 
 export interface TrailerOptions {
@@ -69,7 +69,10 @@ export async function buildTrailer(
   for (const [index, clip] of clips.entries()) {
     const videoIndex = inputCount
     inputCount += 1
-    inputs.push('-i', await signedSourceUrl(clip.key))
+    const clipPath = path.join(options.tmpDir, `trailer_clip_${index}.mp4`)
+    await downloadObjectToFile(clip.key, clipPath)
+    await assertValidVideoContainerFile(clipPath)
+    inputs.push('-i', clipPath)
     let audioIndex = videoIndex
     if (!clip.hasAudio) {
       audioIndex = inputCount

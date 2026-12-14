@@ -3,6 +3,7 @@ import { promisify } from 'node:util'
 import { NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
+import { getWorkspaceActor } from '@/lib/collaboration/access'
 
 export const runtime = 'nodejs'
 
@@ -115,6 +116,9 @@ async function selectLinuxDirectory(): Promise<string> {
 async function selectDirectory(): Promise<string> {
   const configuredDirectory = process.env.VIDEO_ENHANCE_DEFAULT_DOWNLOAD_DIR?.trim()
   if (configuredDirectory) return configuredDirectory
+  if (process.env.NORI_ENABLE_LOCAL_GUI_PICKER !== 'true') {
+    throw new ApiError('FORBIDDEN', { message: '未开启本地桌面目录选择器，请配置 VIDEO_ENHANCE_DEFAULT_DOWNLOAD_DIR 或使用浏览器下载。' })
+  }
 
   if (process.platform === 'darwin') return await selectMacDirectory()
   if (process.platform === 'win32') return await selectWindowsDirectory()
@@ -125,6 +129,13 @@ async function selectDirectory(): Promise<string> {
 export const POST = apiHandler(async () => {
   const authResult = await requireUserAuth()
   if (isErrorResponse(authResult)) return authResult
+  if (process.env.NORI_ALLOW_LOCAL_DISK_SAVE !== 'true') {
+    throw new ApiError('FORBIDDEN', { message: '在线服务不支持打开服务器本地目录选择器，请直接使用浏览器下载。' })
+  }
+  const actor = getWorkspaceActor(authResult.session)
+  if (!actor.isManagement) {
+    throw new ApiError('FORBIDDEN', { message: '仅工作区管理员可使用服务器本地目录选择器。' })
+  }
 
   try {
     const directoryPath = await selectDirectory()

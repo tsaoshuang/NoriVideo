@@ -1,11 +1,13 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, realpath, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
+import { getWorkspaceActor } from '@/lib/collaboration/access'
 import { prisma } from '@/lib/prisma'
 import { getObjectBuffer, toFetchableUrl } from '@/lib/storage'
+import { safeFetch } from '@/lib/security/safe-fetch'
 
 export const runtime = 'nodejs'
 
@@ -47,7 +49,36 @@ function readResultVideoUrl(result: unknown): string | null {
   return typeof value === 'string' && value ? value : null
 }
 
-function normalizeDirectoryPath(value: unknown): string {
+async function resolveAllowedRootDir(): Promise<string> {
+  const configuredRoot = process.env.VIDEO_ENHANCE_DEFAULT_DOWNLOAD_DIR?.trim()
+  if (!configuredRoot) {
+    throw new ApiError('FORBIDDEN', { message: '未配置允许的本地下载根目录（VIDEO_ENHANCE_DEFAULT_DOWNLOAD_DIR）。' })
+  }
+  const expanded = configuredRoot === '~' || configuredRoot.startsWith('~/')
+    ? path.join(os.homedir(), configuredRoot.slice(2))
+    : configuredRoot
+  const resolved = path.resolve(expanded)
+  if (!path.isAbsolute(resolved)) {
+    throw new ApiError('FORBIDDEN', { message: '本地下载根目录配置无效。' })
+  }
+  await mkdir(resolved, { recursive: true })
+  return await realpath(resolved)
+}
+
+async function resolveExistingAncestorRealpath(targetPath: string): Promise<string> {
+  let cursor = targetPath
+  while (true) {
+    try {
+      return await realpath(cursor)
+    } catch {
+      const parent = path.dirname(cursor)
+      if (parent === cursor) return cursor
+      cursor = parent
+    }
+  }
+}
+
+async function normalizeDirectoryPath(value: unknown): Promise<string> {
   if (typeof value !== 'string') {
     throw new ApiError('INVALID_PARAMS', { message: '请填写下载目录路径' })
   }
@@ -60,13 +91,21 @@ function normalizeDirectoryPath(value: unknown): string {
     throw new ApiError('INVALID_PARAMS', { message: '下载目录路径无效' })
   }
 
+  const allowedRoot = await resolveAllowedRootDir()
   const expanded = trimmed === '~' || trimmed.startsWith('~/')
     ? path.join(os.homedir(), trimmed.slice(2))
     : trimmed
-  const resolved = path.resolve(expanded)
+  const resolved = path.resolve(allowedRoot, expanded)
 
   if (!path.isAbsolute(resolved)) {
     throw new ApiError('INVALID_PARAMS', { message: '下载目录路径必须是绝对路径' })
+  }
+  if (resolved !== allowedRoot && !resolved.startsWith(`${allowedRoot}${path.sep}`)) {
+    throw new ApiError('FORBIDDEN', { message: '下载目录超出服务器允许的保存根目录范围。' })
+  }
+  const ancestorReal = await resolveExistingAncestorRealpath(resolved)
+  if (ancestorReal !== allowedRoot && !ancestorReal.startsWith(`${allowedRoot}${path.sep}`)) {
+    throw new ApiError('FORBIDDEN', { message: '下载目录符号链接超出允许的保存根目录范围。' })
   }
 
   return resolved
@@ -108,7 +147,11 @@ async function readResultBuffer(record: {
     throw new Error('增强结果文件不存在或尚未完成归档')
   }
 
-  const response = await fetch(toFetchableUrl(resultVideoUrl))
+  const targetUrl = toFetchableUrl(resultVideoUrl)
+  if (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://')) {
+    throw new Error('增强结果文件来源无效')
+  }
+  const response = await safeFetch(targetUrl, { timeoutMs: 120_000 })
   if (!response.ok) {
     throw new Error(`读取增强结果失败：HTTP ${response.status}`)
   }
@@ -119,12 +162,17 @@ async function readResultBuffer(record: {
 export const POST = apiHandler(async (request: NextRequest) => {
   const authResult = await requireUserAuth()
   if (isErrorResponse(authResult)) return authResult
+  if (process.env.NORI_ALLOW_LOCAL_DISK_SAVE !== 'true') {
+    throw new ApiError('FORBIDDEN', { message: '在线服务不支持写入服务器本地路径，请直接使用浏览器下载。' })
+  }
   const { session } = authResult
+  const actor = getWorkspaceActor(session)
+  if (!actor.isManagement) {
+    throw new ApiError('FORBIDDEN', { message: '仅工作区管理员可使用服务器本地目录保存功能。' })
+  }
   const body = await request.json().catch(() => ({})) as SaveRequestBody
   const taskIds = normalizeTaskIds(body.taskIds)
-  const directoryPath = normalizeDirectoryPath(body.directoryPath)
-
-  await mkdir(directoryPath, { recursive: true })
+  const directoryPath = await normalizeDirectoryPath(body.directoryPath)
 
   const records = await prisma.videoEnhanceTask.findMany({
     where: {
@@ -141,6 +189,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
     },
   })
   const recordByTaskId = new Map(records.map((record) => [record.mediaKitTaskId, record]))
+  if (records.length > 0) {
+    await mkdir(directoryPath, { recursive: true })
+  }
   const usedNames = new Set<string>()
   const saved: Array<{ taskId: string; fileName: string; filePath: string; bytes: number }> = []
   const failed: Array<{ taskId: string; name?: string; error: string }> = []

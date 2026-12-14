@@ -29,6 +29,11 @@ const prismaMock = vi.hoisted(() => ({
   globalAssetFolder: {
     findUnique: vi.fn(),
   },
+  mediaObject: {
+    findUnique: vi.fn(async () => null),
+    create: vi.fn(async () => ({ id: 'media-1', publicId: 'pub-1', storageKey: 'cos/char-1.png' })),
+    upsert: vi.fn(async () => ({ id: 'media-1', publicId: 'pub-1', storageKey: 'cos/char-1.png' })),
+  },
   characterAppearance: {
     findFirst: vi.fn(),
     findUnique: vi.fn(),
@@ -100,6 +105,7 @@ vi.mock('@/lib/collaboration/assignments', () => assignmentsMock)
 
 vi.mock('@/lib/storage', () => ({
   getSignedUrl: vi.fn((key: string) => `https://signed.example/${key}`),
+  extractStorageKey: vi.fn((value: string | null | undefined) => value || null),
 }))
 
 function toModuleImportPath(routeFile: string): string {
@@ -412,7 +418,8 @@ describe('api contract - crud routes (behavior)', () => {
       where: { id: 'appearance-1' },
       data: {
         selectedIndex: 1,
-        imageUrl: 'cos/char-1.png',
+        imageUrl: '/m/pub-1',
+        imageMediaId: 'media-1',
       },
     })
 

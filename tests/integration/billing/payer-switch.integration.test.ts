@@ -294,17 +294,18 @@ describe('billing payer switch integration', () => {
     const funded = await asChild(owner.id, child.id, () => freezeBalance(child.id, 1, { idempotencyKey: 'mode-on' }))
     expect(funded).toEqual(expect.any(String))
     await rollbackFreeze(funded!)
-    await seedBalance(child.id, 0)
+    expect(await getBalance(child.id)).toMatchObject({ balance: 0, frozenAmount: 0 })
+    expect((await getBalance(owner.id)).balance).toBeCloseTo(10, 8)
 
     await prisma.user.update({ where: { id: child.id }, data: { pointMode: 'allocated' } })
     expect(await asChild(owner.id, child.id, () => freezeBalance(child.id, 1, { idempotencyKey: 'mode-off' })))
       .toBeNull()
-    expect((await getBalance(owner.id)).balance).toBeCloseTo(9, 8)
+    expect((await getBalance(owner.id)).balance).toBeCloseTo(10, 8)
 
     await prisma.user.update({ where: { id: child.id }, data: { pointMode: 'unlimited' } })
     expect(await asChild(owner.id, child.id, () => freezeBalance(child.id, 1, { idempotencyKey: 'mode-back' })))
       .toEqual(expect.any(String))
-    expect((await getBalance(owner.id)).balance).toBeCloseTo(8, 8)
+    expect((await getBalance(owner.id)).balance).toBeCloseTo(9, 8)
     expect(await getBalance(child.id)).toMatchObject({ balance: 0, frozenAmount: 1 })
   })
 

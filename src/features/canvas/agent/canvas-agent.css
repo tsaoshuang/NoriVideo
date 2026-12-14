@@ -33,7 +33,7 @@
 .nori-canvas-agent-panel button, .nori-canvas-agent-panel select { padding: 4px 7px; }
 .nori-canvas-agent-panel button:disabled { opacity: .5; }
 .nori-canvas-agent-panel [data-primary] { background: rgb(var(--nori-primary) / .22); }
-.nori-canvas-agent-panel [data-danger] { color: #ff6b74; }
+.nori-canvas-agent-panel [data-danger] { color: var(--fos-danger-text, rgb(var(--nori-t-ef4444))); }
 .nori-canvas-agent-conversation { display: flex; flex: 1; flex-direction: column; min-height: 0; gap: 8px; }
 .nori-canvas-agent-model select { flex: 1; min-width: 0; margin-left: 6px; }
 .nori-canvas-agent-messages, .nori-canvas-agent-thread-list { overflow: auto; }
@@ -50,7 +50,7 @@
 .nori-canvas-agent-notice { opacity: .8; }
 .nori-canvas-agent-steps { padding: 0; list-style: none; margin: 0; }
 .nori-canvas-agent-steps li { display: flex; justify-content: space-between; padding: 2px 6px; }
-.nori-canvas-agent-steps li[data-status="failed"] { color: #ff6b74; }
+.nori-canvas-agent-steps li[data-status="failed"] { color: var(--fos-danger-text, rgb(var(--nori-t-ef4444))); }
 .nori-canvas-agent-steps li[data-status="skipped"] { opacity: .75; }
 .nori-canvas-agent-composer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
 .nori-canvas-agent-composer textarea {

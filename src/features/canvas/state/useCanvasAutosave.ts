@@ -698,18 +698,11 @@ export function useCanvasAutosave({
       if (graph.canvas.revision <= revisionRef.current) return
 
       const preserveLocalChanges = dirtyRef.current
-      const pendingRecoveryDocument = pendingFullDocumentRef.current
-      forceFullSaveRef.current = pendingRecoveryDocument !== null
       automaticConflictMergesRef.current = 0
       if (preserveLocalChanges) {
         await mergeIncomingGraph(graph, '同步并合并其他标签页更改')
-        forceFullSaveRef.current = pendingRecoveryDocument !== null
-        if (pendingRecoveryDocument) {
-          pendingFullDocumentRef.current = {
-            ...pendingRecoveryDocument,
-            expectedRevision: graph.canvas.revision,
-          }
-        }
+        pendingFullDocumentRef.current = null
+        forceFullSaveRef.current = false
         dirtyRef.current = true
         contentDirtyRef.current = true
         summaryRef.current = '同步并合并其他标签页更改'
@@ -1060,6 +1053,10 @@ export function useCanvasAutosave({
     }
   }, [])
 
+  const getConfirmedNode = useCallback((nodeId: string) => (
+    confirmedDocumentRef.current?.nodes.find((node) => node.id === nodeId) || null
+  ), [])
+
   return {
     saveState,
     conflictOpen,
@@ -1073,6 +1070,7 @@ export function useCanvasAutosave({
     retry,
     confirmHydratedNodes,
     confirmMeasuredNodes,
+    getConfirmedNode,
     loadServerVersion,
     mergeServerVersion,
     restoreLocalVersion,

@@ -129,18 +129,27 @@ function namesMatch(needed: string, assetName: string): boolean {
   return left.includes(right) || right.includes(left)
 }
 
-function parseImageUrls(value: string | string[] | null | undefined): string[] {
-  if (Array.isArray(value)) return value.map(compact).filter(Boolean)
+function parseImageUrlSlots(value: string | string[] | null | undefined): string[] {
+  if (Array.isArray(value)) return value.map((item) => compact(item))
   if (typeof value !== 'string') return []
   const trimmed = value.trim()
   if (!trimmed) return []
   try {
     const parsed = JSON.parse(trimmed)
-    if (Array.isArray(parsed)) return parsed.map((item) => compact(String(item))).filter(Boolean)
+    if (Array.isArray(parsed)) {
+      return parsed.map((item) => (typeof item === 'string' ? compact(item) : ''))
+    }
   } catch {
-    // Keep supporting legacy comma-separated imageUrl lists.
+    // Keep supporting legacy comma-separated imageUrl lists (never split on '/'!).
   }
-  return splitAssetNames(trimmed)
+  return trimmed
+    .split(/[,，\n]/)
+    .map((item) => compact(item))
+    .filter(Boolean)
+}
+
+function parseImageUrls(value: string | string[] | null | undefined): string[] {
+  return parseImageUrlSlots(value).filter(Boolean)
 }
 
 function pickImageUrl(asset: PanelReferenceSourceAsset, preferredAppearance?: string | null): string | null {
@@ -177,9 +186,13 @@ function pickImageUrl(asset: PanelReferenceSourceAsset, preferredAppearance?: st
   const direct = compact(asset.imageUrl)
   if (direct) return direct
 
-  const urls = parseImageUrls(asset.imageUrls)
+  const slots = parseImageUrlSlots(asset.imageUrls)
+  const urls = slots.filter(Boolean)
   if (urls.length > 0) {
     const selectedIndex = typeof asset.selectedIndex === 'number' ? asset.selectedIndex : 0
+    if (selectedIndex >= 0 && selectedIndex < slots.length && slots[selectedIndex]) {
+      return slots[selectedIndex]
+    }
     return urls[Math.max(0, Math.min(selectedIndex, urls.length - 1))] || urls[0] || null
   }
 

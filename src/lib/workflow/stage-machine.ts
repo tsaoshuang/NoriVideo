@@ -34,12 +34,20 @@ export function getPrerequisites(stage: WorkflowStage): WorkflowStage[] {
 }
 
 export function getDownstreamStages(stage: WorkflowStage): WorkflowStage[] {
-  const idx = WORKFLOW_STAGES.indexOf(stage)
-  if (idx < 0) return []
-  return WORKFLOW_STAGES.filter((s) => {
-    const prereqs = STAGE_PREREQUISITES[s]
-    return prereqs.includes(stage) || WORKFLOW_STAGES.indexOf(s) > idx
-  }).filter((s) => s !== stage)
+  if (!WORKFLOW_STAGES.includes(stage)) return []
+  const visited = new Set<WorkflowStage>()
+  const queue: WorkflowStage[] = [stage]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    for (const candidate of WORKFLOW_STAGES) {
+      if (candidate === stage || visited.has(candidate)) continue
+      if ((STAGE_PREREQUISITES[candidate] || []).includes(current)) {
+        visited.add(candidate)
+        queue.push(candidate)
+      }
+    }
+  }
+  return WORKFLOW_STAGES.filter((s) => visited.has(s))
 }
 
 export function isStageActive(status: WorkflowStageStatus): boolean {

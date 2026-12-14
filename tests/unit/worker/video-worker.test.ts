@@ -149,9 +149,18 @@ const mediaServiceMock = vi.hoisted(() => ({
   mediaUrlFromRef: vi.fn((ref: { url?: string } | null | undefined, fallback: string | null | undefined) => ref?.url || fallback || null),
 }))
 vi.mock('@/lib/media/service', () => mediaServiceMock)
-vi.mock('@/lib/model-capabilities/lookup', () => ({
-  resolveBuiltinCapabilitiesByModelKey: vi.fn(() => ({ video: { firstlastframe: true } })),
-}))
+vi.mock('@/lib/model-capabilities/lookup', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/model-capabilities/lookup')>()
+  return {
+    ...actual,
+    resolveBuiltinCapabilitiesByModelKey: vi.fn((type: 'llm' | 'image' | 'video' | 'audio' | 'lipsync', modelKey: string) => {
+      if (typeof modelKey === 'string' && modelKey.startsWith('bopbop::')) {
+        return actual.resolveBuiltinCapabilitiesByModelKey(type, modelKey)
+      }
+      return { video: { firstlastframe: true, supportGenerateAudio: true } }
+    }),
+  }
+})
 vi.mock('@/lib/service-config', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/service-config')>()),
   getServiceLlmConfig: vi.fn(() => ({ modelRouting: {
@@ -189,6 +198,7 @@ function buildJob(params: {
   payload?: Record<string, unknown>
   targetType?: string
   targetId?: string
+  userId?: string
 }): Job<TaskJobData> {
   return {
     data: {
@@ -200,7 +210,7 @@ function buildJob(params: {
       targetType: params.targetType ?? 'NovelPromotionPanel',
       targetId: params.targetId ?? 'panel-1',
       payload: params.payload ?? {},
-      userId: 'user-1',
+      userId: params.userId ?? 'user-1',
     },
   } as unknown as Job<TaskJobData>
 }
@@ -618,6 +628,50 @@ describe('worker video processor behavior', () => {
     )
   })
 
+  it('VIDEO_PANEL: defaults generateAudio=true on audio-capable models even without voice references, while respecting explicit false', async () => {
+    const processor = workerState.processor
+    expect(processor).toBeTruthy()
+
+    await processor!(buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      payload: {
+        videoModel: 'kuaizi::doubao-seedance-2-5-260628',
+        generationOptions: {
+          resolution: '720p',
+          duration: 5,
+        },
+      },
+    }))
+    expect(utilsMock.resolveVideoSourceFromGeneration).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        options: expect.objectContaining({
+          generateAudio: true,
+        }),
+      }),
+    )
+
+    await processor!(buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      payload: {
+        videoModel: 'kuaizi::doubao-seedance-2-5-260628',
+        generationOptions: {
+          resolution: '720p',
+          duration: 5,
+          generateAudio: false,
+        },
+      },
+    }))
+    expect(utilsMock.resolveVideoSourceFromGeneration).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        options: expect.objectContaining({
+          generateAudio: false,
+        }),
+      }),
+    )
+  })
+
   it('VIDEO_PANEL: appends persisted FrameOS metadata to default panel video prompt', async () => {
     const processor = workerState.processor
     expect(processor).toBeTruthy()
@@ -805,5 +859,191 @@ describe('worker video processor behavior', () => {
     const job = buildJob({ type: TASK_TYPE.CANVAS_VIDEO_OPERATION })
     await processor!(job)
     expect(canvasHandlerMock.handleCanvasVideoOperationTask).toHaveBeenCalledWith(job)
+  })
+
+  it('VIDEO_PANEL: Wan 模型默认关闭 promptExtend，支持显式开启与关闭，Seedance 不透传该字段', async () => {
+    const processor = workerState.processor
+    expect(processor).toBeTruthy()
+
+    await processor!(buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      payload: {
+        videoModel: 'topenrouter::wan3.0-video',
+        generationOptions: { resolution: '720p' },
+      },
+    }))
+    expect(utilsMock.resolveVideoSourceFromGeneration).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        modelId: 'topenrouter::wan3.0-video',
+        options: expect.objectContaining({ promptExtend: false }),
+      }),
+    )
+
+    await processor!(buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      payload: {
+        videoModel: 'nori::wan3.0',
+        generationOptions: { resolution: '720p', promptExtend: true },
+      },
+    }))
+    expect(utilsMock.resolveVideoSourceFromGeneration).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        modelId: 'nori::wan3.0',
+        options: expect.objectContaining({ promptExtend: true }),
+      }),
+    )
+
+    await processor!(buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      payload: {
+        videoModel: 'nori::wan3.0',
+        generationOptions: { resolution: '720p', promptExtend: false },
+      },
+    }))
+    expect(utilsMock.resolveVideoSourceFromGeneration).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        modelId: 'nori::wan3.0',
+        options: expect.objectContaining({ promptExtend: false }),
+      }),
+    )
+
+    await processor!(buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      payload: {
+        videoModel: 'ark::doubao-seedance-2-0-260128',
+        generationOptions: { resolution: '720p' },
+      },
+    }))
+    const seedanceArgs = utilsMock.resolveVideoSourceFromGeneration.mock.calls.at(-1)?.[1] as {
+      options: Record<string, unknown>
+    }
+    expect(seedanceArgs.options).not.toHaveProperty('promptExtend')
+  })
+
+  it('VIDEO_PANEL: bopbop::seedance2.5 omits generateAudio even with voice ref audio, routes panel image via referenceImages (imageUrl=""), strips adaptive/-1, and rejects firstLastFrame', async () => {
+    const processor = workerState.processor
+    expect(processor).toBeTruthy()
+
+    prismaMock.novelPromotionProject.findUnique.mockResolvedValue({
+      characters: [{
+        name: '苏晚卿',
+        customVoiceUrl: 'https://assets.example/su-wanqing-voice.wav',
+        appearances: [],
+      }],
+      locations: [],
+    })
+    prismaMock.novelPromotionPanel.findUnique.mockResolvedValueOnce(buildPanel({
+      duration: -1,
+      characters: JSON.stringify(['苏晚卿']),
+      actingNotes: JSON.stringify({
+        _frameosPanelMetadata: {
+          voice_refs: [{ speaker: '苏晚卿', source_text: '别过来。' }],
+        },
+      }),
+    }))
+    utilsMock.getProjectModels.mockResolvedValueOnce({
+      videoRatio: 'adaptive',
+      videoResolution: '720p',
+    })
+
+    await processor!(buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      payload: {
+        videoModel: 'bopbop::seedance2.5',
+        generationOptions: {
+          resolution: '720p',
+          duration: -1,
+          generateAudio: true,
+        },
+      },
+    }))
+
+    const withVoiceCall = utilsMock.resolveVideoSourceFromGeneration.mock.calls.at(-1)?.[1] as {
+      modelId: string
+      imageUrl: string
+      options: Record<string, unknown>
+    }
+    expect(withVoiceCall.modelId).toBe('bopbop::seedance2.5')
+    expect(withVoiceCall.imageUrl).toBe('')
+    expect(withVoiceCall.options.referenceImages).toEqual(['https://signed.example/cos/panel-image.png'])
+    expect(withVoiceCall.options.audios).toEqual(['https://assets.example/su-wanqing-voice.wav'])
+    expect(withVoiceCall.options.resolution).toBe('720p')
+    expect(withVoiceCall.options).not.toHaveProperty('generateAudio')
+    expect(withVoiceCall.options).not.toHaveProperty('aspectRatio')
+    expect(withVoiceCall.options).not.toHaveProperty('lastFrameImageUrl')
+    if ('duration' in withVoiceCall.options) {
+      expect(withVoiceCall.options.duration).not.toBe(-1)
+      expect(Number(withVoiceCall.options.duration)).toBeGreaterThanOrEqual(4)
+    }
+
+    // Panel with only panel.imageUrl (no character voice/ref assets) must still use referenceImages + imageUrl: ''
+    prismaMock.novelPromotionProject.findUnique.mockResolvedValueOnce(null)
+    prismaMock.novelPromotionPanel.findUnique.mockResolvedValueOnce(buildPanel({
+      characters: null,
+      actingNotes: null,
+    }))
+    await processor!(buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      payload: {
+        videoModel: 'bopbop::seedance2.5',
+        generationOptions: {
+          resolution: '720p',
+          duration: 5,
+        },
+      },
+    }))
+
+    const imageOnlyCall = utilsMock.resolveVideoSourceFromGeneration.mock.calls.at(-1)?.[1] as {
+      imageUrl: string
+      options: Record<string, unknown>
+    }
+    expect(imageOnlyCall.imageUrl).toBe('')
+    expect(imageOnlyCall.options.referenceImages).toEqual(['https://signed.example/cos/panel-image.png'])
+    expect(imageOnlyCall.options).not.toHaveProperty('generateAudio')
+
+    // firstLastFrame must reject cleanly for bopbop
+    await expect(processor!(buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      payload: {
+        videoModel: 'bopbop::seedance2.5',
+        firstLastFrame: {
+          flModel: 'bopbop::seedance2.5',
+          lastFrameStoryboardId: 'sb-1',
+          lastFramePanelIndex: 1,
+        },
+      },
+    }))).rejects.toThrow(/VIDEO_FIRSTLASTFRAME_MODEL_UNSUPPORTED/)
+  })
+
+  it('VIDEO_PANEL: uses subaccount payload.meta.quotaUserId independently of manager userId for video concurrency', async () => {
+    const processor = workerState.processor
+    expect(processor).toBeTruthy()
+
+    configServiceMock.getUserWorkflowConcurrencyConfig.mockImplementation(async (userId?: string) => (
+      userId === 'sub-1'
+        ? { analysis: 5, image: 5, video: 8 }
+        : { analysis: 5, image: 5, video: 5 }
+    ))
+
+    const subJob = buildJob({
+      type: TASK_TYPE.VIDEO_PANEL,
+      userId: 'user-1',
+      payload: {
+        videoModel: 'openai-compatible:oa-1::sora-2',
+        meta: { quotaUserId: 'sub-1' },
+      },
+    })
+    await processor!(subJob)
+
+    expect(configServiceMock.getUserWorkflowConcurrencyConfig).toHaveBeenCalledWith('sub-1')
+    expect(configServiceMock.getUserWorkflowConcurrencyConfig).not.toHaveBeenCalledWith('user-1')
+    expect(concurrencyGateMock.withUserConcurrencyGate).toHaveBeenCalledWith(expect.objectContaining({
+      scope: 'video',
+      userId: 'sub-1',
+      limit: 8,
+    }))
   })
 })

@@ -2,11 +2,13 @@ import { logInfo as _ulogInfo, logError as _ulogError } from '@/lib/logging/core
 import { NextRequest } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import archiver from 'archiver'
-import { getObjectBuffer, toFetchableUrl } from '@/lib/storage'
 import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
+import { readOwnedExportMediaBuffer } from '@/lib/media/storage-ownership'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { resolveExportScope } from '@/lib/novel-promotion/export-scope'
+
+const MAX_EXPORT_VOICE_BYTES = 30 * 1024 * 1024
 
 export const GET = apiHandler(async (
   request: NextRequest,
@@ -28,9 +30,10 @@ export const GET = apiHandler(async (
   }
   const { episodeId } = scope
 
-  // 获取配音台词
+  // 获取配音台词（强制锁定在当前 projectId 范围内，禁止 fail-open）
   const whereClause: Record<string, unknown> = {
-    audioUrl: { not: null }
+    audioUrl: { not: null },
+    episode: { novelPromotionProject: { projectId } },
   }
 
   if (episodeId) {
@@ -49,9 +52,10 @@ export const GET = apiHandler(async (
       where: { projectId },
       include: { episodes: { select: { id: true } } }
     })
-    if (npData?.episodes) {
-      whereClause.episodeId = { in: npData.episodes.map(e => e.id) }
+    if (!npData || npData.episodes.length === 0) {
+      throw new ApiError('NOT_FOUND')
     }
+    whereClause.episodeId = { in: npData.episodes.map(e => e.id) }
   }
 
   const voiceLines = await prisma.novelPromotionVoiceLine.findMany({
@@ -67,7 +71,8 @@ export const GET = apiHandler(async (
 
   _ulogInfo(`Preparing to download ${voiceLines.length} voice lines for project ${projectId}`)
 
-  const archive = archiver('zip', { zlib: { level: 9 } })
+  // 音频文件已压缩，使用 level 0 避免无效高 CPU 占用
+  const archive = archiver('zip', { zlib: { level: 0 } })
 
   const stream = new ReadableStream({
     start(controller) {
@@ -78,6 +83,8 @@ export const GET = apiHandler(async (
     }
   })
 
+  const workspaceOwnerId = authResult.session.user.id
+
   async function processVoices() {
     for (const line of voiceLines) {
       try {
@@ -85,26 +92,15 @@ export const GET = apiHandler(async (
 
         _ulogInfo(`Downloading voice ${line.lineIndex}: ${line.audioUrl}`)
 
-        let audioData: Buffer
         const storageKey = await resolveStorageKeyFromMediaValue(line.audioUrl)
-
-        if (line.audioUrl.startsWith('http://') || line.audioUrl.startsWith('https://')) {
-          const response = await fetch(toFetchableUrl(line.audioUrl))
-          if (!response.ok) {
-            throw new Error(`Failed to fetch: ${response.statusText}`)
-          }
-          const arrayBuffer = await response.arrayBuffer()
-          audioData = Buffer.from(arrayBuffer)
-        } else if (storageKey) {
-          audioData = await getObjectBuffer(storageKey)
-        } else {
-          const response = await fetch(toFetchableUrl(line.audioUrl))
-          if (!response.ok) {
-            throw new Error(`Failed to fetch: ${response.statusText}`)
-          }
-          const arrayBuffer = await response.arrayBuffer()
-          audioData = Buffer.from(arrayBuffer)
-        }
+        const audioData = await readOwnedExportMediaBuffer({
+          rawUrl: line.audioUrl,
+          workspaceOwnerId,
+          projectId,
+          maxBytes: MAX_EXPORT_VOICE_BYTES,
+          timeoutMs: 60_000,
+          signal: request.signal,
+        })
 
         // 清理发言人名称中的非法字符
         const safeSpeaker = line.speaker.replace(/[\\/:*?"<>|]/g, '_')

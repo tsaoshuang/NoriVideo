@@ -28,7 +28,7 @@ const prismaMock = vi.hoisted(() => ({
     }]),
   },
   frameosMaterial: {
-    findFirst: vi.fn(async () => ({ id: 'material-1' })),
+    findFirst: vi.fn(async (): Promise<{ id: string; storageKey?: string | null; resultUrl?: string | null } | null> => ({ id: 'material-1' })),
     update: vi.fn(async () => ({ id: 'material-1', isFavorited: true })),
   },
 }))
@@ -87,11 +87,30 @@ describe('3D studio canvas screenshot upload route', () => {
     })
   })
 
-  it('promotes a legacy URL-backed video node into a durable project material before generation', async () => {
-    const response = await POST(buildMockRequest({
+  it('rejects unowned external URL video nodes and promotes workspace-owned storage keys (ADM-024)', async () => {
+    const rejected = await POST(buildMockRequest({
       path: '/api/projects/project-1/canvas/canvas-1/materials',
       method: 'POST',
       body: { nodeIds: ['node-url'] },
+    }), {
+      params: Promise.resolve({ projectId: 'project-1', canvasId: 'canvas-1' }),
+    })
+    expect(rejected.status).toBe(400)
+    expect(registerFrameosMaterial).not.toHaveBeenCalled()
+
+    prismaMock.canvasNode.findMany.mockResolvedValueOnce([{
+      id: 'node-owned',
+      type: 'video',
+      data: { title: '工作区视频', videoUrl: 'video/manager-user/clip.mp4' },
+    }])
+    prismaMock.frameosMaterial.findFirst.mockResolvedValueOnce({
+      id: 'material-owned-1',
+      storageKey: 'video/manager-user/clip.mp4',
+    })
+    const response = await POST(buildMockRequest({
+      path: '/api/projects/project-1/canvas/canvas-1/materials',
+      method: 'POST',
+      body: { nodeIds: ['node-owned'] },
     }), {
       params: Promise.resolve({ projectId: 'project-1', canvasId: 'canvas-1' }),
     })
@@ -100,14 +119,14 @@ describe('3D studio canvas screenshot upload route', () => {
     expect(registerFrameosMaterial).toHaveBeenCalledWith(expect.objectContaining({
       userId: 'manager-user',
       projectId: 'project-1',
-      title: '外部视频',
+      title: '工作区视频',
       type: 'video',
-      resultUrl: 'https://cdn.example.com/external.mp4',
+      resultUrl: 'video/manager-user/clip.mp4',
       source: 'creative',
     }))
     await expect(response.json()).resolves.toMatchObject({
       success: true,
-      materialByNodeId: { 'node-url': 'material-from-url' },
+      materialByNodeId: { 'node-owned': 'material-from-url' },
     })
   })
 })

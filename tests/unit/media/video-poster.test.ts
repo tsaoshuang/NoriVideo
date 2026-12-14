@@ -3,12 +3,17 @@ import path from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const storage = vi.hoisted(() => ({
+  downloadObjectToFile: vi.fn(),
   getObjectBuffer: vi.fn(),
   getSignedObjectUrl: vi.fn(),
   getStorageProvider: vi.fn(() => ({ kind: 'tos' })),
+  objectExists: vi.fn(),
   uploadObject: vi.fn(),
 }))
 vi.mock('@/lib/storage', () => storage)
+vi.mock('@/lib/mp/release/transcode', () => ({
+  assertValidVideoContainerFile: vi.fn(async () => undefined),
+}))
 const spawn = vi.hoisted(() => vi.fn())
 vi.mock('node:child_process', () => ({ spawn }))
 vi.mock('sharp', () => ({ default: () => ({ webp: () => ({ toBuffer: async () => Buffer.from('webp') }) }) }))
@@ -28,12 +33,14 @@ function processMock() {
 describe('video poster generation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    storage.objectExists.mockResolvedValue(false)
+    storage.downloadObjectToFile.mockResolvedValue({ sizeBytes: 16 })
     storage.getSignedObjectUrl.mockResolvedValue('https://storage.test/video.mp4')
     storage.uploadObject.mockImplementation(async (_body, key) => key)
   })
 
   it('returns an existing derivative without invoking ffmpeg', async () => {
-    storage.getObjectBuffer.mockResolvedValue(Buffer.from('poster'))
+    storage.objectExists.mockResolvedValueOnce(true)
     await expect(ensureVideoPoster('video/existing.mp4', 480)).resolves.toBe(videoPosterKey('video/existing.mp4', 480))
     expect(spawn).not.toHaveBeenCalled()
     expect(normalizeVideoPosterWidth('960')).toBe(960)
@@ -107,8 +114,7 @@ describe('video poster generation', () => {
     storage.getObjectBuffer.mockRejectedValue(new Error('missing'))
     const pending = ensureVideoPoster('video/timeout.mp4', 480)
     const rejection = expect(pending).rejects.toThrow('视频封面生成超时。')
-    await vi.advanceTimersByTimeAsync(0)
-    expect(spawn).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1))
     await vi.advanceTimersByTimeAsync(20_000)
     await rejection
     expect(child.kill).toHaveBeenCalledWith('SIGKILL')

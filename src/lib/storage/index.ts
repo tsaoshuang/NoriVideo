@@ -1,8 +1,21 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import { createScopedLogger } from '@/lib/logging/core'
 import { createStorageProvider } from '@/lib/storage/factory'
 import { getServiceConfigRevision } from '@/lib/service-config'
-import type { DeleteObjectsResult, SignedUrlParams, StorageProvider } from '@/lib/storage/types'
+import type {
+  AbortMultipartUploadParams,
+  CompleteMultipartUploadParams,
+  DeleteObjectsResult,
+  InitiateMultipartUploadParams,
+  SignedMultipartPartUrlParams,
+  SignedPutObjectUrlParams,
+  SignedUrlParams,
+  StorageProvider,
+  UploadMultipartPartParams,
+} from '@/lib/storage/types'
 import { DEFAULT_SIGNED_URL_EXPIRES_SECONDS, withRetry } from '@/lib/storage/utils'
+import { remuxMp4Faststart } from '@/lib/media/mp4-faststart'
 
 const storageLogger = createScopedLogger({
   module: 'storage.provider',
@@ -76,6 +89,100 @@ export async function getObjectBuffer(key: string): Promise<Buffer> {
   return await getStorageProvider().getObjectBuffer(key)
 }
 
+export async function downloadObjectToFile(
+  key: string,
+  destPath: string,
+  signal?: AbortSignal,
+): Promise<{ sizeBytes: number }> {
+  const provider = getStorageProvider()
+  if (typeof provider.downloadObjectToFile === 'function') {
+    return await provider.downloadObjectToFile(key, destPath, signal)
+  }
+  const buffer = await provider.getObjectBuffer(key)
+  await fs.mkdir(path.dirname(destPath), { recursive: true })
+  await fs.writeFile(destPath, buffer)
+  return { sizeBytes: buffer.byteLength }
+}
+
+export function supportsMultipartUpload(): boolean {
+  const provider = getStorageProvider()
+  return typeof provider.initiateMultipartUpload === 'function'
+    && typeof provider.uploadMultipartPart === 'function'
+    && typeof provider.completeMultipartUpload === 'function'
+}
+
+export function supportsDirectMultipartUpload(): boolean {
+  const provider = getStorageProvider()
+  return provider.kind === 'tos' && typeof provider.getSignedMultipartPartUrl === 'function'
+}
+
+export function supportsDirectPutUpload(): boolean {
+  const provider = getStorageProvider()
+  return provider.kind === 'tos' && typeof provider.getSignedPutObjectUrl === 'function'
+}
+
+export async function getSignedPutObjectUrl(
+  params: SignedPutObjectUrlParams,
+): Promise<string> {
+  const provider = getStorageProvider()
+  if (typeof provider.getSignedPutObjectUrl !== 'function') {
+    throw new Error(`STORAGE_DIRECT_PUT_UNSUPPORTED: 存储驱动 ${provider.kind} 暂不支持单次直传签名`)
+  }
+  return await provider.getSignedPutObjectUrl(params)
+}
+
+export async function initiateMultipartUpload(
+  params: InitiateMultipartUploadParams,
+): Promise<{ uploadId: string }> {
+  const provider = getStorageProvider()
+  if (typeof provider.initiateMultipartUpload !== 'function') {
+    throw new Error(`STORAGE_MULTIPART_UNSUPPORTED: 存储驱动 ${provider.kind} 暂不支持分片上传`)
+  }
+  return await provider.initiateMultipartUpload(params)
+}
+
+export async function getSignedMultipartPartUrl(
+  params: SignedMultipartPartUrlParams,
+): Promise<string> {
+  const provider = getStorageProvider()
+  if (typeof provider.getSignedMultipartPartUrl !== 'function') {
+    throw new Error(`STORAGE_MULTIPART_DIRECT_UNSUPPORTED: 存储驱动 ${provider.kind} 暂不支持分片直传签名`)
+  }
+  return await provider.getSignedMultipartPartUrl(params)
+}
+
+export async function uploadMultipartPart(
+  params: UploadMultipartPartParams,
+): Promise<{ etag: string }> {
+  const provider = getStorageProvider()
+  if (typeof provider.uploadMultipartPart !== 'function') {
+    throw new Error(`STORAGE_MULTIPART_UNSUPPORTED: 存储驱动 ${provider.kind} 暂不支持分片上传`)
+  }
+  return await withRetry(
+    async () => await provider.uploadMultipartPart!(params),
+    UPLOAD_MAX_RETRIES,
+    RETRY_DELAY_BASE_MS,
+  )
+}
+
+export async function completeMultipartUpload(
+  params: CompleteMultipartUploadParams,
+): Promise<{ key: string }> {
+  const provider = getStorageProvider()
+  if (typeof provider.completeMultipartUpload !== 'function') {
+    throw new Error(`STORAGE_MULTIPART_UNSUPPORTED: 存储驱动 ${provider.kind} 暂不支持分片合并`)
+  }
+  return await provider.completeMultipartUpload(params)
+}
+
+export async function abortMultipartUpload(
+  params: AbortMultipartUploadParams,
+): Promise<void> {
+  const provider = getStorageProvider()
+  if (typeof provider.abortMultipartUpload !== 'function') return
+  await provider.abortMultipartUpload(params)
+}
+
 export async function objectExists(key: string): Promise<boolean> {
   const provider = getStorageProvider()
   if (typeof provider.objectExists === 'function') {
@@ -87,6 +194,16 @@ export async function objectExists(key: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+export function getCdnReadUrl(
+  key: string,
+  expiresInSeconds: number = DEFAULT_SIGNED_URL_EXPIRES_SECONDS,
+  signingBucketSeconds?: number,
+): string | null {
+  const provider = getStorageProvider()
+  if (typeof provider.buildCdnPlaybackUrl !== 'function') return null
+  return provider.buildCdnPlaybackUrl(key, expiresInSeconds, signingBucketSeconds)
 }
 
 export async function getSignedObjectUrl(
@@ -161,7 +278,10 @@ export async function downloadAndUploadVideo(
       throw new Error(`Failed to download video: ${response.status} ${response.statusText}`)
     }
 
-    const buffer = Buffer.from(await response.arrayBuffer())
+    const rawBuffer = Buffer.from(await response.arrayBuffer())
+    const buffer = key.toLowerCase().endsWith('.mp4')
+      ? await remuxMp4Faststart(rawBuffer)
+      : rawBuffer
     // Some providers return a generic binary MIME type. Videos uploaded without
     // an explicit type become attachments and may not load in HTML players.
     return await uploadObject(buffer, key, 1, 'video/mp4')

@@ -126,6 +126,7 @@ async function generateImageToStorage(params: {
     quality?: 'low' | 'medium' | 'high'
   }
   label?: string
+  allowTaskExternalIdResume?: boolean
   materialTitle?: string
   materialOwnerName?: string
   materialPersonalOwnerId?: string | null
@@ -137,6 +138,7 @@ async function generateImageToStorage(params: {
     modelId: params.modelId,
     prompt: params.prompt,
     options: params.options,
+    allowTaskExternalIdResume: params.allowTaskExternalIdResume,
   })
 
   const uploadSource = params.label
@@ -178,6 +180,7 @@ export async function generateCleanImageToStorage(params: {
     resolution?: string
     quality?: 'low' | 'medium' | 'high'
   }
+  allowTaskExternalIdResume?: boolean
   materialTitle?: string
   materialOwnerName?: string
   materialPersonalOwnerId?: string | null
@@ -204,6 +207,7 @@ export async function generateProjectLabeledImageToStorage(params: {
     resolution?: string
     quality?: 'low' | 'medium' | 'high'
   }
+  allowTaskExternalIdResume?: boolean
   materialTitle?: string
   materialSource?: FrameosMaterialSource
   materialMetadata?: Record<string, unknown>

@@ -6,14 +6,19 @@ import { normalizePointMode } from '@/lib/billing/point-mode'
 import {
   effectiveAccountPermissions,
   isManagementRole,
+  isWorkspaceOwnerRole,
   normalizeAccountRole,
 } from '@/lib/account/permissions'
+import { deriveAccountHierarchy, normalizeOpsScopes } from '@/lib/account/hierarchy'
 
 export const managedAccountSelect = {
   id: true,
   name: true,
   role: true,
   roleLabel: true,
+  accountLayer: true,
+  billingOrigin: true,
+  opsScopes: true,
   status: true,
   permissions: true,
   projectLeader: true,
@@ -34,18 +39,33 @@ export type ManagedAccountRecord = Prisma.UserGetPayload<{
 
 export function serializeManagedAccount(account: ManagedAccountRecord) {
   const role = normalizeAccountRole(account.role)
+  const isOwner = isWorkspaceOwnerRole(role)
+  const hierarchy = deriveAccountHierarchy({
+    role,
+    accountLayer: account.accountLayer,
+    billingOrigin: account.billingOrigin,
+    parentAccountId: account.parentAccountId,
+  })
+  const opsScopes = normalizeOpsScopes(account.opsScopes)
   return {
     id: account.id,
     username: account.name,
     role,
-    roleLabel: isManagementRole(role) ? null : account.roleLabel,
+    roleLabel: isOwner ? null : account.roleLabel,
+    accountLayer: hierarchy.accountLayer,
+    billingOrigin: hierarchy.billingOrigin,
+    opsScopes,
     status: account.status === 'active' ? 'active' as const : 'disabled' as const,
-    permissions: effectiveAccountPermissions(role, account.permissions),
-    projectLeader: !isManagementRole(role) && account.projectLeader,
+    permissions: effectiveAccountPermissions(role, account.permissions, {
+      accountLayer: hierarchy.accountLayer,
+      billingOrigin: hierarchy.billingOrigin,
+      opsScopes,
+    }),
+    projectLeader: !isOwner && account.projectLeader,
     isPlatformAdmin: role === 'super_admin',
     isManager: isManagementRole(role),
     parentAccountId: account.parentAccountId,
-    workspaceOwnerId: isManagementRole(role) ? account.id : account.workspaceOwnerId,
+    workspaceOwnerId: isOwner ? account.id : account.workspaceOwnerId,
     credits: {
       coins: normalizeAccountCredit(account.coinCredits),
       points: normalizeAccountPointCredit(

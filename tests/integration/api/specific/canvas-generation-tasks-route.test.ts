@@ -47,6 +47,17 @@ vi.mock('@/lib/config-service', () => ({
   resolveProjectModelCapabilityGenerationOptions: vi.fn(async ({ runtimeSelections }: { runtimeSelections?: Record<string, unknown> }) => runtimeSelections || {}),
 }))
 vi.mock('@/lib/task/submitter', () => ({ submitTask: submitTaskMock }))
+vi.mock('@/lib/platform-services/config', () => ({
+  getPlatformServiceConfigResponse: () => ({ models: [], providers: [], catalogRoutes: [] }),
+}))
+vi.mock('@/lib/platform-services/model-selection', () => ({
+  viewerContextFromSession: () => ({ userId: 'user-1', role: 'admin' }),
+  resolveModelKeyForViewer: (_cfg: unknown, key: string) => (
+    key === 'openlux::raw-bypass'
+      ? { allowed: false, reason: '模型不可用' }
+      : { allowed: true, modelKey: key, runtimeModelKey: key }
+  ),
+}))
 vi.mock('@/lib/task/resolve-locale', () => ({
   resolveRequiredTaskLocale: vi.fn(() => 'zh'),
   resolveTaskLocaleFromBody: vi.fn(() => 'zh'),

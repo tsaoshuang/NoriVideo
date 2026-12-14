@@ -10,13 +10,13 @@
           "when": {
             "tokenType": "input"
           },
-          "amount": 19.44
+          "amount": 2.4
         },
         {
           "when": {
             "tokenType": "output"
           },
-          "amount": 116.64
+          "amount": 12.0
         }
       ]
     }
@@ -32,13 +32,13 @@
           "when": {
             "tokenType": "input"
           },
-          "amount": 16.2
+          "amount": 0.6014
         },
         {
           "when": {
             "tokenType": "output"
           },
-          "amount": 32.4
+          "amount": 2.4058
         }
       ]
     }
@@ -93,7 +93,7 @@
     "modelId": "nori-image",
     "pricing": {
       "mode": "flat",
-      "flatAmount": 0.05
+      "flatAmount": 0.0983
     }
   },
   {
@@ -102,7 +102,7 @@
     "modelId": "nori-image-pro",
     "pricing": {
       "mode": "flat",
-      "flatAmount": 0.5
+      "flatAmount": 0.0983
     }
   },
   {

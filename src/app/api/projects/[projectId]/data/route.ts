@@ -112,9 +112,10 @@ export const GET = apiHandler(async (
   const locations = (novelPromotionDataWithMedia.locations || []).filter((item) => readAssetKind(item) !== 'prop')
   const props = (novelPromotionDataWithMedia.locations || []).filter((item) => readAssetKind(item) === 'prop')
 
+  const actor = getWorkspaceActor(session)
   const data = {
     ...project,
-    canDelete: getWorkspaceActor(session).isManagement || project.createdById === session.user.actorId || project.createdById === session.user.id,
+    canDelete: actor.isManagement || project.createdById === actor.actorId,
     parentProject: project.work ? { id: project.work.id, name: project.work.name } : null,
     novelPromotionData: {
       ...effectiveNovelPromotionData,

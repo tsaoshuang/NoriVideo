@@ -138,6 +138,7 @@ export async function generateVoiceLine(params: {
     audioUrl: signedUrl,
     storageKey: persisted.storageKey,
     audioDuration,
+    ...(persisted.durationSeconds !== null ? { actualDurationSeconds: persisted.durationSeconds } : {}),
   }
 }
 

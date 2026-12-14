@@ -7,6 +7,8 @@ import { prisma } from '@/lib/prisma'
 import { registerFrameosMaterial, type FrameosMaterialType } from '@/lib/frameos/material-service'
 import { normalizeFrameosAssetCategory } from '@/lib/frameos/material-category'
 import { getWorkspaceActor } from '@/lib/collaboration/access'
+import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
+import { extractStorageKey } from '@/lib/storage'
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -77,6 +79,10 @@ export const POST = apiHandler(async (
       const node = nodesById.get(nodeId)!
       const data = record(node.data)
       const existingMaterialId = text(data.materialId)
+      const type = materialType(node.type, data)
+      if (mode === 'library' && type !== 'image') {
+        throw new ApiError('INVALID_PARAMS', { message: '资产库目前只支持归类图片素材。' })
+      }
       // 资产库登记必须带上归类信息，已存在的素材要重新登记才能进入分类库。
       if (existingMaterialId && mode === 'reference') {
         const existing = await prisma.frameosMaterial.findFirst({
@@ -89,13 +95,47 @@ export const POST = apiHandler(async (
         }
         throw new ApiError('INVALID_PARAMS', { message: `「${text(data.title) || '未命名节点'}」的原素材已删除或不可用，请重新选择素材。` })
       }
-      const type = materialType(node.type, data)
-      const resultUrl = type ? materialUrl(type, data) : ''
-      if (!type || !resultUrl) {
-        throw new ApiError('INVALID_PARAMS', { message: `「${text(data.title) || '未命名节点'}」尚无可引用的媒体内容。` })
+
+      let verifiedStorageKey: string | null = null
+      if (existingMaterialId) {
+        const existing = await prisma.frameosMaterial.findFirst({
+          where: {
+            id: existingMaterialId,
+            userId: actor.workspaceOwnerId,
+            deletedAt: null,
+            status: 'ready',
+            projectId, personalOwnerId:null,
+          },
+          select: { id: true, storageKey: true, resultUrl: true },
+        })
+        if (!existing) {
+          throw new ApiError('INVALID_PARAMS', { message: `「${text(data.title) || '未命名节点'}」的原素材已删除或不可用，请重新选择素材。` })
+        }
+        verifiedStorageKey = existing.storageKey || (await resolveStorageKeyFromMediaValue(existing.resultUrl)) || extractStorageKey(existing.resultUrl)
+      } else {
+        const rawCandidateUrl = type ? materialUrl(type, data) : ''
+        const candidateKey = rawCandidateUrl
+          ? ((await resolveStorageKeyFromMediaValue(rawCandidateUrl)) || extractStorageKey(rawCandidateUrl))
+          : null
+        if (candidateKey) {
+          const ownedByKey = await prisma.frameosMaterial.findFirst({
+            where: {
+              userId: actor.workspaceOwnerId,
+              storageKey: candidateKey,
+              deletedAt: null,
+              status: 'ready',
+              projectId, personalOwnerId:null,
+            },
+            select: { id: true, storageKey: true },
+          })
+          if (ownedByKey?.storageKey) {
+            verifiedStorageKey = ownedByKey.storageKey
+          }
+        }
       }
-      if (mode === 'library' && type !== 'image') {
-        throw new ApiError('INVALID_PARAMS', { message: '资产库目前只支持归类图片素材。' })
+
+      if (!type || !verifiedStorageKey) {
+        throw new ApiError('INVALID_PARAMS', { message: `「${text(data.title) || '未命名节点'}」尚无已归属工作区的可引用素材，请先上传后再登记。` })
       }
       const nodeTitle = text(data.title) || '画布素材'
       const material = await registerFrameosMaterial({
@@ -105,17 +145,15 @@ export const POST = apiHandler(async (
         title: mode === 'library' ? (requestedTitle || nodeTitle) : nodeTitle,
         type,
         source: mode === 'library' ? 'upload' : 'creative',
-        resultUrl,
+        resultUrl: verifiedStorageKey,
         metadata: mode === 'library'
           ? {
-            ...(record(data.sourceMetadata)),
             assetCategory,
             canvasId,
             canvasNodeId: node.id,
             uploadedFromCanvas: true,
           }
           : {
-            ...(record(data.sourceMetadata)),
             canvasId,
             canvasNodeId: node.id,
             importedForReference: true,

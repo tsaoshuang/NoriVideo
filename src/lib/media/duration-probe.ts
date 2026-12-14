@@ -5,7 +5,8 @@ const PROBE_TIMEOUT_MS = 15_000
 
 function runDurationProbe(command: string, args: string[], input: Buffer, readDuration: (output: string) => number | null): Promise<number | null> {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    // Ignore stderr so verbose ffmpeg/ffprobe diagnostics can never fill the 64KB OS pipe buffer and deadlock.
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'ignore'] })
     let stdout = ''
     let settled = false
     const finish = (value: number | null) => {
@@ -26,6 +27,14 @@ function runDurationProbe(command: string, args: string[], input: Buffer, readDu
   })
 }
 
+export async function probeReplacementAudio(input: Buffer) {
+  const ffmpeg = process.env.FFMPEG_PATH?.trim() || 'ffmpeg'
+  return runDurationProbe(ffmpeg, [
+    '-nostdin', '-v', 'error', '-xerror', '-protocol_whitelist', 'pipe',
+    '-i', 'pipe:0', '-map', '0:a:0', '-f', 'null', '-progress', 'pipe:1', '-nostats', '-',
+  ], input, decodedDuration)
+}
+
 function numericDuration(output: string): number | null {
   const duration = Number(output.trim())
   return Number.isFinite(duration) && duration >= 0 ? duration : null
@@ -43,6 +52,7 @@ export async function probeMediaDurationSeconds(input: Buffer): Promise<number |
   const ffprobe = process.env.FFPROBE_PATH?.trim() || 'ffprobe'
   const containerDuration = await runDurationProbe(ffprobe, [
     '-v', 'error',
+    '-protocol_whitelist', 'pipe,file',
     '-show_entries', 'format=duration:stream=duration',
     '-of', 'default=noprint_wrappers=1:nokey=1',
     'pipe:0',
@@ -57,6 +67,7 @@ export async function probeMediaDurationSeconds(input: Buffer): Promise<number |
   const ffmpeg = process.env.FFMPEG_PATH?.trim() || 'ffmpeg'
   return await runDurationProbe(ffmpeg, [
     '-nostdin', '-v', 'error',
+    '-protocol_whitelist', 'pipe,file',
     '-i', 'pipe:0', '-map', '0',
     '-f', 'null', '-progress', 'pipe:1', '-nostats', '-',
   ], input, decodedDuration)

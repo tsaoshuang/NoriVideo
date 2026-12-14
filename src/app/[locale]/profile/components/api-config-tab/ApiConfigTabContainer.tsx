@@ -55,6 +55,9 @@ export function ApiConfigTabContainer() {
     models,
     defaultModels,
     workflowConcurrency,
+    workflowConcurrencyCap,
+    canEditWorkspaceModels,
+    saveError,
     capabilityDefaults,
     loading,
     saveStatus,
@@ -87,9 +90,9 @@ export function ApiConfigTabContainer() {
     (field: 'analysis' | 'image' | 'video', rawValue: string) => {
       const parsed = Number.parseInt(rawValue, 10)
       if (!Number.isFinite(parsed) || parsed <= 0) return
-      updateWorkflowConcurrency(field, parsed)
+      updateWorkflowConcurrency(field, Math.min(parsed, workflowConcurrencyCap))
     },
-    [updateWorkflowConcurrency],
+    [updateWorkflowConcurrency, workflowConcurrencyCap],
   )
 
   if (loading) {
@@ -115,6 +118,11 @@ export function ApiConfigTabContainer() {
 
       <div className="flex-1 overflow-y-auto">
         <div className="space-y-6 p-6">
+          {saveStatus === 'error' && saveError ? (
+            <div role="alert" className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-[12px] text-red-400">
+              {saveError}
+            </div>
+          ) : null}
           {showInternalStorageConfig ? <StorageConfigCard /> : null}
           <DefaultModelCards
             t={t}
@@ -130,11 +138,15 @@ export function ApiConfigTabContainer() {
             updateCapabilityDefault={updateCapabilityDefault}
             parseBySample={parseBySample}
             workflowConcurrency={workflowConcurrency}
+            workflowConcurrencyCap={workflowConcurrencyCap}
+            canEditWorkspaceModels={canEditWorkspaceModels}
             handleWorkflowConcurrencyChange={handleWorkflowConcurrencyChange}
           />
 
           <div className="rounded-xl border border-[var(--glass-border)] bg-[var(--glass-surface)] p-4 text-[13px] text-[var(--glass-text-secondary)]">
-            平台 API 与模型由管理员统一配置。你可以在这里调整默认创作模型、生成参数和并发，无需重复填写平台密钥。
+            {canEditWorkspaceModels
+              ? '平台 API 与模型由管理员统一配置。你可以在这里调整默认创作模型、生成参数和并发，无需重复填写平台密钥。'
+              : `工作区默认模型跟随团队主账号配置（只读）；你可以独立调整当前账号的 1–${workflowConcurrencyCap} 路流程并发上限（默认 5）。`}
           </div>
         </div>
       </div>

@@ -1,6 +1,31 @@
 import { logInfo as _ulogInfo, logError as _ulogError } from '@/lib/logging/core'
-import { toFetchableUrl } from '@/lib/storage'
+import { getObjectBuffer, toFetchableUrl } from '@/lib/storage'
 import { LRUCache } from 'lru-cache'
+
+function extractInternalStorageRouteKey(rawUrl: string): string | null {
+    try {
+        const parsed = new URL(rawUrl, 'http://localhost')
+        if (parsed.pathname === '/api/storage/sign') {
+            const key = parsed.searchParams.get('key')?.trim()
+            return key ? key.replace(/^\/+/, '') : null
+        }
+        if (parsed.pathname.startsWith('/api/files/')) {
+            const encoded = parsed.pathname.slice('/api/files/'.length)
+            return encoded ? decodeURIComponent(encoded).replace(/^\/+/, '') : null
+        }
+        return null
+    } catch {
+        return null
+    }
+}
+
+function guessMimeFromKey(key: string): string {
+    const lower = key.toLowerCase()
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
+    if (lower.endsWith('.webp')) return 'image/webp'
+    if (lower.endsWith('.gif')) return 'image/gif'
+    return 'image/png'
+}
 /**
  * 🔥 图片下载缓存系统
  * 
@@ -108,6 +133,18 @@ async function downloadImageAsBase64(imageUrl: string, logPrefix: string): Promi
     _ulogInfo(`${logPrefix} 开始下载: ${imageUrl.substring(0, 80)}...`)
 
     try {
+        const internalStorageKey = extractInternalStorageRouteKey(imageUrl)
+        if (internalStorageKey) {
+            const buffer = await getObjectBuffer(internalStorageKey)
+            const base64 = buffer.toString('base64')
+            const contentType = guessMimeFromKey(internalStorageKey)
+            const duration = Date.now() - startTime
+            totalDownloadTime += duration
+            const sizeKB = Math.round(buffer.byteLength / 1024)
+            _ulogInfo(`${logPrefix} ✅ 直读存储完成: ${sizeKB}KB, ${duration}ms`)
+            return `data:${contentType};base64,${base64}`
+        }
+
         const response = await fetch(toFetchableUrl(imageUrl), {
             headers: {
                 'User-Agent': 'Mozilla/5.0 (compatible; ImageDownloader/1.0)'

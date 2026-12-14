@@ -26,22 +26,27 @@ export const POST = apiHandler(async (
     throw new ApiError('INVALID_PARAMS')
   }
 
-  if (body.scope === 'project') {
-    if (!body.projectId) {
-      throw new ApiError('INVALID_PARAMS', { details: 'projectId is required for project scope' })
-    }
-    const authResult = await requireProjectAuth(body.projectId)
-    if (isErrorResponse(authResult)) return authResult
-  } else {
+  // ADM-036: Enforce strict scope allowlist so arbitrary scope strings cannot bypass requireProjectAuth.
+  if (body.scope === 'global') {
     const authResult = await requireUserAuth()
     if (isErrorResponse(authResult)) return authResult
+    throw new ApiError('INVALID_PARAMS', {
+      code: 'GLOBAL_ASSET_LABEL_UPDATES_DISABLED',
+      message: 'Global asset images no longer support label updates',
+    })
   }
+  if (body.scope !== 'project' || !body.projectId) {
+    throw new ApiError('INVALID_PARAMS', { details: 'scope=project and projectId are required' })
+  }
+  const authResult = await requireProjectAuth(body.projectId)
+  if (isErrorResponse(authResult)) return authResult
 
   await updateAssetRenderLabel({
-    scope: body.scope,
+    scope: 'project',
     kind: body.kind,
     assetId,
     projectId: body.projectId,
+    userId: authResult.session.user.id,
     newName: body.newName,
   })
 

@@ -61,11 +61,15 @@ async function resolveAssistantLanguageModel(input: {
   }
 }
 
+const MAX_ASSISTANT_MESSAGES = 40
+const MAX_ASSISTANT_INPUT_RESERVE_TOKENS = 256_000
+
 export async function createAssistantChatResponse(input: {
   userId: string
   assistantId: AssistantId
   context: unknown
   messages: unknown
+  signal?: AbortSignal
 }): Promise<Response> {
   const validation = await safeValidateUIMessages({ messages: input.messages })
   if (!validation.success) {
@@ -75,6 +79,28 @@ export async function createAssistantChatResponse(input: {
   const normalizedMessages = validation.data
   if (normalizedMessages.length === 0) {
     throw new AssistantPlatformError('ASSISTANT_INVALID_REQUEST', 'messages must not be empty')
+  }
+  if (normalizedMessages.length > MAX_ASSISTANT_MESSAGES) {
+    throw new AssistantPlatformError('ASSISTANT_INVALID_REQUEST', 'too many messages in conversation')
+  }
+
+  // ADM-041 & BILL-061: Reject system-role injection and non-text file/URL parts that trigger AI SDK downloadAssets SSRF
+  for (const message of normalizedMessages) {
+    if (message.role === 'system') {
+      throw new AssistantPlatformError('ASSISTANT_INVALID_REQUEST', 'system messages are not allowed')
+    }
+    for (const part of message.parts || []) {
+      const partType = typeof (part as { type?: unknown })?.type === 'string'
+        ? (part as { type: string }).type
+        : ''
+      if (message.role === 'user') {
+        if (partType !== 'text') {
+          throw new AssistantPlatformError('ASSISTANT_INVALID_REQUEST', 'only text message parts are allowed')
+        }
+      } else if (partType !== 'text' && partType !== 'step-start' && !partType.startsWith('tool-')) {
+        throw new AssistantPlatformError('ASSISTANT_INVALID_REQUEST', 'unsupported assistant message part')
+      }
+    }
   }
 
   const userConfig = await getUserModelConfig(input.userId)
@@ -99,6 +125,13 @@ export async function createAssistantChatResponse(input: {
 
   const tools = skill.tools ? skill.tools(runtimeContext) : undefined
   const systemPrompt = skill.systemPrompt(runtimeContext)
+  const modelMessages = await toModelMessages(normalizedMessages)
+  const inputBytes = new TextEncoder().encode(systemPrompt + JSON.stringify(modelMessages)).byteLength
+  const inputReserveTokens = Math.max(4_000, inputBytes + 8_192)
+  if (inputReserveTokens > MAX_ASSISTANT_INPUT_RESERVE_TOKENS) {
+    throw new AssistantPlatformError('ASSISTANT_INVALID_REQUEST', 'conversation input exceeds maximum token budget')
+  }
+
   const maxSteps = skill.maxSteps ?? 4
   const maxOutputTokensPerStep = 8_192
   const preparedBilling = await prepareStreamingTextBilling({
@@ -106,10 +139,7 @@ export async function createAssistantChatResponse(input: {
     projectId: `assistant:${input.assistantId}`,
     action: `assistant_${input.assistantId}`,
     model: analysisModelKey,
-    maxInputTokens: Math.min(
-      256_000,
-      Math.max(4_000, Math.ceil((systemPrompt.length + JSON.stringify(normalizedMessages).length) * 1.5)),
-    ),
+    maxInputTokens: inputReserveTokens,
     maxOutputTokens: maxOutputTokensPerStep * maxSteps,
     metadata: {
       assistantId: input.assistantId,
@@ -135,43 +165,94 @@ export async function createAssistantChatResponse(input: {
     })
   }
 
+  const billingModel = `${resolved.resolvedModel.providerId}::${resolved.resolvedModel.modelId}`
+  const settleOrRollback = async (params: {
+    inputTokens: number
+    outputTokens: number
+    units: number
+    settleFailureErrorCode: string
+    aborted?: boolean
+    successErrorCode?: string
+  }) => {
+    try {
+      const settled = await settleStreamingTextBilling(preparedBilling, {
+        model: billingModel,
+        inputTokens: params.inputTokens,
+        outputTokens: params.outputTokens,
+      })
+      if (settled && 'status' in settled && settled.status === 'failed') {
+        throw new Error('Assistant streaming billing settlement returned failed status')
+      }
+    } catch {
+      await rollbackStreamingTextBilling(preparedBilling).catch(() => undefined)
+      await recordServiceUsage({
+        provider: resolved.resolvedModel.providerId,
+        modelKey: analysisModelKey,
+        serviceType: 'llm',
+        operation: `assistant:${input.assistantId}`,
+        status: 'failed',
+        userId: input.userId,
+        inputTokens: 0,
+        outputTokens: 0,
+        latencyMs: Date.now() - startedAt,
+        errorCode: params.settleFailureErrorCode,
+      })
+      return
+    }
+    await recordServiceUsage({
+      provider: resolved.resolvedModel.providerId,
+      modelKey: analysisModelKey,
+      serviceType: 'llm',
+      operation: `assistant:${input.assistantId}`,
+      status: 'success',
+      userId: input.userId,
+      inputTokens: params.inputTokens,
+      outputTokens: params.outputTokens,
+      units: params.units,
+      ...(params.aborted ? { metadata: { aborted: true } } : {}),
+      latencyMs: Date.now() - startedAt,
+      ...(params.successErrorCode ? { errorCode: params.successErrorCode } : {}),
+    })
+  }
+
   let result: ReturnType<typeof streamText>
   try {
     result = streamText({
       model: resolved.languageModel,
       system: systemPrompt,
-      messages: await toModelMessages(normalizedMessages),
+      messages: modelMessages,
       ...(tools ? { tools } : {}),
       stopWhen: stepCountIs(maxSteps),
       temperature: skill.temperature ?? 0.2,
       maxOutputTokens: maxOutputTokensPerStep,
+      maxRetries: 0,
+      ...(input.signal ? { abortSignal: input.signal } : {}),
       onFinish: async ({ totalUsage }) => {
         if (billingFinalized) return
         billingFinalized = true
-        const inputTokens = totalUsage.inputTokens || 0
-        const outputTokens = totalUsage.outputTokens || 0
-        await settleStreamingTextBilling(preparedBilling, {
-          model: `${resolved.resolvedModel.providerId}::${resolved.resolvedModel.modelId}`,
-          inputTokens,
-          outputTokens,
-        })
-        await recordServiceUsage({
-          provider: resolved.resolvedModel.providerId,
-          modelKey: analysisModelKey,
-          serviceType: 'llm',
-          operation: `assistant:${input.assistantId}`,
-          userId: input.userId,
-          inputTokens,
-          outputTokens,
+        await settleOrRollback({
+          inputTokens: totalUsage.inputTokens || 0,
+          outputTokens: totalUsage.outputTokens || 0,
           units: maxSteps,
-          latencyMs: Date.now() - startedAt,
+          settleFailureErrorCode: 'ASSISTANT_BILLING_SETTLE_FAILED',
         })
       },
       onError: async () => {
         await rollbackBilling('ASSISTANT_STREAM_FAILED')
       },
       onAbort: async () => {
-        await rollbackBilling('ASSISTANT_STREAM_ABORTED')
+        if (billingFinalized) return
+        // BILL-061: Settle conservative minimum consumed input when client disconnects mid-stream
+        billingFinalized = true
+        const abortInputTokens = Math.max(1_000, Math.ceil(inputBytes / 3))
+        await settleOrRollback({
+          inputTokens: abortInputTokens,
+          outputTokens: 0,
+          units: 1,
+          aborted: true,
+          successErrorCode: 'ASSISTANT_STREAM_ABORTED',
+          settleFailureErrorCode: 'ASSISTANT_STREAM_ABORTED_BILLING_FAILED',
+        })
       },
     })
   } catch (error) {
@@ -180,9 +261,6 @@ export async function createAssistantChatResponse(input: {
   }
 
   return result.toUIMessageStreamResponse({
-    onError: (error) => {
-      if (error instanceof Error && error.message) return error.message
-      return 'assistant stream failed'
-    },
+    onError: () => 'ASSISTANT_STREAM_FAILED',
   })
 }

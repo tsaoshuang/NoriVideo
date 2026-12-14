@@ -4,6 +4,8 @@ import { TASK_TYPE, type TaskJobData } from '@/lib/task/types'
 
 const prismaMock = vi.hoisted(() => ({
   novelPromotionProject: { findUnique: vi.fn() },
+  graphRun: { findUnique: vi.fn() },
+  project: { findUnique: vi.fn() },
 }))
 const extractionMock = vi.hoisted(() => vi.fn())
 const persistMock = vi.hoisted(() => vi.fn())
@@ -50,6 +52,12 @@ function buildJob(): Job<TaskJobData> {
 describe('asset extraction worker', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    prismaMock.graphRun.findUnique.mockResolvedValue({
+      id: 'run-1',
+      projectId: 'project-1',
+      userId: 'user-1',
+    })
+    prismaMock.project.findUnique.mockResolvedValue({ userId: 'user-1' })
     prismaMock.novelPromotionProject.findUnique.mockResolvedValue({
       id: 'novel-project-1',
       artStylePrompt: 'cinematic',
@@ -115,6 +123,8 @@ describe('asset extraction worker', () => {
     expect(createArtifactMock).toHaveBeenCalledWith(expect.objectContaining({
       runId: 'run-1',
       artifactType: 'asset_extraction.package',
+      expectedProjectId: 'project-1',
+      allowedUserIds: ['user-1'],
     }))
     expect(reportTaskProgressMock).toHaveBeenCalledWith(
       expect.anything(),
@@ -127,5 +137,54 @@ describe('asset extraction worker', () => {
       usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
       model: 'nori-gpt',
     })
+  })
+
+  it('rejects missing, foreign-project, or foreign-user runId before extraction, persistence, or artifact creation', async () => {
+    prismaMock.graphRun.findUnique.mockResolvedValueOnce(null)
+    await expect(handleAssetExtractionTask(buildJob())).rejects.toThrow('Asset extraction run not found or forbidden')
+    expect(extractionMock).not.toHaveBeenCalled()
+    expect(persistMock).not.toHaveBeenCalled()
+    expect(createArtifactMock).not.toHaveBeenCalled()
+
+    prismaMock.graphRun.findUnique.mockResolvedValueOnce({
+      id: 'run-1',
+      projectId: 'other-project',
+      userId: 'user-1',
+    })
+    await expect(handleAssetExtractionTask(buildJob())).rejects.toThrow('Asset extraction run not found or forbidden')
+    expect(extractionMock).not.toHaveBeenCalled()
+    expect(persistMock).not.toHaveBeenCalled()
+    expect(createArtifactMock).not.toHaveBeenCalled()
+
+    prismaMock.graphRun.findUnique.mockResolvedValueOnce({
+      id: 'run-1',
+      projectId: 'project-1',
+      userId: 'other-user',
+    })
+    await expect(handleAssetExtractionTask(buildJob())).rejects.toThrow('Asset extraction run not found or forbidden')
+    expect(extractionMock).not.toHaveBeenCalled()
+    expect(persistMock).not.toHaveBeenCalled()
+    expect(createArtifactMock).not.toHaveBeenCalled()
+  })
+
+  it('allows runId owned by billing actor when subaccount submits on workspace project', async () => {
+    prismaMock.graphRun.findUnique.mockResolvedValue({
+      id: 'run-1',
+      projectId: 'project-1',
+      userId: 'actor-sub-1',
+    })
+    const job = buildJob()
+    job.data.payload = {
+      ...job.data.payload,
+      meta: { quotaUserId: 'actor-sub-1', runId: 'run-1' },
+    }
+
+    const result = await handleAssetExtractionTask(job)
+    expect(result.assets).toEqual({ characters: 1, environments: 1, props: 1 })
+    expect(createArtifactMock).toHaveBeenCalledWith(expect.objectContaining({
+      runId: 'run-1',
+      expectedProjectId: 'project-1',
+      allowedUserIds: ['user-1', 'actor-sub-1'],
+    }))
   })
 })

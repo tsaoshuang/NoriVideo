@@ -124,7 +124,7 @@ describe('canvas asynchronous operation contract', () => {
     })).toThrow('最多支持 30 秒')
   })
 
-  it('keeps valid image and audio references for video editing', () => {
+  it('keeps materialId-backed image/audio references and drops raw unverified URLs (ADM-024)', () => {
     const parsed = parseCanvasAsyncOperationInput({
       operation: 'video_edit',
       prompt: '参考图片替换背景',
@@ -132,13 +132,14 @@ describe('canvas asynchronous operation contract', () => {
       endMs: 4_000,
       references: [
         { id: 'ref-1', title: '参考图', type: 'image', materialId: 'm-1', url: '' },
-        { id: 'ref-2', title: '参考音', type: 'audio', url: 'https://example.com/a.mp3' },
+        { id: 'ref-2', title: '参考音', type: 'audio', materialId: 'm-2', url: 'https://example.com/a.mp3' },
+        { id: 'ref-raw-url-only', title: '外部链接', type: 'audio', url: 'https://evil.example.com/ssrf.mp3' },
         { id: 'broken', title: '' },
       ],
     })
     expect(parsed.parameters.references).toEqual([
-      { id: 'ref-1', title: '参考图', type: 'image', materialId: 'm-1', url: '' },
-      { id: 'ref-2', title: '参考音', type: 'audio', materialId: '', url: 'https://example.com/a.mp3' },
+      { id: 'ref-1', title: '参考图', type: 'image', materialId: 'm-1' },
+      { id: 'ref-2', title: '参考音', type: 'audio', materialId: 'm-2' },
     ])
   })
 

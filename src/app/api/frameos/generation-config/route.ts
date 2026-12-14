@@ -12,6 +12,15 @@ import {
   resolveSelectableModelKeyForViewer,
   viewerContextFromSession,
 } from '@/lib/platform-services/model-selection'
+import { isTeamModelKey } from '@/lib/platform-services/team-model-mappings-contract'
+import {
+  canvasImageAspectRatioOptions,
+  canvasVideoAspectRatioOptions,
+  isBopbopGptImageModelKey,
+  isBopbopModelKey,
+  resolveVideoModelSurfaceFlags,
+  videoSoundPolicy,
+} from '@/lib/canvas/generator-options'
 import { parseModelKeyStrict } from '@/lib/model-config-contract'
 import { getFrameos3DModelAvailability } from '@/lib/model3d/frameos-3d-provider'
 import { resolveCanvasGenerationInputSchema } from '@/lib/canvas/generation-input-schema'
@@ -22,7 +31,10 @@ import { getLatestServiceHealth } from '@/lib/platform-services/health'
 import { resolveConfiguredModelAvailability } from '@/lib/platform-services/model-availability'
 import { sanitizePublicError } from '@/lib/errors/sanitize-public-error'
 import { getArkVideoUnderstandingConfig } from '@/lib/volcengine/video-understanding'
+import { calcRetailImage } from '@/lib/billing/cost'
+import { resolveVideoReferenceSyntax } from '@/lib/novel-promotion/seedance-prompt-assets'
 import { VIDEO_UNDERSTANDING_MODEL_OPTIONS } from '@/lib/batch-workflow/types'
+import { buildViewerModelDisplayNameMap } from '@/lib/batch-workflow/model-display-names'
 
 export const GET = apiHandler(async (request: NextRequest) => {
   const projectId = request.nextUrl.searchParams.get('projectId')?.trim() || ''
@@ -49,7 +61,6 @@ export const GET = apiHandler(async (request: NextRequest) => {
 
   function mapModels(type: 'llm' | 'image' | 'video', models: ReturnType<typeof listSelectableModelsForViewer>) {
     return models.map((model) => {
-      const capabilities = resolveBuiltinCapabilitiesByModelKey(type, model.runtimeModelKey || model.modelKey)
       const availability = resolveConfiguredModelAvailability({
         modelKey: model.modelKey,
         type,
@@ -59,24 +70,67 @@ export const GET = apiHandler(async (request: NextRequest) => {
         viewer,
       })
       const { runtimeModelKey, ...publicAvailability } = availability
+      const resolvedModelKey = model.runtimeModelKey || runtimeModelKey || model.modelKey
+      const capabilities = resolveBuiltinCapabilitiesByModelKey(type, resolvedModelKey)
+      const capabilityOptions = getCapabilityOptionFields(type, capabilities)
+      const videoFlags = type === 'video'
+        ? resolveVideoModelSurfaceFlags(resolvedModelKey)
+        : null
+      const modelOptions = type === 'image' && isBopbopGptImageModelKey(resolvedModelKey)
+        ? {
+            ...capabilityOptions,
+            aspectRatio: [...canvasImageAspectRatioOptions(resolvedModelKey)],
+          }
+        : type === 'video' && isBopbopModelKey(resolvedModelKey)
+          ? {
+              ...capabilityOptions,
+              aspectRatio: [...canvasVideoAspectRatioOptions(
+                resolvedModelKey,
+                'text',
+                videoFlags?.supportsAdaptiveAspectRatio,
+              )],
+            }
+          : capabilityOptions
+      let unitPriceCny: number | null | undefined
+      if (type === 'image') {
+        try {
+          const price = calcRetailImage(model.modelKey, 1)
+          unitPriceCny = Number.isFinite(price) && price > 0 ? Math.round(price * 10_000) / 10_000 : null
+        } catch {
+          unitPriceCny = null
+        }
+      }
       return {
         modelKey: model.modelKey,
-        name: internalViewer
-          ? providerModelDisplayName(model.runtimeModelKey, model.modelId)
-          : customerModelDisplayName(model.modelKey, model.modelId),
-        description: null,
+        name: model.name,
+        description: model.description || null,
+        ...(model.badge ? { badge: model.badge } : {}),
+        ...(model.isDefault ? { isDefault: true } : {}),
+        ...(type === 'image' ? { unitPriceCny } : {}),
         ...publicAvailability,
         ...(internalViewer ? { runtimeModelKey } : {}),
-        options: getCapabilityOptionFields(type, capabilities),
+        ...(type === 'video' ? { soundPolicy: videoSoundPolicy(resolvedModelKey), referenceSyntax: resolveVideoReferenceSyntax(resolvedModelKey) } : {}),
+        options: modelOptions,
         inputSchema: type === 'llm' ? null : resolveCanvasGenerationInputSchema(type, capabilities),
         supportsInpaint: type === 'image' ? capabilities?.image?.supportsInpaint === true : false,
         firstLastFrame: type === 'video' ? capabilities?.video?.firstlastframe === true : false,
-        supportGenerateAudio: type === 'video' ? capabilities?.video?.supportGenerateAudio === true : false,
+        supportGenerateAudio: type === 'video'
+          ? (!isBopbopModelKey(resolvedModelKey) && (
+            capabilities?.video
+              ? capabilities.video.supportGenerateAudio === true
+              : true
+          ))
+          : false,
+        supportsOmniReferenceTaskMode: videoFlags ? videoFlags.supportsOmniReferenceTaskMode : false,
+        omniReferenceTaskModes: videoFlags ? [...videoFlags.omniReferenceTaskModes] : [],
+        supportsAdaptiveAspectRatio: videoFlags ? videoFlags.supportsAdaptiveAspectRatio : false,
+        supportsAudioOnlyReference: videoFlags ? videoFlags.supportsAudioOnlyReference : false,
+        supportsFirstFrame: videoFlags ? videoFlags.supportsFirstFrame : false,
       }
     })
   }
 
-  const audioModels = await Promise.all(listSelectableModelsForViewer(platformConfig, 'audio', viewer).filter((model) => model.modelKey === 'nori::nori-audio').map(async (model) => {
+  const audioModels = await Promise.all(listSelectableModelsForViewer(platformConfig, 'audio', viewer).filter((model) => model.modelKey !== 'nori::nori-music' && model.modelKey !== 'nori::nori-sfx').map(async (model) => {
     const capabilities = resolveBuiltinCapabilitiesByModelKey('audio', model.runtimeModelKey || model.modelKey)
     const availability = await resolveAudioGenerationAvailability({ userId: session.user.id, modelKey: model.modelKey, viewer })
     const configuredAvailability = resolveConfiguredModelAvailability({
@@ -96,10 +150,10 @@ export const GET = apiHandler(async (request: NextRequest) => {
       : rawAudioUnavailableReason
     return {
       modelKey: model.modelKey,
-      name: internalViewer
-        ? providerModelDisplayName(model.runtimeModelKey, model.modelId)
-        : customerModelDisplayName(model.modelKey, model.modelId),
-      description: null,
+      name: model.name,
+      description: model.description || null,
+      ...(model.badge ? { badge: model.badge } : {}),
+      ...(model.isDefault ? { isDefault: true } : {}),
       options: getCapabilityOptionFields('audio', capabilities),
       inputSchema: resolveCanvasGenerationInputSchema('audio', capabilities),
       audioModes: availability.modes,
@@ -125,9 +179,14 @@ export const GET = apiHandler(async (request: NextRequest) => {
     || openLuxProvider?.groupApiKeyStatus?.['aistudio-gemini-3'],
   )
   const arkVideoConfig = getArkVideoUnderstandingConfig()
+  const doubaoUnderstandingRoute = platformConfig.catalogRoutes?.find(
+    (route) => route.key === 'nori::doubao-seed-2-1-pro',
+  )
   const videoUnderstandingModels = VIDEO_UNDERSTANDING_MODEL_OPTIONS.map((option) => {
     const isGemini = option.id === 'gemini-3.8-flash'
     const configured = isGemini ? openLuxGeminiConfigured : arkVideoConfig.configured
+    const adminDisabled = !isGemini && !internalViewer && doubaoUnderstandingRoute ? !doubaoUnderstandingRoute.enabled : false
+    const available = configured && !adminDisabled
     return {
       modelKey: option.id,
       name: option.label,
@@ -135,12 +194,14 @@ export const GET = apiHandler(async (request: NextRequest) => {
       description: option.description,
       providerLabel: option.providerLabel,
       configured,
-      available: configured,
-      unavailableReason: configured
-        ? null
-        : isGemini
+      available,
+      unavailableReason: !configured
+        ? (isGemini
           ? '平台尚未配置 OpenLux API Key，暂不可用'
-          : '平台尚未配置火山方舟视频理解 API Key，暂不可用',
+          : '平台尚未配置火山方舟视频理解 API Key，暂不可用')
+        : adminDisabled
+          ? '管理员暂未开放该视频理解模型'
+          : null,
       ...(internalViewer ? { runtimeModelKey: isGemini ? option.runtimeModelKey : `ark::${arkVideoConfig.model}` } : {}),
     }
   })
@@ -152,6 +213,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
     videoModels: mapModels('video', videoModels),
     audioModels,
     modelAliases: listSelectableModelAliasesForViewer(platformConfig, viewer),
+    modelDisplayNames: buildViewerModelDisplayNameMap(platformConfig, viewer),
     model3dModels: [{
       ...model3dAvailability,
       description: '3D 模型生成',

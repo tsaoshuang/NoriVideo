@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   getApprovalBlockReason,
   buildQcPanelViewModel,
+  resolveStageQcReport,
   createInFlightKeyGuard,
   describeWorkflowApiError,
   getAutoWaitingReviewMessage,
@@ -10,6 +11,7 @@ import {
   hasSkillTrialScopeChanged,
   isStaleRevisionError,
   isTrialForSkill,
+  mergeBatchRunWithRevisionGuard,
   mergePolledRun,
   performWithDraftFlush,
   readWorkflowMutationError,
@@ -346,6 +348,14 @@ describe('QC panel view model', () => {
     expect(panel?.visibleViolations).toHaveLength(5)
     expect(panel?.hiddenCount).toBe(2)
   })
+
+  it('prefers failed stageState.qcReport over prior passed stageOutput.qc', () => {
+    const passed = { status: 'passed' as const, violations: [], retryCount: 0, checkedAt: '2026-11-28T00:00:00.000Z' }
+    const failed = { status: 'failed' as const, violations: violations.slice(0, 2), retryCount: 1, checkedAt: '2026-11-29T00:00:00.000Z' }
+    expect(resolveStageQcReport({ qc: passed }, { qcStatus: 'failed', qcReport: failed })).toEqual(failed)
+    expect(resolveStageQcReport(null, { qcStatus: 'failed', qcReport: failed })).toEqual(failed)
+    expect(resolveStageQcReport({ qc: passed }, { qcStatus: 'passed' })).toEqual(passed)
+  })
 })
 
 describe('startWorkflowSyncPolling', () => {
@@ -431,5 +441,85 @@ describe('startWorkflowSyncPolling', () => {
     await vi.advanceTimersByTimeAsync(9000)
     stop()
     expect(calls).toBe(3)
+  })
+})
+
+describe('concurrent S5 revision guard and shot error context', () => {
+  it('uses shot-specific message for STAGE_ALREADY_RUNNING when context is shot', () => {
+    expect(describeWorkflowApiError('STAGE_ALREADY_RUNNING', '失败', 'shot')).toBe('该镜头正在生成，请稍候')
+    expect(describeWorkflowApiError('STAGE_ALREADY_RUNNING', '失败', 'generic')).toBe('该环节正在执行，请稍候')
+  })
+
+  it('keeps newer item revision when an out-of-order lower-revision response arrives', () => {
+    const newer = makeItem({
+      revision: 5,
+      stageStates: { video_gen: { status: 'running', taskIds: ['t1', 't2'] } },
+      stageOutputs: {
+        video_gen: {
+          shots: [
+            { shotId: 's1', shotIndex: 1, title: 'S1', durationSec: 5, prompt: 'p1', referencedAssetIds: [], takes: [{ takeIndex: 1, status: 'queued', taskId: 't1' }], selectedTakeIndex: 0 },
+            { shotId: 's2', shotIndex: 2, title: 'S2', durationSec: 5, prompt: 'p2', referencedAssetIds: [], takes: [{ takeIndex: 1, status: 'queued', taskId: 't2' }], selectedTakeIndex: 0 },
+          ],
+          readyCount: 0, totalCount: 2, pendingCount: 2, failedCount: 0,
+        },
+      },
+    })
+    const older = makeItem({
+      revision: 3,
+      stageStates: { video_gen: { status: 'running', taskIds: ['t1'] } },
+      stageOutputs: {
+        video_gen: {
+          shots: [
+            { shotId: 's1', shotIndex: 1, title: 'S1', durationSec: 5, prompt: 'p1', referencedAssetIds: [], takes: [{ takeIndex: 1, status: 'queued', taskId: 't1' }], selectedTakeIndex: 0 },
+            { shotId: 's2', shotIndex: 2, title: 'S2', durationSec: 5, prompt: 'p2', referencedAssetIds: [], takes: [], selectedTakeIndex: -1 },
+          ],
+          readyCount: 0, totalCount: 2, pendingCount: 2, failedCount: 0,
+        },
+      },
+    })
+
+    const merged = mergeBatchRunWithRevisionGuard(makeRun({ items: [newer] }), makeRun({ items: [older] }))
+    expect(merged.items![0].revision).toBe(5)
+    expect(merged.items![0].stageOutputs.video_gen?.shots[1].takes).toHaveLength(1)
+    expect(merged.items![0].stageStates.video_gen.taskIds).toEqual(['t1', 't2'])
+  })
+
+  it('merges concurrent video shots additively when equal-revision responses arrive', () => {
+    const withS1 = makeItem({
+      revision: 0,
+      stageStates: { video_gen: { status: 'running', taskIds: ['t1'] } },
+      stageOutputs: {
+        video_gen: {
+          shots: [
+            { shotId: 's1', shotIndex: 1, title: 'S1', durationSec: 5, prompt: 'p1', referencedAssetIds: [], takes: [{ takeIndex: 1, status: 'queued', taskId: 't1' }], selectedTakeIndex: 0 },
+            { shotId: 's2', shotIndex: 2, title: 'S2', durationSec: 5, prompt: 'p2', referencedAssetIds: [], takes: [], selectedTakeIndex: -1 },
+          ],
+          readyCount: 0, totalCount: 2, pendingCount: 2, failedCount: 0,
+        },
+      },
+    })
+    const withS2 = makeItem({
+      revision: 0,
+      stageStates: { video_gen: { status: 'running', taskIds: ['t2'] } },
+      stageOutputs: {
+        video_gen: {
+          shots: [
+            { shotId: 's1', shotIndex: 1, title: 'S1', durationSec: 5, prompt: 'p1', referencedAssetIds: [], takes: [], selectedTakeIndex: -1 },
+            { shotId: 's2', shotIndex: 2, title: 'S2', durationSec: 5, prompt: 'p2', referencedAssetIds: [], takes: [{ takeIndex: 1, status: 'queued', taskId: 't2' }], selectedTakeIndex: 0 },
+          ],
+          readyCount: 0, totalCount: 2, pendingCount: 2, failedCount: 0,
+        },
+      },
+    })
+
+    const merged = mergeBatchRunWithRevisionGuard(
+      makeRun({ items: [withS1] }),
+      makeRun({ items: [withS2] }),
+      { allowEqualRevisionVideoMerge: true },
+    )
+    expect(merged.items![0].stageOutputs.video_gen?.shots[0].takes).toHaveLength(1)
+    expect(merged.items![0].stageOutputs.video_gen?.shots[1].takes).toHaveLength(1)
+    expect(merged.items![0].stageStates.video_gen.taskIds).toEqual(['t1', 't2'])
+    expect(merged.hasPendingAsyncTasks).toBe(true)
   })
 })

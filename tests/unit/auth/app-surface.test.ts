@@ -28,6 +28,16 @@ describe('application surface isolation', () => {
       forwardedPort: '8080',
     })).toBe('admin')
     expect(resolveRequestSurface({ host: 'localhost:9000' }, '9000')).toBe('admin')
+    // Shared standard ports 80/443 must never misclassify public workspace traffic as admin
+    expect(resolveRequestSurface({
+      host: 'lanmiaoai.com',
+      forwardedHost: 'lanmiaoai.com',
+      forwardedPort: '443',
+    }, '443')).toBe('workspace')
+    expect(resolveRequestSurface({
+      host: 'lanmiaoai.com',
+      forwardedPort: '80',
+    }, '80')).toBe('workspace')
   })
 
   it('recognizes localized and unlocalized platform Admin pages', () => {

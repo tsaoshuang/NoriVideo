@@ -25,7 +25,7 @@ export function FosAuthShell({
     : [{ icon: PenLine, title: '故事构建', detail: '让灵感落笔' }, { icon: Layers3, title: '资产创作', detail: '让世界成形' }, { icon: Clapperboard, title: '镜头叙事', detail: '让故事发生' }]
 
   return (
-    <main className="nori-auth nori-force-dark">
+    <main className="nori-auth">
       <div className="nori-auth-ambient" aria-hidden="true" />
       <AuthCreativeScene />
       <header className="nori-auth-header">
@@ -42,7 +42,11 @@ export function FosAuthShell({
               block: 'center',
               behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
             })
-            document.getElementById('username')?.focus({ preventScroll: true })
+            const focusTarget =
+              document.getElementById('username')
+              || document.getElementById('signin-phone')
+              || document.getElementById('personal-phone')
+            focusTarget?.focus({ preventScroll: true })
           }}>{english ? 'Your workspace' : '进入工作台'}<ArrowUpRight size={15} aria-hidden="true" /></a>
         </div>
       </header>
@@ -50,7 +54,7 @@ export function FosAuthShell({
       <div className="nori-auth-layout">
         <section className="nori-auth-story" aria-labelledby="nori-auth-story-title">
           <p className="nori-auth-eyebrow"><Sparkles size={13} aria-hidden="true" /><span>THE NEXT SCENE IS YOURS</span><span className="nori-auth-eyebrow-line" /></p>
-          <h1 id="nori-auth-story-title">
+          <h1 id="nori-auth-story-title" className="fos-display">
             {english ? <>Every story.<br /><span>A world of possibilities.</span></> : <>让想象，<br /><span>成为下一幕。</span></>}
           </h1>
           <p className="nori-auth-story-description">{english

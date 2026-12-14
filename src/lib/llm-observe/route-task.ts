@@ -8,7 +8,7 @@ import type { LLMObserveDisplayMode } from './config'
 import { getLLMTaskPolicy } from './task-policy'
 import { getTaskFlowMeta } from './stage-pipeline'
 import { resolveRequiredTaskLocale } from '@/lib/task/resolve-locale'
-import { getProjectModelConfig, getUserModelConfig } from '@/lib/config-service'
+import { getProjectModelConfig, getUserModelConfig, resolveModelCapabilityGenerationOptions } from '@/lib/config-service'
 
 export function toObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
@@ -74,7 +74,32 @@ export async function maybeSubmitLLMTask(params: {
   if (!policy.consoleEnabled && !shouldRunAsyncTask(params.request, params.body)) return null
   if (shouldRunSyncTask(params.request, params.body)) return null
 
-  const payload = toObject(params.body)
+  const payload: Record<string, unknown> = { ...toObject(params.body) }
+  // BILL-033 & BILL-045: Never trust client-injected billing/model/token/resolution/candidateCount overrides
+  for (const forbiddenKey of [
+    'analysisModel',
+    'characterModel',
+    'locationModel',
+    'storyboardModel',
+    'editModel',
+    'videoModel',
+    'audioModel',
+    'imageModel',
+    'model',
+    'modelKey',
+    'modelId',
+    'candidateCount',
+    'resolution',
+    'generationOptions',
+    'maxInputTokens',
+    'maxOutputTokens',
+    'billingInfo',
+  ]) {
+    delete payload[forbiddenKey]
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'extractOnly')) {
+    payload.extractOnly = parseSyncFlag(payload.extractOnly)
+  }
   const displayMode = resolveDisplayMode(
     payload.displayMode,
     policy.displayMode || LLM_OBSERVE_DEFAULT_MODE,
@@ -95,16 +120,28 @@ export async function maybeSubmitLLMTask(params: {
       ? payload.flowStageTitle.trim()
       : defaultFlowMeta.flowStageTitle
 
-  // 确保 payload 中包含真实的 analysisModel，用于精确计费
-  // 根据 worker 实际使用的 model 来源选择对应的配置
-  const hasModel = typeof payload.analysisModel === 'string' && payload.analysisModel.trim()
-    || typeof payload.model === 'string' && payload.model.trim()
-  if (!hasModel && isBillableTaskType(params.type)) {
-    const useUserLevelConfig = params.type === TASK_TYPE.REFERENCE_TO_CHARACTER
+  // BILL-033 & BILL-034: Always resolve authoritative billing models from server DB config
+  if (isBillableTaskType(params.type)) {
+    const isRefToChar = params.type === TASK_TYPE.REFERENCE_TO_CHARACTER
+      || params.type === TASK_TYPE.ASSET_HUB_REFERENCE_TO_CHARACTER
+    const useUserLevelConfig = isRefToChar || params.projectId === 'global-asset-hub' || params.projectId === 'asset-hub'
     if (useUserLevelConfig) {
       const userConfig = await getUserModelConfig(params.userId)
       if (userConfig.analysisModel) {
         payload.analysisModel = userConfig.analysisModel
+      }
+      if (isRefToChar && userConfig.characterModel) {
+        payload.characterModel = userConfig.characterModel
+        if (payload.extractOnly !== true) {
+          const capabilityOptions = resolveModelCapabilityGenerationOptions({
+            modelType: 'image',
+            modelKey: userConfig.characterModel,
+            capabilityDefaults: userConfig.capabilityDefaults,
+          })
+          if (Object.keys(capabilityOptions).length > 0) {
+            payload.generationOptions = capabilityOptions
+          }
+        }
       }
     } else {
       const modelConfig = await getProjectModelConfig(params.projectId, params.userId)

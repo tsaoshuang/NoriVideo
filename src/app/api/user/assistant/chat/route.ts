@@ -1,6 +1,8 @@
 import { NextRequest } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
+import { getWorkspaceActor } from '@/lib/collaboration/access'
+import { checkRateLimit } from '@/lib/rate-limit'
 import {
   AssistantPlatformError,
   createAssistantChatResponse,
@@ -52,14 +54,46 @@ function mapAssistantError(error: AssistantPlatformError): ApiError {
   })
 }
 
+const MAX_ASSISTANT_BODY_BYTES = 256 * 1024
+
 export const POST = apiHandler(async (request: NextRequest) => {
   const authResult = await requireUserAuth()
   if (isErrorResponse(authResult)) return authResult
 
+  const actor = getWorkspaceActor(authResult.session)
+  const rate = await checkRateLimit('assistant:chat', actor.actorId, {
+    windowSeconds: 60,
+    maxRequests: 20,
+  })
+  if (rate.limited) {
+    throw new ApiError('RATE_LIMIT', {
+      message: `请求过于频繁，请在 ${rate.retryAfterSeconds} 秒后重试。`,
+      retryAfterSeconds: rate.retryAfterSeconds,
+    })
+  }
+
+  const contentLength = Number(request.headers.get('content-length') || '0')
+  if (Number.isFinite(contentLength) && contentLength > MAX_ASSISTANT_BODY_BYTES) {
+    throw new ApiError('INVALID_PARAMS', {
+      code: 'BODY_TOO_LARGE',
+      field: 'body',
+      message: 'request body exceeds maximum allowed size (256KB)',
+    })
+  }
+
   let body: RequestBody
   try {
-    body = (await request.json()) as RequestBody
-  } catch {
+    const rawText = await request.text()
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_ASSISTANT_BODY_BYTES) {
+      throw new ApiError('INVALID_PARAMS', {
+        code: 'BODY_TOO_LARGE',
+        field: 'body',
+        message: 'request body exceeds maximum allowed size (256KB)',
+      })
+    }
+    body = JSON.parse(rawText) as RequestBody
+  } catch (error) {
+    if (error instanceof ApiError) throw error
     throw new ApiError('INVALID_PARAMS', {
       code: 'BODY_PARSE_FAILED',
       field: 'body',
@@ -75,6 +109,7 @@ export const POST = apiHandler(async (request: NextRequest) => {
       assistantId,
       context: body.context,
       messages: body.messages,
+      signal: request.signal,
     })
   } catch (error) {
     if (error instanceof AssistantPlatformError) {

@@ -61,6 +61,29 @@ function hasText(value: string | null | undefined) {
   return typeof value === 'string' && value.trim().length > 0
 }
 
+function hasNonEmptyRefValue(value: string | null | undefined): boolean {
+  if (!hasText(value)) return false
+  const trimmed = value!.trim()
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) {
+        return parsed.some((item) => (
+          typeof item === 'string'
+            ? item.trim().length > 0
+            : Boolean(item && typeof item === 'object' && Object.keys(item as Record<string, unknown>).length > 0)
+        ))
+      }
+      if (parsed && typeof parsed === 'object') {
+        return Object.keys(parsed as Record<string, unknown>).length > 0
+      }
+    } catch {
+      return true
+    }
+  }
+  return true
+}
+
 function isPositiveNumber(value: number | null | undefined) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
 }
@@ -103,7 +126,7 @@ export function buildTimelineSummary(input: TimelineSummaryInput) {
     let cursorSeconds = 0
     const timeline = episode.storyboards.flatMap((storyboard, storyboardIndex) => (
       storyboard.panels.map((panel) => {
-        const hasRefs = hasText(panel.characters) || hasText(panel.location) || hasText(panel.props)
+        const hasRefs = hasNonEmptyRefValue(panel.characters) || hasNonEmptyRefValue(panel.location) || hasNonEmptyRefValue(panel.props)
         const hasImage = hasText(panel.imageUrl)
         const hasVideo = hasText(panel.videoUrl) || hasText(panel.lipSyncVideoUrl)
         const hasDuration = isPositiveNumber(panel.duration)

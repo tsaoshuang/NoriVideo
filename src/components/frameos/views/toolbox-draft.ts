@@ -1,5 +1,9 @@
 import type { FrameosMaterialItem } from '../materials/contracts'
 import {
+  CANVAS_VIDEO_DURATION_MAX,
+  CANVAS_VIDEO_DURATION_MIN,
+} from '@/lib/canvas/generator-options'
+import {
   isFrameosAssetCategory,
   type FrameosAssetCategory,
 } from '@/lib/frameos/material-category'
@@ -75,7 +79,9 @@ export function readToolboxDraft(
     if (source.version !== 1) return null
     const rawMode = source.inputMode
     const rawDuration = Number(source.duration)
-    const duration = Number.isInteger(rawDuration) && rawDuration >= 4 && rawDuration <= 30
+    const duration = Number.isInteger(rawDuration)
+      && rawDuration >= CANVAS_VIDEO_DURATION_MIN
+      && rawDuration <= CANVAS_VIDEO_DURATION_MAX
       ? rawDuration
       : 5
     const rawFps = Number(source.fps)
@@ -131,7 +137,7 @@ export function resolveToolboxGenerateAudio(input: {
   draft: ToolboxDraft | null
 }): boolean {
   if (input.type !== 'video' || !input.supportGenerateAudio) return false
-  return input.draft?.modelKey === input.modelKey
+  return Boolean(input.modelKey) && input.draft?.modelKey === input.modelKey
     ? input.draft.generateAudio
     : true
 }

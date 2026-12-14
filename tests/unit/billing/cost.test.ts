@@ -64,6 +64,24 @@ describe('billing/cost', () => {
     expect(muteAudio).toBeCloseTo(0.86, 8)
   })
 
+  it('defaults generateAudio=true for Vidu models whose catalog lists [false, true]', () => {
+    expect(calcVideo('vidu::viduq2-pro', '540p', 1, {
+      generationMode: 'normal',
+      resolution: '540p',
+      duration: 1,
+    })).toBeCloseTo(0.71875, 8)
+    expect(calcVideo('vidu::viduq2-pro', '540p', 1, {
+      generationMode: 'normal',
+      resolution: '540p',
+      duration: 1,
+      generateAudio: false,
+    })).toBeCloseTo(0.25, 8)
+    expect(calcVideo('vidu::viduq2-pro-fast', '720p', 1, {
+      resolution: '720p',
+      duration: 1,
+    })).toBeCloseTo(0.71875, 8)
+  })
+
   it('supports Ark Seedance 1.0 Lite i2v pricing and duration scaling', () => {
     const shortDuration = calcVideo('doubao-seedance-1-0-lite-i2v-250428', '480p', 1, {
       generationMode: 'normal',
@@ -119,11 +137,11 @@ describe('billing/cost', () => {
     expect(cost).toBeCloseTo(7.452, 8)
   })
 
-  it('uses Nori retail image prices before resolving upstream routes', () => {
-    expect(calcImage('nori::nori-image', 3)).toBeCloseTo(0.15, 8)
-    expect(calcImage('nori::nori-image-pro', 2)).toBeCloseTo(1, 8)
-    expect(calcImage('nori::nori-image-mini', 1)).toBeCloseTo(0.02, 8)
-    expect(calcImage('nori::nori-image-fast', 1)).toBeCloseTo(0.03, 8)
+  it('uses unified 1.0x parity retail image prices over routed upstream channels by default', () => {
+    expect(calcImage('nori::nori-image', 3)).toBeCloseTo(0.0983 * 3, 6)
+    expect(calcImage('nori::nori-image-pro', 2)).toBeCloseTo(0.0983 * 2, 6)
+    expect(calcImage('nori::nori-image-mini', 1)).toBeCloseTo(0.2182, 6)
+    expect(calcImage('nori::nori-image-fast', 1)).toBeCloseTo(0.2182, 6)
   })
 
   it('prices the video understanding model at official Ark rates times 1.35', () => {
@@ -131,11 +149,11 @@ describe('billing/cost', () => {
       .toBeCloseTo(48.6, 8)
   })
 
-  it('uses explicit Nori retail text prices before proxy routes', () => {
-    expect(calcText('nori::nori-gemini', 1_000_000, 1_000_000)).toBeCloseTo(136.08, 8)
-    expect(calcText('nori::nori-deepseek', 1_000_000, 1_000_000)).toBeCloseTo(48.6, 8)
-    expect(calcText('nori::nori-gpt', 1_000_000, 1_000_000)).toBeCloseTo(108, 8)
-    expect(calcText('nori::nori-gpt-max', 1_000_000, 1_000_000)).toBeCloseTo(180, 8)
+  it('uses unified 1.0x parity retail text prices over routed upstream channels by default', () => {
+    expect(calcText('nori::nori-gemini', 1_000_000, 1_000_000)).toBeCloseTo(14.4, 4)
+    expect(calcText('nori::nori-deepseek', 1_000_000, 1_000_000)).toBeCloseTo(3.0072, 4)
+    expect(calcText('nori::nori-gpt', 1_000_000, 1_000_000)).toBeCloseTo(16.0385, 4)
+    expect(calcText('nori::nori-gpt-max', 1_000_000, 1_000_000)).toBeCloseTo(7.0762, 4)
   })
 
   it('supports minimax capability-aware video pricing', () => {

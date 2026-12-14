@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import sharp from 'sharp'
+import sharp, { type Metadata } from 'sharp'
 import { getSignedObjectUrl, uploadObject } from '@/lib/storage'
 
 const MIN_EDGE = 300
@@ -56,7 +56,7 @@ export async function prepareKuaiziSeedanceImage(url: string): Promise<string> {
     throw invalidImage(`参考图片读取失败（HTTP ${response.status}），请重新选择或上传图片。`)
   }
   const bytes = await readImage(response)
-  let metadata: sharp.Metadata
+  let metadata: Metadata
   try {
     metadata = await sharp(bytes, { limitInputPixels: MAX_INPUT_PIXELS }).metadata()
   } catch {

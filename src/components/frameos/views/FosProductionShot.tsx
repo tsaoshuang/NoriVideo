@@ -171,12 +171,14 @@ export function FosProductionShot({
       return await response.json() as GenerationConfig
     }).then((next) => {
       setConfig(next)
-      setModelKey(
+      const nextModelKey =
         next.videoModels.find((model) => model.modelKey === next.defaults.videoModel && model.available !== false)?.modelKey
           || next.videoModels.find((model) => model.available !== false)?.modelKey
-          || '',
-      )
+          || ''
+      const nextModel = next.videoModels.find((model) => model.modelKey === nextModelKey)
+      setModelKey(nextModelKey)
       setResolution(next.defaults.resolution || '')
+      if (nextModel?.supportGenerateAudio === true) setGenerateAudio(true)
     }).catch((loadError) => setError(loadError instanceof Error ? loadError.message : '加载视频模型失败'))
   }, [data.projectId])
 
@@ -271,12 +273,17 @@ export function FosProductionShot({
       })
       .map((character) => character.name)
   }, [data.characters, prompt, refs])
-  const supportsCharacterReferenceAudio = isSeedance25VideoModelKey(modelKey)
-    || /^(?:nori::seedance2\.0$|(?:ark|kuaizi)::doubao-seedance-2-0|hfsy::sd-2-vip)/i.test(modelKey)
+  const supportsGenerateAudio = currentModel?.supportGenerateAudio === true
+  const supportsCharacterReferenceAudio = supportsGenerateAudio && (
+    isSeedance25VideoModelKey(modelKey)
+    || /^(?:nori::seedance2\.0$|(?:ark|kuaizi|topenrouter|bytestream)::doubao-seedance-2-[05]|hfsy::sd-2-vip)/i.test(modelKey)
+  )
   const locksGeneratedAudio = boundVoiceNames.length > 0 && supportsCharacterReferenceAudio
   useEffect(() => {
     if (!currentModel) return
-    setGenerateAudio(locksGeneratedAudio || currentModel.supportGenerateAudio)
+    if (currentModel.supportGenerateAudio === true) {
+      setGenerateAudio(true)
+    }
   }, [currentModel, locksGeneratedAudio])
   useEffect(() => {
     if (resolutions.length > 0 && !resolutions.includes(resolution)) setResolution(resolutions[0])
@@ -326,7 +333,7 @@ export function FosProductionShot({
     if (!generationAllowed) { setError(generationDisabledReason || '当前账号不可生成'); return }
     if (!prompt.trim()) { setError('视频提示词不能为空。'); return }
     if (boundVoiceNames.length > 0 && !supportsCharacterReferenceAudio) {
-      setError(`当前模型不支持角色参考音频。请切换到 Seedance 2.0/2.5 后生成，确保 @${boundVoiceNames.join('、@')} 的音色被注入。`)
+      setError(`当前模型不支持角色参考音频。请切换到支持生成声音的 Seedance 2.0/2.5 后生成，确保 @${boundVoiceNames.join('、@')} 的音色被注入。`)
       return
     }
     setGenerating(true); setError(null); setMessage(null)
@@ -334,7 +341,7 @@ export function FosProductionShot({
       if (!await savePrompt()) return
       const generationOptions: Record<string, string | number | boolean> = { duration }
       if (resolution) generationOptions.resolution = resolution
-      if (currentModel?.supportGenerateAudio || locksGeneratedAudio) {
+      if (supportsGenerateAudio) {
         generationOptions.generateAudio = locksGeneratedAudio ? true : generateAudio
       }
       const response = await apiFetch(`/api/novel-promotion/${data.projectId}/generate-video`, {
@@ -484,12 +491,17 @@ export function FosProductionShot({
               <div className="my-4 h-px bg-[var(--fos-border-soft)]" />
               <h3 className="mb-3 text-[14px] font-bold text-white">模型配置</h3>
               <div className="grid grid-cols-3 gap-2">
-                <label><span className="mb-1 block text-[10px] text-[var(--fos-text-4)]">视频模型</span><select className="fos-input h-8 text-[11px]" value={modelKey} disabled={!canEdit || !(config?.videoModels || []).some((model) => model.available !== false)} onChange={(event) => setModelKey(event.target.value)}>{!modelKey ? <option value="">暂无已接入模型</option> : null}{(config?.videoModels || []).map((model) => <option key={model.modelKey} value={model.modelKey} disabled={model.available === false}>{modelOptionLabel(model)}{model.available === false ? ' · 未接入' : ''}</option>)}</select></label>
+                <label><span className="mb-1 block text-[10px] text-[var(--fos-text-4)]">视频模型</span><select className="fos-input h-8 text-[11px]" value={modelKey} disabled={!canEdit || !(config?.videoModels || []).some((model) => model.available !== false)} onChange={(event) => {
+                  const nextKey = event.target.value
+                  const nextModel = config?.videoModels.find((model) => model.modelKey === nextKey)
+                  setModelKey(nextKey)
+                  if (nextModel?.supportGenerateAudio === true) setGenerateAudio(true)
+                }}>{!modelKey ? <option value="">暂无已接入模型</option> : null}{(config?.videoModels || []).map((model) => <option key={model.modelKey} value={model.modelKey} disabled={model.available === false}>{modelOptionLabel(model)}{model.available === false ? ' · 未接入' : ''}</option>)}</select></label>
                 <label><span className="mb-1 block text-[10px] text-[var(--fos-text-4)]">分辨率</span><select className="fos-input h-8 text-[11px]" value={resolution} disabled={!canEdit} onChange={(event) => setResolution(event.target.value)}>{resolutions.length ? resolutions.map((item) => <option key={item}>{item}</option>) : <option value="">默认</option>}</select></label>
                 <label><span className="mb-1 block text-[10px] text-[var(--fos-text-4)]">视频秒数</span><select className="fos-input h-8 text-[11px]" value={duration} disabled={!canEdit} onChange={(event) => setDuration(Number(event.target.value))}>{(durations.length ? durations : [4, 5, 6, 8, 10, 12, 15]).map((item) => <option key={item} value={item}>{item}s</option>)}</select></label>
               </div>
-              {currentModel?.supportGenerateAudio || locksGeneratedAudio ? <label className="mt-3 flex items-center gap-2 text-[11px] text-[var(--fos-text-3)]"><input type="checkbox" checked={generateAudio} disabled={!canEdit || locksGeneratedAudio} onChange={(event) => setGenerateAudio(event.target.checked)} className="accent-[var(--fos-primary)]" />{locksGeneratedAudio ? `已自动注入角色音色：@${boundVoiceNames.join('、@')}` : '同步生成声音'}</label> : null}
-              {boundVoiceNames.length > 0 && !supportsCharacterReferenceAudio ? <div className="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[.08] px-3 py-2 text-[10px] leading-5 text-amber-200">当前模型不会接收角色参考音频，请切换为 Seedance 2.0/2.5。</div> : null}
+              {supportsGenerateAudio ? <label className="mt-3 flex items-center gap-2 text-[11px] text-[var(--fos-text-3)]"><input type="checkbox" checked={locksGeneratedAudio || generateAudio} disabled={!canEdit || locksGeneratedAudio} onChange={(event) => setGenerateAudio(event.target.checked)} className="accent-[var(--fos-primary)]" />{locksGeneratedAudio ? `已自动注入角色音色：@${boundVoiceNames.join('、@')}` : '同步生成声音'}</label> : null}
+              {boundVoiceNames.length > 0 && !supportsCharacterReferenceAudio ? <div className="mt-3 rounded-lg border border-amber-400/20 bg-amber-400/[.08] px-3 py-2 text-[10px] leading-5 text-amber-200">当前模型不支持生成声音或不会接收角色参考音频，请切换为支持同步声音的 Seedance 2.0/2.5。</div> : null}
 
               <div className="mt-4 rounded-[10px] border border-white/15 bg-white/[.08] p-3">
                 <div className="flex items-center justify-between text-[11px]"><span className="font-bold text-white">下一步 · 剪辑</span><strong className="text-[var(--fos-primary-text)]">{readyVideoCount} / {shots.length} 个 Segment 可用</strong></div>

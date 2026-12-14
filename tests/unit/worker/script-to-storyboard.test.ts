@@ -652,4 +652,25 @@ describe('worker script-to-storyboard behavior', () => {
       voiceLineRows: null,
     })
   })
+
+  it('uses subaccount payload.meta.quotaUserId when resolving workflow analysis concurrency', async () => {
+    const { getUserWorkflowConcurrencyConfig } = await import('@/lib/config-service')
+    vi.mocked(getUserWorkflowConcurrencyConfig).mockResolvedValueOnce({
+      analysis: 8,
+      image: 5,
+      video: 5,
+    })
+
+    const job = buildJob({
+      episodeId: 'episode-1',
+      meta: { quotaUserId: 'sub-actor-8' },
+    })
+    await handleScriptToStoryboardTask(job)
+
+    expect(getUserWorkflowConcurrencyConfig).toHaveBeenCalledWith('sub-actor-8')
+    expect(getUserWorkflowConcurrencyConfig).not.toHaveBeenCalledWith('user-1')
+    expect(runScriptToStoryboardOrchestratorMock).toHaveBeenCalledWith(expect.objectContaining({
+      concurrency: 8,
+    }))
+  })
 })

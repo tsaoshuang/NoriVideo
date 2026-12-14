@@ -108,11 +108,8 @@ describe('video repaint target outline generation', () => {
     expect(user.content).toContain('<source_script>')
     expect(user.content).toContain('主角要找回妹妹')
 
-    expect(usageMock.recordTextUsage).toHaveBeenCalledWith({
-      model: VIDEO_REPAINT_OUTLINE_MODEL,
-      inputTokens: 120,
-      outputTokens: 60,
-    })
+    // BILL-001: outline.ts relies on runModelGatewayTextCompletion's inner runtime-shared usage recording (no outer duplicate)
+    expect(usageMock.recordTextUsage).not.toHaveBeenCalled()
     expect(result).toEqual({
       outline: outlineOf(ALL_CHAPTERS),
       model: VIDEO_REPAINT_OUTLINE_MODEL,

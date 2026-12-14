@@ -2,9 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError, getRequestId } from '@/lib/api-errors'
 import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
 import { sanitizePublicError } from '@/lib/errors/sanitize-public-error'
-import { recordServiceUsage } from '@/lib/platform-services/usage'
 import { VIDEO_REPAINT_PROJECT_ID } from '@/lib/video-repaint/contract'
-import { VIDEO_REPAINT_OUTLINE_MODEL } from '@/lib/video-repaint/outline'
 import { generateTargetScript } from '@/lib/video-repaint/target-script'
 
 export const runtime = 'nodejs'
@@ -72,7 +70,6 @@ export const POST = apiHandler(async (request: NextRequest) => {
     throw new ApiError('INVALID_PARAMS', { message: '视频理解数据过大' })
   }
 
-  const startedAt = Date.now()
   let result
   try {
     result = await generateTargetScript({
@@ -89,16 +86,7 @@ export const POST = apiHandler(async (request: NextRequest) => {
   } catch (error) {
     rethrowScriptError(error)
   }
-  await recordServiceUsage({
-    provider: 'text-llm',
-    modelKey: VIDEO_REPAINT_OUTLINE_MODEL,
-    serviceType: 'video-repaint',
-    operation: 'target-script',
-    userId: authResult.session.user.actorId || authResult.session.user.id,
-    inputTokens: result.usage.inputTokens,
-    outputTokens: result.usage.outputTokens,
-    latencyMs: Date.now() - startedAt,
-  })
+  // BILL-001: llm runtime inside generateTargetScript already records service usage.
   return NextResponse.json({
     success: true,
     result: { targetScript: result.targetScript, usage: result.usage },

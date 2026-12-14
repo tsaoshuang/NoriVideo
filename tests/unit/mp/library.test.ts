@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const prismaMock = vi.hoisted(() => ({
   consumerSave: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
   consumerFavorite: { findUnique: vi.fn(), create: vi.fn(), delete: vi.fn() },
-  consumerRating: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
+  consumerRating: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), upsert: vi.fn(), aggregate: vi.fn() },
   mpWork: { update: vi.fn(), findUnique: vi.fn(), aggregate: vi.fn() },
   mpReport: { create: vi.fn() },
   $transaction: vi.fn(),
@@ -33,9 +33,11 @@ beforeEach(() => {
   prismaMock.consumerRating.findUnique.mockResolvedValue(null)
   prismaMock.consumerRating.create.mockResolvedValue({ id: 'r1' })
   prismaMock.consumerRating.update.mockResolvedValue({ id: 'r1' })
+  prismaMock.consumerRating.upsert.mockResolvedValue({ id: 'r1' })
+  prismaMock.consumerRating.aggregate.mockResolvedValue({ _count: { _all: 10 }, _sum: { score: 50 } })
   prismaMock.mpWork.update.mockResolvedValue({ ...WORK })
   prismaMock.mpWork.findUnique.mockResolvedValue({ ratingCount: 10, ratingSum: 50 })
-  prismaMock.mpWork.aggregate.mockResolvedValue({ _sum: { ratingCount: 100, ratingSum: 400 } })
+  prismaMock.mpWork.aggregate.mockResolvedValue({ _sum: { ratingCount: 90, ratingSum: 350 } })
   prismaMock.mpReport.create.mockResolvedValue({ id: 'rep1' })
 })
 
@@ -112,20 +114,33 @@ describe('setFavorite', () => {
 })
 
 describe('setRating', () => {
-  it('creates a rating, bumps count and sum, and stores the Bayesian score', async () => {
+  it('creates a rating, recomputes exact count and sum, and stores the Bayesian score', async () => {
     const result = await setRating('abcd1234', 'c1', 5)
     expect(result.score).toBe(5)
-    expect(prismaMock.mpWork.update).toHaveBeenCalledWith({ where: { id: 'mpw1' }, data: { ratingCount: { increment: 1 }, ratingSum: { increment: 5 } } })
-    // v=10, R=5, C=400/100=4, m=20 → (10/30)*5 + (20/30)*4 = 4.3333
-    const scoreUpdate = prismaMock.mpWork.update.mock.calls.at(-1)?.[0] as { data: { ratingScore: number } }
+    expect(prismaMock.consumerRating.upsert).toHaveBeenCalledWith({
+      where: { consumerId_mpWorkId: { consumerId: 'c1', mpWorkId: 'mpw1' } },
+      create: { consumerId: 'c1', mpWorkId: 'mpw1', score: 5 },
+      update: { score: 5 },
+    })
+    // v=10, R=5, C=(350+50)/(90+10)=4, m=20 → (10/30)*5 + (20/30)*4 = 4.3333
+    const scoreUpdate = prismaMock.mpWork.update.mock.calls.at(-1)?.[0] as { data: { ratingCount: number; ratingSum: number; ratingScore: number } }
+    expect(scoreUpdate.data.ratingCount).toBe(10)
+    expect(scoreUpdate.data.ratingSum).toBe(50)
     expect(scoreUpdate.data.ratingScore).toBeCloseTo(4.3333, 3)
   })
 
-  it('adjusts only the sum when changing an existing rating', async () => {
-    prismaMock.consumerRating.findUnique.mockResolvedValue({ id: 'r1', score: 3 })
+  it('recomputes exact aggregate sum when updating an existing rating', async () => {
+    prismaMock.consumerRating.aggregate.mockResolvedValue({ _count: { _all: 10 }, _sum: { score: 52 } })
     await setRating('abcd1234', 'c1', 5)
-    expect(prismaMock.consumerRating.update).toHaveBeenCalledWith({ where: { id: 'r1' }, data: { score: 5 } })
-    expect(prismaMock.mpWork.update).toHaveBeenCalledWith({ where: { id: 'mpw1' }, data: { ratingSum: { increment: 2 } } })
+    expect(prismaMock.consumerRating.upsert).toHaveBeenCalledWith({
+      where: { consumerId_mpWorkId: { consumerId: 'c1', mpWorkId: 'mpw1' } },
+      create: { consumerId: 'c1', mpWorkId: 'mpw1', score: 5 },
+      update: { score: 5 },
+    })
+    expect(prismaMock.mpWork.update).toHaveBeenCalledWith({
+      where: { id: 'mpw1' },
+      data: expect.objectContaining({ ratingCount: 10, ratingSum: 52 }),
+    })
   })
 
   it('rejects scores outside 1..5', async () => {

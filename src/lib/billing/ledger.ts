@@ -8,9 +8,21 @@ import { roundMoney, toMoneyNumber, type MoneyValue } from './money'
 import { canStartGeneration, cnyToPoints, GENERATION_CREDIT_FLOOR } from './credit-policy'
 import { assertDailyLimit } from './daily-limit'
 import { resolveGenerationPayerId } from '@/lib/account/request-context'
-import { isManagementRole, normalizeAccountRole } from '@/lib/account/permissions'
+import { isWorkspaceOwnerRole, normalizeAccountRole } from '@/lib/account/permissions'
 import { normalizePointMode, type PointMode } from './point-mode'
-import { CreditLedgerError, transferPointsInTx } from './credit-ledger'
+import { CreditLedgerError, isDeadlockOrSerializationError, transferPointsInTx } from './credit-ledger'
+import {
+  allocateBucketsForFreezeInTx,
+  expireUserDueBucketsInTx,
+  hasBucketDelegate,
+  lockUserBalancesForBillingInTx,
+  lockUsersForBillingInTx,
+  mergeBucketAllocations,
+  parseBucketAllocations,
+  recordExpiredForfeitureTxInTx,
+  rollbackBucketAllocationsInTx,
+  settleBucketAllocationsInTx,
+} from './credit-buckets'
 
 type LedgerRecordParams = {
   projectId: string
@@ -43,6 +55,33 @@ type BalanceSnapshot = {
 
 const MONEY_SCALE = 6
 const MONEY_EPSILON = 1e-9
+const MAX_DEADLOCK_RETRIES = 2
+
+async function withDeadlockRetry<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (isDeadlockOrSerializationError(error) && attempt < MAX_DEADLOCK_RETRIES) {
+        continue
+      }
+      throw error
+    }
+  }
+}
+
+function extractQuotaUserIdFromMetadata(rawMetadata: string | null | undefined): string | null {
+  if (!rawMetadata) return null
+  try {
+    const parsed = JSON.parse(rawMetadata) as { quotaUserId?: unknown }
+    if (typeof parsed?.quotaUserId === 'string' && parsed.quotaUserId.trim()) {
+      return parsed.quotaUserId.trim()
+    }
+  } catch {
+    // Ignore malformed metadata
+  }
+  return null
+}
 
 function normalizeMoney(value: number): number {
   return roundMoney(value, MONEY_SCALE)
@@ -100,7 +139,7 @@ export async function resolveFundingSource(userId: string): Promise<FundingSourc
     where: { id: userId },
     select: { role: true, workspaceOwnerId: true, pointMode: true },
   })
-  if (!user || isManagementRole(normalizeAccountRole(user.role)) || !user.workspaceOwnerId || user.workspaceOwnerId === userId) {
+  if (!user || isWorkspaceOwnerRole(normalizeAccountRole(user.role)) || !user.workspaceOwnerId || user.workspaceOwnerId === userId) {
     return { isMember: false, pointMode: null, ownerUserId: null }
   }
   return { isMember: true, pointMode: normalizePointMode(user.pointMode), ownerUserId: user.workspaceOwnerId }
@@ -133,11 +172,14 @@ async function lockPayerRows(
   extraIds: string[] = [],
 ) {
   const ids = Array.from(new Set([payerId, ...extraIds, ...(funding.ownerUserId ? [funding.ownerUserId] : [])])).sort()
-  const rows = await tx.$queryRaw<Array<{ id: string; pointMode: string | null; workspaceOwnerId: string | null }>>(
-    Prisma.sql`SELECT id, pointMode, workspaceOwnerId FROM user WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`,
+  const rows = await tx.$queryRaw<Array<{ id: string; status: string | null; pointMode: string | null; workspaceOwnerId: string | null }>>(
+    Prisma.sql`SELECT id, status, pointMode, workspaceOwnerId FROM user WHERE id IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`,
   )
   const payer = rows.find((row) => row.id === payerId)
-  if (!funding.ownerUserId || payer?.workspaceOwnerId !== funding.ownerUserId) return null
+  if (!payer || (payer.status && payer.status !== 'active')) return null
+  if (!funding.ownerUserId || payer.workspaceOwnerId !== funding.ownerUserId) return null
+  const owner = rows.find((row) => row.id === funding.ownerUserId)
+  if (owner?.status && owner.status !== 'active') return null
   return normalizePointMode(payer.pointMode) === 'unlimited' ? funding.ownerUserId : null
 }
 
@@ -274,60 +316,76 @@ export async function freezeBalance(
   if (quotaUserId !== userId) freezeMetadata.quotaUserId = quotaUserId
 
   try {
-    const result = await prisma.$transaction(async (tx) => {
-      // Serialize reservations for this wallet/operator. The preflight above
-      // alone races: two quotes can both observe the same remaining daily cap.
-      // Lock before any consistent read so MySQL's snapshot includes the
-      // previous reservation that just committed while this one waited.
-      const fundingUserId = await lockPayerRows(tx, userId, funding, [quotaUserId])
-      if (options?.idempotencyKey) {
-        const existing = await tx.balanceFreeze.findUnique({
-          where: { idempotencyKey: options.idempotencyKey },
-        })
-        if (existing) {
-          return reuseFreeze(existing)
+    return await withDeadlockRetry(async () => {
+      const result = await prisma.$transaction(async (tx) => {
+        // Serialize reservations for this wallet/operator. The preflight above
+        // alone races: two quotes can both observe the same remaining daily cap.
+        // Lock before any consistent read so MySQL's snapshot includes the
+        // previous reservation that just committed while this one waited.
+        const fundingUserId = await lockPayerRows(tx, userId, funding, [quotaUserId])
+        if (options?.idempotencyKey) {
+          const existing = await tx.balanceFreeze.findUnique({
+            where: { idempotencyKey: options.idempotencyKey },
+          })
+          if (existing) {
+            return reuseFreeze(existing)
+          }
         }
-      }
-      await assertDailyLimit(userId, { additionalCostCny: normalizedAmount }, tx)
+        await assertDailyLimit(userId, { additionalCostCny: normalizedAmount }, tx)
 
-      const balance = await tx.userBalance.findUnique({ where: { userId } })
-      if (!balance) {
-        await tx.userBalance.create({
-          data: { userId, balance: 0, frozenAmount: 0, totalSpent: 0 },
-        })
-      }
+        const balance = await tx.userBalance.findUnique({ where: { userId } })
+        if (!balance) {
+          await tx.userBalance.create({
+            data: { userId, balance: 0, frozenAmount: 0, totalSpent: 0 },
+          })
+        }
 
-      const freezeId = `freeze_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
-      // Reserve only when the complete quote fits inside the remaining
-      // evaluation credit. Unlimited members may have the shortfall topped up
-      // from their manager in the same transaction before this reserve.
-      if (!await reserveWithAutoFund(tx, {
-        userId,
-        amount: normalizedAmount,
-        fundingUserId,
-        freezeId,
-      })) {
-        return null
-      }
+        if (hasBucketDelegate(tx)) {
+          const expiryUserIds = fundingUserId
+            ? Array.from(new Set([userId, fundingUserId])).sort()
+            : [userId]
+          for (const uid of expiryUserIds) {
+            await expireUserDueBucketsInTx(tx, uid)
+          }
+        }
 
-      await tx.balanceFreeze.create({
-        data: {
-          id: freezeId,
+        const freezeId = `freeze_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
+        // Reserve only when the complete quote fits inside the remaining
+        // evaluation credit. Unlimited members may have the shortfall topped up
+        // from their manager in the same transaction before this reserve.
+        if (!await reserveWithAutoFund(tx, {
           userId,
           amount: normalizedAmount,
-          status: 'pending',
-          source: options?.source || 'sync',
-          taskId: options?.taskId || null,
-          requestId: options?.requestId || null,
-          idempotencyKey: options?.idempotencyKey || null,
-          metadata: Object.keys(freezeMetadata).length ? JSON.stringify(freezeMetadata) : null,
-        },
+          fundingUserId,
+          freezeId,
+        })) {
+          return null
+        }
+
+        const bucketAllocations = await allocateBucketsForFreezeInTx(tx, userId, normalizedAmount)
+
+        await tx.balanceFreeze.create({
+          data: {
+            id: freezeId,
+            userId,
+            amount: normalizedAmount,
+            status: 'pending',
+            source: options?.source || 'sync',
+            taskId: options?.taskId || null,
+            requestId: options?.requestId || null,
+            idempotencyKey: options?.idempotencyKey || null,
+            metadata: Object.keys(freezeMetadata).length ? JSON.stringify(freezeMetadata) : null,
+            ...(bucketAllocations && bucketAllocations.length > 0
+              ? { bucketAllocations: bucketAllocations as unknown as Prisma.InputJsonValue }
+              : {}),
+          },
+        })
+
+        return freezeId
       })
 
-      return freezeId
+      return result
     })
-
-    return result
   } catch (error) {
     // A limit changed after preflight must keep its quota error; treating it as
     // insufficient wallet balance hides the administrator's updated setting.
@@ -352,6 +410,33 @@ export async function freezeBalance(
   }
 }
 
+async function lockBalanceFreezeForUpdate(
+  tx: Prisma.TransactionClient,
+  freezeId: string,
+): Promise<{
+  id: string
+  userId: string
+  amount: MoneyValue
+  status: string
+  metadata: string | null
+  bucketAllocations?: unknown
+} | null> {
+  if (typeof (tx as unknown as { $queryRaw?: unknown }).$queryRaw === 'function') {
+    const rows = await tx.$queryRaw<Array<{
+      id: string
+      userId: string
+      amount: MoneyValue
+      status: string
+      metadata: string | null
+      bucketAllocations?: unknown
+    }>>(
+      Prisma.sql`SELECT id, userId, amount, status, metadata, bucketAllocations FROM balance_freezes WHERE id = ${freezeId} FOR UPDATE`,
+    )
+    return rows[0] ?? null
+  }
+  return await tx.balanceFreeze.findUnique({ where: { id: freezeId } })
+}
+
 export async function confirmChargeWithRecord(
   freezeId: string,
   recordParams: LedgerRecordParams,
@@ -360,8 +445,15 @@ export async function confirmChargeWithRecord(
   },
 ): Promise<boolean> {
   try {
-    await prisma.$transaction(async (tx) => {
-      const freeze = await tx.balanceFreeze.findUnique({ where: { id: freezeId } })
+    const head = typeof prisma.balanceFreeze?.findUnique === 'function'
+      ? await prisma.balanceFreeze.findUnique({ where: { id: freezeId }, select: { userId: true } })
+      : null
+
+    await withDeadlockRetry(() => prisma.$transaction(async (tx) => {
+      if (head?.userId) {
+        await lockUsersForBillingInTx(tx, [head.userId])
+      }
+      const freeze = await lockBalanceFreezeForUpdate(tx, freezeId)
       if (!freeze) {
         throw new BillingOperationError('BILLING_INVALID_FREEZE', 'Invalid freeze record', { freezeId })
       }
@@ -388,7 +480,9 @@ export async function confirmChargeWithRecord(
         })
       }
 
-      const refundAmount = normalizeMoney(Math.max(0, freezeAmount - chargedAmount))
+      if (!head?.userId) {
+        await lockUsersForBillingInTx(tx, [freeze.userId])
+      }
 
       const switched = await tx.balanceFreeze.updateMany({
         where: {
@@ -408,22 +502,39 @@ export async function confirmChargeWithRecord(
         })
       }
 
+      await lockUserBalancesForBillingInTx(tx, [freeze.userId])
+
+      const refundAmount = normalizeMoney(Math.max(0, freezeAmount - chargedAmount))
+      const bucketAllocations = parseBucketAllocations(freeze.bucketAllocations)
+      const bucketSettlement = bucketAllocations.length > 0
+        ? await settleBucketAllocationsInTx(tx, freeze.userId, bucketAllocations, freezeAmount, chargedAmount)
+        : { restorableCny: refundAmount, forfeitedCny: 0 }
+      const effectiveRefundAmount = bucketSettlement.restorableCny
+
       const updatedBalance = await tx.userBalance.update({
         where: { userId: freeze.userId },
         data: {
           frozenAmount: { decrement: freezeAmount },
           totalSpent: { increment: chargedAmount },
-          ...(refundAmount > 0 ? { balance: { increment: refundAmount } } : {}),
+          ...(effectiveRefundAmount > 0 ? { balance: { increment: effectiveRefundAmount } } : {}),
         },
       })
+
+      if (bucketSettlement.forfeitedCny > 0) {
+        await recordExpiredForfeitureTxInTx(
+          tx,
+          freeze.userId,
+          bucketSettlement.forfeitedCny,
+          toMoneyNumber(updatedBalance.balance),
+          freezeId,
+        )
+      }
 
       if (chargedAmount > 0) {
         const metadata = { ...(recordParams.metadata || {}) }
         delete metadata.quotaUserId
-        try {
-          const actor = JSON.parse(freeze.metadata || '{}').quotaUserId
-          if (typeof actor === 'string' && actor) metadata.quotaUserId = actor
-        } catch { /* Old freezes without attribution keep their existing behavior. */ }
+        const actor = extractQuotaUserIdFromMetadata(freeze.metadata)
+        if (actor) metadata.quotaUserId = actor
         await recordUsageCostOnly(tx, {
           ...recordParams,
           ...(recordParams.metadata || Object.keys(metadata).length ? { metadata } : {}),
@@ -436,7 +547,7 @@ export async function confirmChargeWithRecord(
     }, {
       maxWait: 10_000,
       timeout: 10_000,
-    })
+    }))
 
     return true
   } catch (error) {
@@ -453,8 +564,32 @@ export async function confirmChargeWithRecord(
 
 export async function rollbackFreeze(freezeId: string): Promise<boolean> {
   try {
-    await prisma.$transaction(async (tx) => {
-      const freeze = await tx.balanceFreeze.findUnique({ where: { id: freezeId } })
+    const head = typeof prisma.balanceFreeze?.findUnique === 'function'
+      ? await prisma.balanceFreeze.findUnique({ where: { id: freezeId }, select: { userId: true } })
+      : null
+    const preAutoAllocRows = typeof prisma.balanceTransaction?.findMany === 'function'
+      ? await prisma.balanceTransaction.findMany({
+          where: { freezeId, type: 'auto_allocate_in' },
+          select: { userId: true, relatedId: true },
+        })
+      : []
+    const preUserIds = Array.from(new Set([
+      ...(head?.userId ? [head.userId] : []),
+      ...preAutoAllocRows.flatMap((row) => [row.userId, row.relatedId || '']),
+    ].filter((id): id is string => typeof id === 'string' && id.length > 0)))
+    if (head?.userId && typeof prisma.user?.findUnique === 'function') {
+      const funding = await resolveFundingSource(head.userId).catch(() => null)
+      if (funding?.ownerUserId && !preUserIds.includes(funding.ownerUserId)) {
+        preUserIds.push(funding.ownerUserId)
+      }
+    }
+
+    await withDeadlockRetry(() => prisma.$transaction(async (tx) => {
+      if (preUserIds.length > 0) {
+        await lockUsersForBillingInTx(tx, preUserIds)
+      }
+
+      const freeze = await lockBalanceFreezeForUpdate(tx, freezeId)
       if (!freeze) {
         throw new Error('Invalid freeze record')
       }
@@ -464,6 +599,23 @@ export async function rollbackFreeze(freezeId: string): Promise<boolean> {
       }
       if (freeze.status !== 'pending') {
         throw new Error('Freeze is not pending')
+      }
+
+      const autoAllocRows = typeof tx.balanceTransaction?.findMany === 'function'
+        ? await tx.balanceTransaction.findMany({
+            where: { freezeId, type: 'auto_allocate_in' },
+          })
+        : []
+      const counterpartIds = Array.from(new Set(
+        autoAllocRows
+          .map((row) => row.relatedId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0 && id !== freeze.userId),
+      )).sort()
+      const allUserIds = Array.from(new Set([freeze.userId, ...counterpartIds])).sort()
+      const preLockedSet = new Set(preUserIds)
+      const missingUserIds = allUserIds.filter((id) => !preLockedSet.has(id))
+      if (missingUserIds.length > 0) {
+        await lockUsersForBillingInTx(tx, missingUserIds)
       }
 
       const switched = await tx.balanceFreeze.updateMany({
@@ -481,14 +633,106 @@ export async function rollbackFreeze(freezeId: string): Promise<boolean> {
         throw new Error('Freeze is not pending')
       }
 
-      await tx.userBalance.update({
+      await lockUserBalancesForBillingInTx(tx, allUserIds)
+
+      const bucketAllocations = parseBucketAllocations(freeze.bucketAllocations)
+      const bucketRollback = bucketAllocations.length > 0
+        ? await rollbackBucketAllocationsInTx(tx, freeze.userId, bucketAllocations, freezeAmount)
+        : { restorableCny: freezeAmount, forfeitedCny: 0 }
+
+      const updatedBalance = await tx.userBalance.update({
         where: { userId: freeze.userId },
         data: {
-          balance: { increment: freezeAmount },
+          ...(bucketRollback.restorableCny > 0 ? { balance: { increment: bucketRollback.restorableCny } } : {}),
           frozenAmount: { decrement: freezeAmount },
         },
       })
-    })
+
+      if (bucketRollback.forfeitedCny > 0) {
+        await recordExpiredForfeitureTxInTx(
+          tx,
+          freeze.userId,
+          bucketRollback.forfeitedCny,
+          toMoneyNumber(updatedBalance?.balance ?? 0),
+          freezeId,
+        )
+      }
+
+      if (autoAllocRows.length > 0 && bucketRollback.restorableCny > MONEY_EPSILON) {
+        const revertByManager = new Map<string, number>()
+        for (const row of autoAllocRows) {
+          const managerId = typeof row.relatedId === 'string' ? row.relatedId.trim() : ''
+          if (!managerId || managerId === freeze.userId) continue
+          const amt = normalizeMoney(Math.max(0, toMoneyNumber(row.amount)))
+          if (amt <= MONEY_EPSILON) continue
+          revertByManager.set(managerId, normalizeMoney((revertByManager.get(managerId) || 0) + amt))
+        }
+
+        let remainingRevertBudget = normalizeMoney(bucketRollback.restorableCny)
+        let availableMemberBalance = updatedBalance && updatedBalance.balance !== undefined
+          ? normalizeMoney(Math.max(0, toMoneyNumber(updatedBalance.balance)))
+          : 0
+        if (
+          (!updatedBalance || updatedBalance.balance === undefined)
+          && typeof (tx as { userBalance?: { findUnique?: unknown } }).userBalance?.findUnique === 'function'
+        ) {
+          const freshMemberBal = await tx.userBalance.findUnique({ where: { userId: freeze.userId } })
+          availableMemberBalance = normalizeMoney(Math.max(0, toMoneyNumber(freshMemberBal?.balance ?? 0)))
+        }
+
+        for (const [managerId, allocatedCny] of Array.from(revertByManager.entries()).sort(([a], [b]) => a.localeCompare(b))) {
+          if (remainingRevertBudget <= MONEY_EPSILON) break
+          const intendedRevertCny = normalizeMoney(Math.min(allocatedCny, remainingRevertBudget))
+          if (intendedRevertCny <= MONEY_EPSILON) continue
+
+          const revertKey = `auto_allocate_revert:${freezeId}:${managerId}`
+          if (typeof tx.balanceTransaction?.findFirst === 'function') {
+            const existingRevert = await tx.balanceTransaction.findFirst({
+              where: {
+                userId: freeze.userId,
+                type: 'auto_allocate_revert_out',
+                idempotencyKey: revertKey,
+              },
+              select: { id: true },
+            })
+            if (existingRevert) {
+              remainingRevertBudget = normalizeMoney(Math.max(0, remainingRevertBudget - intendedRevertCny))
+              continue
+            }
+          }
+
+          const actualRevertCny = normalizeMoney(Math.min(intendedRevertCny, availableMemberBalance))
+          const uncollectedRevertCny = normalizeMoney(Math.max(0, intendedRevertCny - actualRevertCny))
+          if (uncollectedRevertCny > MONEY_EPSILON) {
+            _ulogError('[Billing] auto_allocate revert short due to insufficient member balance', {
+              freezeId,
+              memberUserId: freeze.userId,
+              managerUserId: managerId,
+              intendedRevertCny,
+              actualRevertCny,
+              uncollectedRevertCny,
+            })
+          }
+
+          if (actualRevertCny > MONEY_EPSILON) {
+            await transferPointsInTx(tx, {
+              operation: 'auto_allocate_revert',
+              sourceUserId: freeze.userId,
+              targetUserId: managerId,
+              points: cnyToPoints(actualRevertCny),
+              amountCny: actualRevertCny,
+              operatorId: freeze.userId,
+              idempotencyKey: revertKey,
+              note: null,
+              freezeId,
+            })
+            availableMemberBalance = normalizeMoney(Math.max(0, availableMemberBalance - actualRevertCny))
+          }
+
+          remainingRevertBudget = normalizeMoney(Math.max(0, remainingRevertBudget - intendedRevertCny))
+        }
+      }
+    }))
 
     return true
   } catch (error) {
@@ -510,14 +754,23 @@ export async function increasePendingFreezeAmount(freezeId: string, delta: numbe
   }
 
   try {
-    const head = await prisma.balanceFreeze.findUnique({ where: { id: freezeId }, select: { userId: true } })
+    const head = await prisma.balanceFreeze.findUnique({
+      where: { id: freezeId },
+      select: { userId: true, metadata: true },
+    })
     if (!head) {
       throw new BillingOperationError('BILLING_INVALID_FREEZE', 'Invalid freeze record', { freezeId })
     }
     const funding = await resolveFundingSource(head.userId)
-    const result = await prisma.$transaction(async (tx) => {
-      const fundingUserId = await lockPayerRows(tx, head.userId, funding)
-      const freeze = await tx.balanceFreeze.findUnique({ where: { id: freezeId } })
+    const preQuotaUserId = extractQuotaUserIdFromMetadata(head.metadata) ?? resolveGenerationPayerId(head.userId)
+    const result = await withDeadlockRetry(() => prisma.$transaction(async (tx) => {
+      const fundingUserId = await lockPayerRows(
+        tx,
+        head.userId,
+        funding,
+        preQuotaUserId !== head.userId ? [preQuotaUserId] : [],
+      )
+      const freeze = await lockBalanceFreezeForUpdate(tx, freezeId)
       if (!freeze) {
         throw new BillingOperationError('BILLING_INVALID_FREEZE', 'Invalid freeze record', { freezeId })
       }
@@ -531,6 +784,18 @@ export async function increasePendingFreezeAmount(freezeId: string, delta: numbe
         })
       }
 
+      const limitUserId = extractQuotaUserIdFromMetadata(freeze.metadata) ?? resolveGenerationPayerId(freeze.userId)
+      await assertDailyLimit(limitUserId, { additionalCostCny: normalizedDelta }, tx)
+
+      if (hasBucketDelegate(tx)) {
+        const expiryUserIds = fundingUserId
+          ? Array.from(new Set([freeze.userId, fundingUserId])).sort()
+          : [freeze.userId]
+        for (const uid of expiryUserIds) {
+          await expireUserDueBucketsInTx(tx, uid)
+        }
+      }
+
       if (!await reserveWithAutoFund(tx, {
         userId: freeze.userId,
         amount: normalizedDelta,
@@ -540,6 +805,11 @@ export async function increasePendingFreezeAmount(freezeId: string, delta: numbe
         return false
       }
 
+      const extraAllocations = await allocateBucketsForFreezeInTx(tx, freeze.userId, normalizedDelta)
+      const mergedAllocations = extraAllocations && extraAllocations.length > 0
+        ? mergeBucketAllocations(parseBucketAllocations(freeze.bucketAllocations), extraAllocations)
+        : null
+
       const switched = await tx.balanceFreeze.updateMany({
         where: {
           id: freezeId,
@@ -547,18 +817,21 @@ export async function increasePendingFreezeAmount(freezeId: string, delta: numbe
         },
         data: {
           amount: { increment: normalizedDelta },
+          ...(mergedAllocations
+            ? { bucketAllocations: mergedAllocations as unknown as Prisma.InputJsonValue }
+            : {}),
         },
       })
       if (switched.count === 0) {
         throw new BillingOperationError('BILLING_FREEZE_NOT_PENDING', 'Freeze is not pending', { freezeId })
       }
       return true
-    })
+    }))
 
     return result
   } catch (error) {
     _ulogError('[Billing] increase pending freeze failed:', error)
-    if (error instanceof BillingOperationError) {
+    if (error instanceof DailyLimitExceededError || error instanceof BillingOperationError) {
       throw error
     }
     if (error instanceof Error) {

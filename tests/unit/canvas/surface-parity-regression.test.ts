@@ -146,7 +146,8 @@ describe('FrameOS canvas surface parity regressions', () => {
     expect(markup).toMatch(/aria-checked="true"[^>]*><span class="nori-canvas-organize-glyph">.*?<\/span><span class="nori-canvas-organize-copy"><b>从左到右<\/b>/)
 
     const graph = readSource('src/features/canvas/CanvasGraph.tsx')
-    expect(graph).toContain('onResetViewport={() => void flow?.setViewport({ x: 0, y: 0, zoom: 1 }, { duration: 180 })}')
+    expect(graph).toContain('const handleResetViewport = useCallback(() => { void flow?.setViewport({ x: 0, y: 0, zoom: 1 }, { duration: 180 }) }, [flow])')
+    expect(graph).toContain('onResetViewport={handleResetViewport}')
     expect(graph).not.toContain("type: 'smoothstep'")
     expect(readSource('src/features/canvas/editor-types.ts')).toContain("type: 'bezier'")
     expect(readSource('src/features/canvas/components/CanvasMenus.tsx')).toContain('一键整理（从左到右）')
@@ -221,7 +222,7 @@ describe('FrameOS canvas surface parity regressions', () => {
     expect(graph).toContain('suppressContextMenuUntilRef.current = Date.now() + 250')
     expect(graph).toContain('if (shouldSuppressContextMenu()) return')
     expect(graph).toContain('const FLOW_PAN_ON_DRAG = [1]')
-    expect(graph).toContain('panOnDrag={FLOW_PAN_ON_DRAG}')
+    expect(graph).toContain('panOnDrag={handTool ? [0, 1] : FLOW_PAN_ON_DRAG}')
   })
 
   it('keeps pane-menu node creation and upload anchored at the clicked point', () => {
@@ -240,7 +241,7 @@ describe('FrameOS canvas surface parity regressions', () => {
     const graph = readSource('src/features/canvas/CanvasGraph.tsx')
 
     expect(graph).toContain('Array.from(input).filter((file) => file.size > 0).slice(0, 100)')
-    expect(graph).toContain('settleWithConcurrency(files, CANVAS_UPLOAD_CONCURRENCY, uploadMaterial)')
+    expect(graph).toContain('settleWithConcurrency(files, CANVAS_UPLOAD_CONCURRENCY,')
     expect(graph).toContain("results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])")
     expect(graph).toContain('const failed = results.length - materials.length')
     expect(graph).not.toContain('files.slice(0, CANVAS_UPLOAD_CONCURRENCY)')
@@ -275,8 +276,9 @@ describe('FrameOS canvas surface parity regressions', () => {
 
     expect(graph).toContain('setAssetsOpen(false); setHelpOpen(false); setOrganizeOpen(false); setAddOpen((value) => !value)')
     expect(graph).toContain('setAddOpen(false); setHelpOpen(false); setOrganizeOpen(false); setAssetsOpen((value) => !value)')
-    expect(graph).toContain('onHelp={() => { setAddOpen(false); setAssetsOpen(false); setOrganizeOpen(false); setHelpOpen((value) => !value) }}')
-    expect(graph).toContain('onToggleOrganize={() => { setAddOpen(false); setAssetsOpen(false); setHelpOpen(false); setOrganizeOpen((value) => !value) }}')
+    expect(graph).toContain('setAddOpen(false); setAssetsOpen(false); setOrganizeOpen(false); setHelpOpen((open) => !open)')
+    expect(graph).toContain('setAddOpen(false); setAssetsOpen(false); setHelpOpen(false); setOrganizeOpen((value) => !value)')
+    expect(graph).toContain('onToggleOrganize={handleToggleOrganize}')
     expect(graph).toContain('setOrganizeMode(mode)')
   })
 })

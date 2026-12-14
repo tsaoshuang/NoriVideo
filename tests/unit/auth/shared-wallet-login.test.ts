@@ -11,6 +11,7 @@ vi.mock('bcryptjs', () => ({ default: { compare: vi.fn(async () => true) } }))
 vi.mock('@/lib/logging/semantic', () => ({ logAuthAction: vi.fn() }))
 import { authOptions } from '@/lib/auth'
 import { getGenerationWalletPoints } from '@/lib/account/generation-wallet'
+import { hashPhone } from '@/lib/auth/personal-signup'
 
 const child = {
   id: 'child', name: 'member', password: 'unit-test-hash', status: 'active', role: 'storyboard',
@@ -44,5 +45,51 @@ describe('personal generation wallet login/session', () => {
   it('management accounts retain their own wallet snapshot without fetching a parent wallet', async () => {
     expect(await getGenerationWalletPoints({ ...child, role: 'admin', balance: { balance: 1.25 } })).toBe(125)
     expect(db.userBalance.findUnique).not.toHaveBeenCalled()
+  })
+  it('supports phone + password login by falling back to phoneHash when username lookup misses', async () => {
+    const personalPhone = '13812345678'
+    const expectedHash = hashPhone(personalPhone)
+    const personalUser = {
+      id: 'personal_1',
+      name: '创作者_AB12',
+      password: 'unit-test-hash',
+      status: 'active',
+      role: 'personal',
+      roleLabel: '个人创作者',
+      passwordChangeRequired: false,
+      projectLeader: false,
+      permissions: null,
+      sessionVersion: 0,
+      workspaceOwnerId: null,
+      parentAccountId: null,
+      parentAccount: null,
+      coinCredits: 0,
+      balance: { balance: 3 },
+    }
+    db.user.findUnique.mockImplementation(async ({ where }: { where: { name?: string; phoneHash?: string } }) => {
+      if (where.phoneHash === expectedHash) return personalUser
+      return null
+    })
+
+    const result = await authOptions.providers[0].options.authorize({
+      username: personalPhone,
+      password: 'unit-test-password',
+    })
+    expect(result).toMatchObject({ id: 'personal_1', name: '创作者_AB12', role: 'personal' })
+    expect(db.user.update).toHaveBeenCalledWith({
+      where: { id: 'personal_1' },
+      data: expect.objectContaining({ lastLoginAt: expect.any(Date) }),
+    })
+
+    // Deleted accounts cannot sign in with phone + password
+    db.user.findUnique.mockImplementation(async ({ where }: { where: { phoneHash?: string } }) => {
+      if (where.phoneHash === expectedHash) return { ...personalUser, status: 'deleted' }
+      return null
+    })
+    const deletedResult = await authOptions.providers[0].options.authorize({
+      username: personalPhone,
+      password: 'unit-test-password',
+    })
+    expect(deletedResult).toBeNull()
   })
 })

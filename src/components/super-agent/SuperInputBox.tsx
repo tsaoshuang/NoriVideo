@@ -243,7 +243,7 @@ export function SuperInputBox({
     }
   }
 
-  const waitForRecoveredResult = async (): Promise<AgentExecutionResult | null> => {
+  const waitForRecoveredResult = async (startedAfter?: string | null): Promise<AgentExecutionResult | null> => {
     if (acceptedRunId) {
       const detailResponse = await fetch(`/api/runs/${acceptedRunId}`, { cache: 'no-store' })
       if (detailResponse.ok) {
@@ -272,11 +272,12 @@ export function SuperInputBox({
         await new Promise((resolve) => window.setTimeout(resolve, 5000))
       }
 
-      const response = await fetch(`/api/runs?${params.toString()}`)
+      const response = await fetch(`/api/runs?${params.toString()}`, { cache: 'no-store' })
       if (!response.ok) continue
       const payload = await response.json() as AgentRunListPayload
       const latestRun = payload.runs?.[0]
       if (!latestRun) continue
+      if (startedAfter && latestRun.createdAt && latestRun.createdAt < startedAfter) continue
 
       const recovered = toRecoveredAgentResult(latestRun)
       if (recovered) return recovered
@@ -337,7 +338,9 @@ export function SuperInputBox({
     setRunSnapshot(null)
     setAcceptedRunId(null)
     userEnteredWorkspaceRef.current = false
-    setExecutionStartedAt(new Date(Date.now() - 5000).toISOString())
+    const startedAfter = new Date(Date.now() - 5000).toISOString()
+    setExecutionStartedAt(startedAfter)
+    let explicitHttpFailure = false
 
     try {
       const response = await fetch('/api/super-agent/execute', {
@@ -354,6 +357,7 @@ export function SuperInputBox({
       })
 
       if (!response.ok) {
+        explicitHttpFailure = true
         throw new Error(await readErrorMessage(response, '执行失败'))
       }
 
@@ -363,6 +367,7 @@ export function SuperInputBox({
         return
       }
       if (!('result' in data)) {
+        explicitHttpFailure = true
         throw new Error('执行响应缺少结果')
       }
       const resultData = normalizeAgentResultWorkspaceUrl(data.result)
@@ -371,19 +376,21 @@ export function SuperInputBox({
 
       scheduleFinalNavigation(resultData.workspaceUrl, autoExecute ? 500 : 2000)
     } catch (err) {
-      try {
-        const recovered = await waitForRecoveredResult()
-        if (recovered) {
-          setResult(recovered)
+      if (!explicitHttpFailure) {
+        try {
+          const recovered = await waitForRecoveredResult(startedAfter)
+          if (recovered) {
+            setResult(recovered)
+            setStatus('idle')
+            scheduleFinalNavigation(recovered.workspaceUrl, autoExecute ? 500 : 1000)
+            return
+          }
+        } catch (recoveryError) {
+          clearSuperAgentNavigationLock(targetProjectId)
           setStatus('idle')
-          scheduleFinalNavigation(recovered.workspaceUrl, autoExecute ? 500 : 1000)
+          setError(recoveryError instanceof Error ? recoveryError.message : '执行失败，请重试')
           return
         }
-      } catch (recoveryError) {
-        clearSuperAgentNavigationLock(targetProjectId)
-        setStatus('idle')
-        setError(recoveryError instanceof Error ? recoveryError.message : '执行失败，请重试')
-        return
       }
 
       clearSuperAgentNavigationLock(targetProjectId)
@@ -459,6 +466,7 @@ export function SuperInputBox({
         } else if (!stopped && executionStartedAt) {
           const startedMs = Date.parse(executionStartedAt)
           if (Number.isFinite(startedMs) && Date.now() - startedMs > 90_000) {
+            clearSuperAgentNavigationLock(targetProjectId)
             setStatus('idle')
             setError('后台 Agent 任务没有创建运行记录，请重新启动 Agent 自动创作。')
             stopped = true
@@ -487,12 +495,13 @@ export function SuperInputBox({
   useEffect(() => {
     if (status !== 'executing' || !runSnapshot?.run) return
     const recovered = toRecoveredAgentResult(runSnapshot.run)
-      if (!recovered) {
-        if (runSnapshot.run.status === 'failed' || runSnapshot.run.status === 'canceled') {
-          setStatus('idle')
-          setError(runSnapshot.run.errorMessage || '执行失败，请重试')
-        }
-        return
+    if (!recovered) {
+      if (runSnapshot.run.status === 'failed' || runSnapshot.run.status === 'canceled') {
+        clearSuperAgentNavigationLock(targetProjectId)
+        setStatus('idle')
+        setError(runSnapshot.run.errorMessage || '执行失败，请重试')
+      }
+      return
     }
 
     setResult(recovered)

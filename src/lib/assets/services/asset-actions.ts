@@ -13,8 +13,11 @@ import { hasCharacterAppearanceOutput, hasGlobalCharacterAppearanceOutput, hasGl
 import { sanitizeImageInputsForTaskPayload } from '@/lib/media/outbound-image'
 import { PRIMARY_APPEARANCE_INDEX, isArtStyleValue, isCustomArtStyleValue, removeLocationPromptSuffix, removePropPromptSuffix } from '@/lib/constants'
 import { decodeImageUrlsFromDb, encodeImageUrls } from '@/lib/contracts/image-urls-contract'
-import { deleteObject } from '@/lib/storage'
 import { resolveStorageKeyFromMediaValue, resolveMediaRefFromLegacyValue } from '@/lib/media/service'
+import {
+  assertOwnedMediaValueForWrite,
+  safeDeleteStorageObjectIfUnreferenced,
+} from '@/lib/media/storage-ownership'
 import { createProjectCharacterLabeledCopies, createProjectLocationLabeledCopies } from '@/lib/image-label'
 import type { AssetKind, AssetScope } from '@/lib/assets/contracts'
 import {
@@ -116,8 +119,51 @@ function toObject(value: unknown): Record<string, unknown> {
 }
 
 function toNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
+  if (typeof value === 'string' && !value.trim()) return null
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : null
+}
+
+function stripUntrustedImageBillingFields(body: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = { ...body }
+  delete clean.candidateCount
+  delete clean.count
+  delete clean.imageModel
+  delete clean.modelId
+  delete clean.model
+  delete clean.resolution
+  delete clean.generationOptions
+  delete clean.billingInfo
+  delete clean.targetId
+  return clean
+}
+
+async function assertOwnedGlobalFolderId(userId: string, folderId: string | null): Promise<string | null> {
+  if (!folderId) return null
+  if (typeof prisma.globalAssetFolder?.findFirst !== 'function') return folderId
+  const folder = await prisma.globalAssetFolder.findFirst({
+    where: { id: folderId, userId },
+    select: { id: true },
+  })
+  if (!folder) {
+    throw new ApiError('FORBIDDEN', { message: '目标资产文件夹不存在或不属于当前工作区。' })
+  }
+  return folder.id
+}
+
+async function assertOwnedGlobalVoiceId(userId: string, voiceId: unknown): Promise<string | null> {
+  const normalized = normalizeString(voiceId)
+  if (!normalized) return null
+  if (typeof prisma.globalVoice?.findFirst !== 'function') return normalized
+  const voice = await prisma.globalVoice.findFirst({
+    where: { id: normalized, userId },
+    select: { id: true },
+  })
+  if (!voice) {
+    throw new ApiError('FORBIDDEN', { message: '目标全局音色不存在或不属于当前工作区。' })
+  }
+  return voice.id
 }
 
 function resolveOptionalArtStyle(body: Record<string, unknown>): string | undefined {
@@ -154,10 +200,14 @@ export async function submitAssetGenerateTask(input: AssetGenerateInput) {
 async function submitGlobalAssetGenerateTask(input: AssetGenerateInput) {
   const locale = resolveRequiredTaskLocale(input.request, input.body)
   const appearanceIndex = toNumber(input.body.appearanceIndex) ?? PRIMARY_APPEARANCE_INDEX
+  const imageIndex = toNumber(input.body.imageIndex)
   const normalizedKind = normalizeLocationBackedKind(input.kind)
-  const count = normalizedKind === 'character'
-    ? normalizeImageGenerationCount('character', input.body.count)
-    : normalizeImageGenerationCount('location', input.body.count)
+  // BILL-038: Single-slot regeneration (imageIndex !== null) always generates & bills exactly 1 image
+  const count = imageIndex !== null
+    ? 1
+    : (normalizedKind === 'character'
+      ? normalizeImageGenerationCount('character', input.body.count)
+      : normalizeImageGenerationCount('location', input.body.count))
   const requestedArtStyle = resolveOptionalArtStyle(input.body)
   const artStyle = requestedArtStyle || await resolveStoredGlobalArtStyle({
     userId: input.access.userId,
@@ -196,9 +246,33 @@ async function submitGlobalAssetGenerateTask(input: AssetGenerateInput) {
     })
   }
 
+  if (normalizedKind === 'character' && appearanceIndex > PRIMARY_APPEARANCE_INDEX) {
+    const primaryAppearance = await prisma.globalCharacterAppearance.findFirst({
+      where: {
+        characterId: input.assetId,
+        appearanceIndex: PRIMARY_APPEARANCE_INDEX,
+        character: { userId: input.access.userId },
+      },
+      select: { imageUrl: true, imageUrls: true },
+    })
+    const primaryUrls = typeof primaryAppearance?.imageUrls === 'string' && primaryAppearance.imageUrls.trim()
+      ? decodeImageUrlsFromDb(primaryAppearance.imageUrls, 'globalCharacterAppearance.imageUrls')
+      : []
+    const hasPrimaryImage = Boolean(
+      primaryAppearance?.imageUrl?.trim()
+      || primaryUrls.some((url) => typeof url === 'string' && url.trim().length > 0),
+    )
+    if (!hasPrimaryImage) {
+      throw new ApiError('INVALID_PARAMS', {
+        message: '请先生成该角色的主体形象图，再基于主图生成变体图（以保证同一角色人脸一致）。',
+      })
+    }
+  }
+
+  const safeBody = stripUntrustedImageBillingFields(input.body)
   const payloadBase: Record<string, unknown> = normalizedKind === 'character'
-    ? { ...input.body, id: input.assetId, type: input.kind, appearanceIndex, artStyle, count }
-    : { ...input.body, id: input.assetId, type: input.kind, artStyle, count }
+    ? { ...safeBody, id: input.assetId, type: input.kind, appearanceIndex, artStyle, count }
+    : { ...safeBody, id: input.assetId, type: input.kind, artStyle, count }
   const targetType = normalizedKind === 'character' ? 'GlobalCharacter' : 'GlobalLocation'
   const hasOutputAtStart = normalizedKind === 'character'
     ? await hasGlobalCharacterOutput({
@@ -244,12 +318,15 @@ async function submitProjectAssetGenerateTask(input: AssetGenerateInput) {
   const projectId = requireProjectId(input.access)
   const locale = resolveRequiredTaskLocale(input.request, input.body)
   const normalizedKind = normalizeLocationBackedKind(input.kind)
-  const count = normalizedKind === 'character'
-    ? normalizeImageGenerationCount('character', input.body.count)
-    : normalizeImageGenerationCount('location', input.body.count)
+  const imageIndex = toNumber(input.body.imageIndex)
+  // BILL-038: Single-slot regeneration (imageIndex !== null) always generates & bills exactly 1 image
+  const count = imageIndex !== null
+    ? 1
+    : (normalizedKind === 'character'
+      ? normalizeImageGenerationCount('character', input.body.count)
+      : normalizeImageGenerationCount('location', input.body.count))
   const artStyle = resolveOptionalArtStyle(input.body)
   const appearanceId = normalizeString(input.body.appearanceId)
-  const imageIndex = toNumber(input.body.imageIndex)
 
   if (normalizedKind === 'location') {
     const location = await prisma.novelPromotionLocation.findFirst({
@@ -305,10 +382,31 @@ async function submitProjectAssetGenerateTask(input: AssetGenerateInput) {
           },
         },
       },
-      select: { id: true },
+      select: { id: true, appearanceIndex: true },
     })
     if (!appearance) {
       throw new ApiError('NOT_FOUND')
+    }
+    if (typeof appearance.appearanceIndex === 'number' && appearance.appearanceIndex > PRIMARY_APPEARANCE_INDEX) {
+      const primaryAppearance = await prisma.characterAppearance.findFirst({
+        where: {
+          characterId: input.assetId,
+          appearanceIndex: PRIMARY_APPEARANCE_INDEX,
+        },
+        select: { imageUrl: true, imageUrls: true },
+      })
+      const primaryUrls = typeof primaryAppearance?.imageUrls === 'string' && primaryAppearance.imageUrls.trim()
+        ? decodeImageUrlsFromDb(primaryAppearance.imageUrls, 'characterAppearance.imageUrls')
+        : []
+      const hasPrimaryImage = Boolean(
+        primaryAppearance?.imageUrl?.trim()
+        || primaryUrls.some((url) => typeof url === 'string' && url.trim().length > 0),
+      )
+      if (!hasPrimaryImage) {
+        throw new ApiError('INVALID_PARAMS', {
+          message: '请先生成该角色的主体形象图，再基于主图生成变体图（以保证同一角色人脸一致）。',
+        })
+      }
     }
   }
   const hasOutputAtStart = normalizedKind === 'character'
@@ -326,9 +424,10 @@ async function submitProjectAssetGenerateTask(input: AssetGenerateInput) {
   const imageModel = normalizedKind === 'character'
     ? projectModelConfig.characterModel
     : projectModelConfig.locationModel
+  const safeBody = stripUntrustedImageBillingFields(input.body)
   const payloadBase = artStyle
-    ? { ...input.body, type: input.kind, id: input.assetId, artStyle, count }
-    : { ...input.body, type: input.kind, id: input.assetId, count }
+    ? { ...safeBody, type: input.kind, id: input.assetId, artStyle, count }
+    : { ...safeBody, type: input.kind, id: input.assetId, count }
 
   let billingPayload: Record<string, unknown>
   try {
@@ -432,10 +531,13 @@ async function submitGlobalAssetModifyTask(input: AssetModifyInput) {
       locationId: input.assetId,
       imageIndex,
     })
-  const payload = {
-    ...input.body,
+  const payload: Record<string, unknown> = {
     id: input.assetId,
     type: input.kind,
+    modifyPrompt,
+    count: 1,
+    ...(normalizedKind === 'character' ? { appearanceIndex } : {}),
+    imageIndex,
     extraImageUrls: extraImageAudit.normalized,
     meta: {
       ...toObject(input.body.meta),
@@ -570,13 +672,17 @@ async function submitProjectAssetModifyTask(input: AssetModifyInput) {
   if (extraImageAudit.issues.some((issue) => issue.reason === 'relative_path_rejected')) {
     throw new ApiError('INVALID_PARAMS')
   }
-  const payload = {
-    ...input.body,
+  const parsedAppearanceIndex = toNumber(input.body.appearanceIndex)
+  const parsedImageIndex = toNumber(input.body.imageIndex)
+  const payload: Record<string, unknown> = {
     type: input.kind,
-    characterId: normalizedKind === 'character' ? input.assetId : undefined,
-    locationId: normalizedKind === 'location' ? input.assetId : undefined,
-    appearanceId: normalizedKind === 'character' && requestedAppearanceId ? targetId : input.body.appearanceId,
-    locationImageId: normalizedKind === 'location' && requestedLocationImageId ? targetId : input.body.locationImageId,
+    modifyPrompt,
+    count: 1,
+    ...(normalizedKind === 'character' ? { characterId: input.assetId } : { locationId: input.assetId }),
+    ...(normalizedKind === 'character' && requestedAppearanceId ? { appearanceId: targetId } : {}),
+    ...(normalizedKind === 'location' && requestedLocationImageId ? { locationImageId: targetId } : {}),
+    ...(parsedAppearanceIndex !== null ? { appearanceIndex: parsedAppearanceIndex } : {}),
+    ...(parsedImageIndex !== null ? { imageIndex: parsedImageIndex } : {}),
     extraImageUrls: extraImageAudit.normalized,
     meta: {
       ...toObject(input.body.meta),
@@ -635,12 +741,11 @@ async function selectGlobalAssetRender(input: AssetSelectInput) {
       const imageUrls = decodeImageUrlsFromDb(appearance.imageUrls, 'globalCharacterAppearance.imageUrls')
       const selectedUrl = imageUrls[appearance.selectedIndex]
       if (!selectedUrl) throw new ApiError('NOT_FOUND')
+      const keysToDelete: string[] = []
       for (let index = 0; index < imageUrls.length; index += 1) {
         if (index !== appearance.selectedIndex && imageUrls[index]) {
           const key = await resolveStorageKeyFromMediaValue(imageUrls[index]!)
-          if (key) {
-            try { await deleteObject(key) } catch { }
-          }
+          if (key) keysToDelete.push(key)
         }
       }
       let descriptions: string[] = []
@@ -649,20 +754,35 @@ async function selectGlobalAssetRender(input: AssetSelectInput) {
       }
       const selectedDescription = descriptions[appearance.selectedIndex] || appearance.description || ''
       const metadata = readFrameOSAppearanceMetadataFromDescriptions(appearance.descriptions)
+      const selectedMedia = await resolveMediaRefFromLegacyValue(selectedUrl)
       await prisma.globalCharacterAppearance.update({
         where: { id: appearance.id },
         data: {
-          imageUrl: selectedUrl,
+          imageUrl: selectedMedia?.url || selectedUrl,
+          imageMediaId: selectedMedia?.id ?? null,
           imageUrls: encodeImageUrls([selectedUrl]),
           selectedIndex: 0,
           description: selectedDescription,
           descriptions: stringifyCharacterDescriptionsWithFrameOSMetadata([selectedDescription], metadata),
         },
       })
+      for (const key of keysToDelete) {
+        try {
+          await safeDeleteStorageObjectIfUnreferenced({ storageKey: key, workspaceOwnerId: input.access.userId })
+        } catch { }
+      }
     } else {
+      const imageUrls = decodeImageUrlsFromDb(appearance.imageUrls, 'globalCharacterAppearance.imageUrls')
+      const pickedUrl = imageIndex !== null && imageIndex >= 0 && imageIndex < imageUrls.length
+        ? imageUrls[imageIndex] || null
+        : null
+      const pickedMedia = pickedUrl ? await resolveMediaRefFromLegacyValue(pickedUrl) : null
       await prisma.globalCharacterAppearance.update({
         where: { id: appearance.id },
-        data: { selectedIndex: imageIndex },
+        data: {
+          selectedIndex: imageIndex,
+          ...(pickedUrl ? { imageUrl: pickedMedia?.url || pickedUrl, imageMediaId: pickedMedia?.id ?? null } : {}),
+        },
       })
     }
     return { success: true }
@@ -682,12 +802,11 @@ async function selectGlobalAssetRender(input: AssetSelectInput) {
     const targetImage = images.find((image) => image.imageIndex === confirmIndex)
     if (!targetImage) throw new ApiError('NOT_FOUND')
     const imagesToDelete = images.filter((image) => image.id !== targetImage.id)
+    const keysToDelete: string[] = []
     for (const image of imagesToDelete) {
       if (image.imageUrl) {
         const key = await resolveStorageKeyFromMediaValue(image.imageUrl)
-        if (key) {
-          try { await deleteObject(key) } catch { }
-        }
+        if (key) keysToDelete.push(key)
       }
     }
     await prisma.$transaction(async (tx) => {
@@ -699,6 +818,11 @@ async function selectGlobalAssetRender(input: AssetSelectInput) {
         data: { imageIndex: 0, isSelected: true },
       })
     })
+    for (const key of keysToDelete) {
+      try {
+        await safeDeleteStorageObjectIfUnreferenced({ storageKey: key, workspaceOwnerId: input.access.userId })
+      } catch { }
+    }
   } else {
     await prisma.globalLocationImage.updateMany({
       where: { locationId: input.assetId },
@@ -741,15 +865,20 @@ async function selectProjectAssetRender(input: AssetSelectInput) {
       throw new ApiError('INVALID_PARAMS')
     }
     const selectedImageKey = selectedIndex !== null ? imageUrls[selectedIndex] : null
+    const selectedMedia = selectedImageKey ? await resolveMediaRefFromLegacyValue(selectedImageKey) : null
     await prisma.characterAppearance.update({
       where: { id: appearance.id },
-      data: { selectedIndex, imageUrl: selectedImageKey },
+      data: {
+        selectedIndex,
+        imageUrl: selectedMedia?.url || selectedImageKey,
+        imageMediaId: selectedMedia?.id ?? null,
+      },
     })
     return { success: true }
   }
   const confirm = input.body.confirm === true
   if (confirm) {
-    return confirmProjectLocationBackedSelection(input.assetId)
+    return confirmProjectLocationBackedSelection(input.assetId, projectId, input.access.userId)
   }
   const selectedIndex = toNumber(input.body.selectedIndex ?? input.body.imageIndex)
   const location = await prisma.novelPromotionLocation.findFirst({
@@ -811,12 +940,16 @@ async function revertGlobalAssetRender(input: AssetRevertInput) {
     const previousImageUrls = decodeImageUrlsFromDb(appearance.previousImageUrls, 'globalCharacterAppearance.previousImageUrls')
     if (!appearance.previousImageUrl && previousImageUrls.length === 0) throw new ApiError('INVALID_PARAMS')
     const restoredImageUrls = previousImageUrls.length > 0 ? previousImageUrls : (appearance.previousImageUrl ? [appearance.previousImageUrl] : [])
+    const restoredPrimaryUrl = appearance.previousImageUrl || restoredImageUrls[0] || null
+    const restoredMedia = restoredPrimaryUrl ? await resolveMediaRefFromLegacyValue(restoredPrimaryUrl) : null
     await prisma.globalCharacterAppearance.update({
       where: { id: appearance.id },
       data: {
-        imageUrl: appearance.previousImageUrl || restoredImageUrls[0] || null,
+        imageUrl: restoredMedia?.url || restoredPrimaryUrl,
+        imageMediaId: appearance.previousImageMediaId ?? restoredMedia?.id ?? null,
         imageUrls: encodeImageUrls(restoredImageUrls),
         previousImageUrl: null,
+        previousImageMediaId: null,
         previousImageUrls: encodeImageUrls([]),
         selectedIndex: null,
         description: appearance.previousDescription ?? appearance.description,
@@ -834,11 +967,14 @@ async function revertGlobalAssetRender(input: AssetRevertInput) {
   if (!location) throw new ApiError('NOT_FOUND')
   for (const image of location.images) {
     if (image.previousImageUrl) {
+      const restoredMedia = await resolveMediaRefFromLegacyValue(image.previousImageUrl)
       await prisma.globalLocationImage.update({
         where: { id: image.id },
         data: {
-          imageUrl: image.previousImageUrl,
+          imageUrl: restoredMedia?.url || image.previousImageUrl,
+          imageMediaId: image.previousImageMediaId ?? restoredMedia?.id ?? null,
           previousImageUrl: null,
+          previousImageMediaId: null,
           description: image.previousDescription ?? image.description,
           previousDescription: null,
         },
@@ -868,17 +1004,19 @@ async function revertProjectAssetRender(input: AssetRevertInput) {
     const previousImageUrls = decodeImageUrlsFromDb(appearance.previousImageUrls, 'characterAppearance.previousImageUrls')
     if (!appearance.previousImageUrl && previousImageUrls.length === 0) throw new ApiError('INVALID_PARAMS')
     const currentImageUrls = decodeImageUrlsFromDb(appearance.imageUrls, 'characterAppearance.imageUrls')
+    const keysToDelete: string[] = []
     for (const imageUrl of currentImageUrls) {
       const storageKey = await resolveStorageKeyFromMediaValue(imageUrl)
-      if (storageKey) {
-        try { await deleteObject(storageKey) } catch { }
-      }
+      if (storageKey) keysToDelete.push(storageKey)
     }
     const restoredImageUrls = previousImageUrls.length > 0 ? previousImageUrls : (appearance.previousImageUrl ? [appearance.previousImageUrl] : [])
+    const restoredPrimaryUrl = appearance.previousImageUrl || restoredImageUrls[0] || null
+    const restoredMedia = restoredPrimaryUrl ? await resolveMediaRefFromLegacyValue(restoredPrimaryUrl) : null
     await prisma.characterAppearance.update({
       where: { id: appearance.id },
       data: {
-        imageUrl: appearance.previousImageUrl || restoredImageUrls[0] || null,
+        imageUrl: restoredMedia?.url || restoredPrimaryUrl,
+        imageMediaId: restoredMedia?.id ?? null,
         imageUrls: encodeImageUrls(restoredImageUrls),
         previousImageUrl: null,
         previousImageUrls: encodeImageUrls([]),
@@ -889,6 +1027,11 @@ async function revertProjectAssetRender(input: AssetRevertInput) {
         previousDescriptions: null,
       },
     })
+    for (const storageKey of keysToDelete) {
+      try {
+        await safeDeleteStorageObjectIfUnreferenced({ storageKey, workspaceOwnerId: input.access.userId })
+      } catch { }
+    }
     return { success: true }
   }
   const location = await prisma.novelPromotionLocation.findFirst({
@@ -903,21 +1046,23 @@ async function revertProjectAssetRender(input: AssetRevertInput) {
   if (!location) throw new ApiError('NOT_FOUND')
   for (const image of location.images) {
     if (image.previousImageUrl) {
-      if (image.imageUrl) {
-        const storageKey = await resolveStorageKeyFromMediaValue(image.imageUrl)
-        if (storageKey) {
-          try { await deleteObject(storageKey) } catch { }
-        }
-      }
+      const oldStorageKey = image.imageUrl ? await resolveStorageKeyFromMediaValue(image.imageUrl) : null
+      const restoredMedia = await resolveMediaRefFromLegacyValue(image.previousImageUrl)
       await prisma.locationImage.update({
         where: { id: image.id },
         data: {
-          imageUrl: image.previousImageUrl,
+          imageUrl: restoredMedia?.url || image.previousImageUrl,
+          imageMediaId: restoredMedia?.id ?? null,
           previousImageUrl: null,
           description: image.previousDescription ?? image.description,
           previousDescription: null,
         },
       })
+      if (oldStorageKey) {
+        try {
+          await safeDeleteStorageObjectIfUnreferenced({ storageKey: oldStorageKey, workspaceOwnerId: input.access.userId })
+        } catch { }
+      }
     }
   }
   return { success: true }
@@ -989,6 +1134,7 @@ async function copyCharacterFromGlobal(input: AssetCopyInput) {
       voiceId: globalCharacter.voiceId,
       voiceType: globalCharacter.voiceType,
       customVoiceUrl: globalCharacter.customVoiceUrl,
+      customVoiceMediaId: globalCharacter.customVoiceMediaId ?? null,
     },
     include: { appearances: true },
   })
@@ -1071,6 +1217,7 @@ async function copyVoiceFromGlobal(input: AssetCopyInput) {
       voiceId: globalVoice.voiceId,
       voiceType: globalVoice.voiceType,
       customVoiceUrl: globalVoice.customVoiceUrl,
+      customVoiceMediaId: globalVoice.customVoiceMediaId ?? null,
     },
   })
   return { success: true, character }
@@ -1085,6 +1232,11 @@ export async function updateAsset(input: AssetUpdateInput) {
 
 async function updateGlobalAsset(input: AssetUpdateInput) {
   if (input.kind === 'character') {
+    const existing = await prisma.globalCharacter.findFirst({
+      where: { id: input.assetId, userId: input.access.userId },
+      select: { id: true },
+    })
+    if (!existing) throw new ApiError('NOT_FOUND')
     const updateData: Record<string, unknown> = {}
     if (input.body.name !== undefined) updateData.name = normalizeString(input.body.name)
     if (input.body.aliases !== undefined) updateData.aliases = input.body.aliases
@@ -1092,27 +1244,52 @@ async function updateGlobalAsset(input: AssetUpdateInput) {
     if (input.body.profileConfirmed !== undefined) updateData.profileConfirmed = input.body.profileConfirmed
     if (input.body.voiceId !== undefined) updateData.voiceId = input.body.voiceId
     if (input.body.voiceType !== undefined) updateData.voiceType = input.body.voiceType
-    if (input.body.customVoiceUrl !== undefined) updateData.customVoiceUrl = input.body.customVoiceUrl
-    if (input.body.globalVoiceId !== undefined) updateData.globalVoiceId = input.body.globalVoiceId
-    if (input.body.folderId !== undefined) updateData.folderId = normalizeString(input.body.folderId) || null
+    if (input.body.customVoiceUrl !== undefined) {
+      const nextVoiceUrl = typeof input.body.customVoiceUrl === 'string' && input.body.customVoiceUrl.trim()
+        ? input.body.customVoiceUrl.trim()
+        : null
+      if (nextVoiceUrl) {
+        await assertOwnedMediaValueForWrite({
+          rawValue: nextVoiceUrl,
+          workspaceOwnerId: input.access.userId,
+          allowExternalHttps: true,
+        })
+      }
+      const voiceMedia = nextVoiceUrl ? await resolveMediaRefFromLegacyValue(nextVoiceUrl) : null
+      updateData.customVoiceUrl = voiceMedia?.url || nextVoiceUrl
+      updateData.customVoiceMediaId = voiceMedia?.id ?? null
+    }
+    if (input.body.globalVoiceId !== undefined) {
+      updateData.globalVoiceId = await assertOwnedGlobalVoiceId(input.access.userId, input.body.globalVoiceId)
+    }
+    if (input.body.folderId !== undefined) {
+      updateData.folderId = await assertOwnedGlobalFolderId(input.access.userId, normalizeString(input.body.folderId) || null)
+    }
     const character = await prisma.globalCharacter.update({
-      where: { id: input.assetId },
+      where: { id: existing.id },
       data: updateData,
     })
     return { success: true, character }
   }
   if (input.kind === 'location') {
+    const existing = await prisma.globalLocation.findFirst({
+      where: { id: input.assetId, userId: input.access.userId },
+      select: { id: true },
+    })
+    if (!existing) throw new ApiError('NOT_FOUND')
     const updateData: Record<string, unknown> = {}
     if (input.body.name !== undefined) updateData.name = normalizeString(input.body.name)
     if (input.body.summary !== undefined) updateData.summary = normalizeString(input.body.summary) || null
-    if (input.body.folderId !== undefined) updateData.folderId = normalizeString(input.body.folderId) || null
+    if (input.body.folderId !== undefined) {
+      updateData.folderId = await assertOwnedGlobalFolderId(input.access.userId, normalizeString(input.body.folderId) || null)
+    }
     const location = await prisma.globalLocation.update({
-      where: { id: input.assetId },
+      where: { id: existing.id },
       data: updateData,
     })
     if (input.body.availableSlots !== undefined) {
       await prisma.globalLocationImage.updateMany({
-        where: { locationId: input.assetId },
+        where: { locationId: existing.id },
         data: {
           availableSlots: stringifyLocationAvailableSlots(
             normalizeLocationAvailableSlots(input.body.availableSlots),
@@ -1123,28 +1300,56 @@ async function updateGlobalAsset(input: AssetUpdateInput) {
     return { success: true, location }
   }
   if (input.kind === 'prop') {
+    const existing = await prisma.globalLocation.findFirst({
+      where: { id: input.assetId, userId: input.access.userId },
+      select: { id: true },
+    })
+    if (!existing) throw new ApiError('NOT_FOUND')
     const updateData: Record<string, unknown> = {}
     if (input.body.name !== undefined) updateData.name = normalizeString(input.body.name)
     if (input.body.summary !== undefined) updateData.summary = normalizeString(input.body.summary) || null
-    if (input.body.folderId !== undefined) updateData.folderId = normalizeString(input.body.folderId) || null
+    if (input.body.folderId !== undefined) {
+      updateData.folderId = await assertOwnedGlobalFolderId(input.access.userId, normalizeString(input.body.folderId) || null)
+    }
     const prop = await prisma.globalLocation.update({
-      where: { id: input.assetId },
+      where: { id: existing.id },
       data: updateData,
     })
     return { success: true, prop }
   }
+  const existingVoice = await prisma.globalVoice.findFirst({
+    where: { id: input.assetId, userId: input.access.userId },
+    select: { id: true },
+  })
+  if (!existingVoice) throw new ApiError('NOT_FOUND')
   const updateData: Record<string, unknown> = {}
   if (input.body.name !== undefined) updateData.name = normalizeString(input.body.name)
   if (input.body.description !== undefined) updateData.description = normalizeString(input.body.description) || null
   if (input.body.voiceId !== undefined) updateData.voiceId = input.body.voiceId
   if (input.body.voiceType !== undefined) updateData.voiceType = input.body.voiceType
-  if (input.body.customVoiceUrl !== undefined) updateData.customVoiceUrl = input.body.customVoiceUrl
+  if (input.body.customVoiceUrl !== undefined) {
+    const nextVoiceUrl = typeof input.body.customVoiceUrl === 'string' && input.body.customVoiceUrl.trim()
+      ? input.body.customVoiceUrl.trim()
+      : null
+    if (nextVoiceUrl) {
+      await assertOwnedMediaValueForWrite({
+        rawValue: nextVoiceUrl,
+        workspaceOwnerId: input.access.userId,
+        allowExternalHttps: true,
+      })
+    }
+    const voiceMedia = nextVoiceUrl ? await resolveMediaRefFromLegacyValue(nextVoiceUrl) : null
+    updateData.customVoiceUrl = voiceMedia?.url || nextVoiceUrl
+    updateData.customVoiceMediaId = voiceMedia?.id ?? null
+  }
   if (input.body.voicePrompt !== undefined) updateData.voicePrompt = input.body.voicePrompt
   if (input.body.gender !== undefined) updateData.gender = input.body.gender
   if (input.body.language !== undefined) updateData.language = input.body.language
-  if (input.body.folderId !== undefined) updateData.folderId = normalizeString(input.body.folderId) || null
+  if (input.body.folderId !== undefined) {
+    updateData.folderId = await assertOwnedGlobalFolderId(input.access.userId, normalizeString(input.body.folderId) || null)
+  }
   const voice = await prisma.globalVoice.update({
-    where: { id: input.assetId },
+    where: { id: existingVoice.id },
     data: updateData,
   })
   return { success: true, voice }
@@ -1158,7 +1363,22 @@ async function updateProjectAsset(input: AssetUpdateInput) {
     if (input.body.introduction !== undefined) updateData.introduction = normalizeString(input.body.introduction)
     if (input.body.voiceId !== undefined) updateData.voiceId = input.body.voiceId
     if (input.body.voiceType !== undefined) updateData.voiceType = input.body.voiceType
-    if (input.body.customVoiceUrl !== undefined) updateData.customVoiceUrl = input.body.customVoiceUrl
+    if (input.body.customVoiceUrl !== undefined) {
+      const nextVoiceUrl = typeof input.body.customVoiceUrl === 'string' && input.body.customVoiceUrl.trim()
+        ? input.body.customVoiceUrl.trim()
+        : null
+      if (nextVoiceUrl) {
+        await assertOwnedMediaValueForWrite({
+          rawValue: nextVoiceUrl,
+          workspaceOwnerId: input.access.userId,
+          projectId,
+          allowExternalHttps: true,
+        })
+      }
+      const voiceMedia = nextVoiceUrl ? await resolveMediaRefFromLegacyValue(nextVoiceUrl) : null
+      updateData.customVoiceUrl = voiceMedia?.url || nextVoiceUrl
+      updateData.customVoiceMediaId = voiceMedia?.id ?? null
+    }
     if (input.body.profileConfirmed !== undefined) updateData.profileConfirmed = input.body.profileConfirmed
     const existingCharacter = await prisma.novelPromotionCharacter.findFirst({
       where: {
@@ -1228,8 +1448,12 @@ export async function updateAssetVariant(input: AssetVariantUpdateInput) {
 
 async function updateGlobalAssetVariant(input: AssetVariantUpdateInput) {
   if (input.kind === 'character') {
-    const appearance = await prisma.globalCharacterAppearance.findUnique({
-      where: { id: input.variantId },
+    const appearance = await prisma.globalCharacterAppearance.findFirst({
+      where: {
+        id: input.variantId,
+        characterId: input.assetId,
+        character: { userId: input.access.userId },
+      },
     })
     if (!appearance) throw new ApiError('NOT_FOUND')
     const updateData: Record<string, unknown> = {}
@@ -1258,7 +1482,7 @@ async function updateGlobalAssetVariant(input: AssetVariantUpdateInput) {
       updateData.artStyle = artStyle
     }
     await prisma.globalCharacterAppearance.update({
-      where: { id: input.variantId },
+      where: { id: appearance.id },
       data: updateData,
     })
     return { success: true }
@@ -1266,9 +1490,18 @@ async function updateGlobalAssetVariant(input: AssetVariantUpdateInput) {
   if (input.kind === 'prop') {
     const trimmedDescription = normalizeString(input.body.description)
     if (!trimmedDescription) throw new ApiError('INVALID_PARAMS')
+    const existingImage = await prisma.globalLocationImage.findFirst({
+      where: {
+        id: input.variantId,
+        locationId: input.assetId,
+        location: { userId: input.access.userId },
+      },
+      select: { id: true },
+    })
+    if (!existingImage) throw new ApiError('NOT_FOUND')
     const cleanDescription = removePropPromptSuffix(trimmedDescription)
     const image = await prisma.globalLocationImage.update({
-      where: { id: input.variantId },
+      where: { id: existingImage.id },
       data: { description: cleanDescription },
     })
     return { success: true, image }
@@ -1372,12 +1605,25 @@ export async function createAsset(input: AssetCreateInput) {
     throw new ApiError('INVALID_PARAMS')
   }
 
+  // ADM-038: Validate all uploadDirect image URLs belong to current workspace BEFORE creating DB rows or MediaObjects
+  if (uploadDirect && uploadImageUrls.length > 0) {
+    for (const rawUploadUrl of uploadImageUrls) {
+      await assertOwnedMediaValueForWrite({
+        rawValue: rawUploadUrl,
+        workspaceOwnerId: input.access.userId,
+        projectId: input.access.scope === 'project' ? requireProjectId(input.access) : undefined,
+        allowExternalHttps: false,
+      })
+    }
+  }
+
   let assetId: string
 
   if (input.access.scope === 'global') {
+    const verifiedFolderId = await assertOwnedGlobalFolderId(input.access.userId, normalizeString(input.body.folderId) || null)
     const created = await createGlobalLocationBackedAsset({
       userId: input.access.userId,
-      folderId: normalizeString(input.body.folderId) || null,
+      folderId: verifiedFolderId,
       name,
       summary: summary || name,
       initialDescription: description || name,
@@ -1403,20 +1649,55 @@ export async function createAsset(input: AssetCreateInput) {
     assetId = created.id
   }
 
-  // Direct upload: set uploaded images to the first image slot
+  // Direct upload: persist every uploaded image slot (upserting indices >= 1 since initial seeding creates slot 0)
   if (uploadDirect && uploadImageUrls.length > 0) {
-    const imageModel = input.access.scope === 'global'
-      ? prisma.globalLocationImage
-      : prisma.locationImage
+    let primaryProjectImageId: string | null = null
     for (let i = 0; i < uploadImageUrls.length; i++) {
       const media = await resolveMediaRefFromLegacyValue(uploadImageUrls[i])
-      await (imageModel as unknown as { updateMany: (args: Record<string, unknown>) => Promise<unknown> }).updateMany({
-        where: { locationId: assetId, imageIndex: i },
-        data: {
-          imageUrl: media?.url || uploadImageUrls[i],
-          imageMediaId: media?.id || null,
-          isSelected: i === 0,
-        },
+      const resolvedUrl = media?.url || uploadImageUrls[i]
+      const resolvedMediaId = media?.id ?? null
+      if (input.access.scope === 'global') {
+        await prisma.globalLocationImage.upsert({
+          where: { locationId_imageIndex: { locationId: assetId, imageIndex: i } },
+          update: {
+            imageUrl: resolvedUrl,
+            imageMediaId: resolvedMediaId,
+            isSelected: i === 0,
+          },
+          create: {
+            locationId: assetId,
+            imageIndex: i,
+            description: description || summary || name,
+            imageUrl: resolvedUrl,
+            imageMediaId: resolvedMediaId,
+            isSelected: i === 0,
+          },
+        })
+      } else {
+        const saved = await prisma.locationImage.upsert({
+          where: { locationId_imageIndex: { locationId: assetId, imageIndex: i } },
+          update: {
+            imageUrl: resolvedUrl,
+            imageMediaId: resolvedMediaId,
+            isSelected: i === 0,
+          },
+          create: {
+            locationId: assetId,
+            imageIndex: i,
+            description: description || summary || name,
+            imageUrl: resolvedUrl,
+            imageMediaId: resolvedMediaId,
+            isSelected: i === 0,
+          },
+          select: { id: true },
+        })
+        if (i === 0) primaryProjectImageId = saved.id
+      }
+    }
+    if (input.access.scope === 'project' && primaryProjectImageId) {
+      await prisma.novelPromotionLocation.update({
+        where: { id: assetId },
+        data: { selectedImageId: primaryProjectImageId },
       })
     }
   }
@@ -1427,11 +1708,24 @@ export async function createAsset(input: AssetCreateInput) {
 export async function removeAsset(input: AssetRemoveInput) {
   requireLocationBackedKind(input.kind)
   if (input.access.scope === 'global') {
-    await deleteGlobalLocationBackedAsset(input.assetId)
+    const existing = await prisma.globalLocation.findFirst({
+      where: { id: input.assetId, userId: input.access.userId },
+      select: { id: true },
+    })
+    if (!existing) throw new ApiError('NOT_FOUND')
+    await deleteGlobalLocationBackedAsset(existing.id)
     return { success: true }
   }
-  requireProjectId(input.access)
-  await deleteProjectLocationBackedAsset(input.assetId)
+  const projectId = requireProjectId(input.access)
+  const existing = await prisma.novelPromotionLocation.findFirst({
+    where: {
+      id: input.assetId,
+      novelPromotionProject: { projectId },
+    },
+    select: { id: true },
+  })
+  if (!existing) throw new ApiError('NOT_FOUND')
+  await deleteProjectLocationBackedAsset(existing.id)
   return { success: true }
 }
 

@@ -1,0 +1,78 @@
+/* Local Latin variable font. CJK glyphs come from the platform. */
+@font-face {
+  font-family: 'Lanmiao Inter';
+  src: url('../../public/fonts/inter/inter-latin-wght-normal.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+2000-206F, U+20AC, U+2122, U+2190-2199, U+2212;
+}
+:root {
+  --interface-font: -apple-system, BlinkMacSystemFont, 'Lanmiao Inter', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+  /* Legacy screens still read this name directly. */
+  --font-geist-sans: var(--interface-font);
+  --ui-heading-size: 22px;
+  --ui-title-size: 15px;
+  --ui-text-size: 14px;
+  --ui-caption-size: 12px;
+}
+.fos-app.fos-workspace-shell .fos-sidebar .fos-nav-item {
+  font-size: var(--ui-text-size);
+  font-weight: 500;
+}
+html[data-nori-theme] .fos-app.fos-workspace-shell .fos-sidebar .fos-nav-item.active { font-weight: 600; }
+.fos-app .fos-header .fos-credits {
+  font-family: var(--interface-font);
+  font-size: var(--ui-text-size);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+.fos-app .works-view .works-heading .works-view-title,
+.fos-workspace-shell .fos-main h1,
+.fos-app .canvas-history-header h2 {
+  font-size: var(--ui-heading-size);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0;
+}
+.fos-app .ps-root .ps-grid .ps-open strong,
+.fos-app .works-view .works-project-info h3,
+.fos-app .ps-root .ps-list .ps-row > div button:not(.ps-more) {
+  font-size: var(--ui-title-size);
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.fos-app .ps-grid .ps-open small, .fos-app .ps-root .ps-count,
+.fos-app .ps-root .ps-list .ps-row > span, .fos-app .works-project-info time {
+  font-size: var(--ui-caption-size);
+  font-weight: 400;
+}
+.fos-app :is(.fos-btn, .works-create-work, .works-recycle-trigger, .works-new-project),
+.fos-app .ps-root :is(.ps-tabs, .ps-modes) button, .fos-app .ps-root .ps-sort {
+  font-size: var(--ui-text-size);
+  font-weight: 500;
+}
+.fos-viewport-theme .fos-menu-item, .fos-app .fos-menu-item,
+.fos-app .ps-root .ps-menu button, .fos-app .works-search input {
+  font-family: var(--interface-font);
+  font-size: var(--ui-text-size);
+  font-weight: 400;
+}
+.fos-app .nori-canvas-workspace[data-canvas-mode] .nori-canvas-node-label button {
+  font-size: var(--ui-text-size);
+  font-weight: 500;
+}
+/* Textarea and reference highlights must have the same wrapping metrics. */
+@media (min-width: 761px) {
+  .fos-app .nori-canvas-workspace .nori-canvas-generator:not(.is-fullscreen) .nori-canvas-generator-prompt :is(textarea, .mention-prompt-highlight),
+  .fos-app .canvas-history-panel .canvas-history-prompt {
+    font-family: var(--interface-font);
+    font-size: var(--ui-text-size);
+    font-weight: 400;
+    line-height: 1.55;
+  }
+}
+@media (max-width: 600px) {
+  .fos-app .ps-root .ps-modes button, .fos-app .ps-root .ps-sort { font-size: var(--ui-caption-size); }
+}

@@ -13,7 +13,8 @@ RUN if [ -n "$DEBIAN_MIRROR_HOST" ]; then sed -i "s|deb.debian.org|$DEBIAN_MIRRO
 	&& apt-get install -y --no-install-recommends ca-certificates openssl \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& npm config set registry https://registry.npmmirror.com \
-	&& npm install --ignore-scripts --no-audit --no-fund
+	&& npm install -g npm@11.6.2 --no-audit --no-fund \
+	&& npm ci --ignore-scripts --no-audit --no-fund
 
 # ==================== Stage 2: Build ====================
 ARG NODE_IMAGE=node:22-bookworm-slim
@@ -57,7 +58,8 @@ COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/package-lock.json ./package-lock.json
 COPY --from=builder /app/prisma ./prisma
 RUN npm config set registry https://registry.npmmirror.com \
-	&& npm install --omit=dev --ignore-scripts --no-audit --no-fund \
+	&& npm install -g npm@11.6.2 --no-audit --no-fund \
+	&& npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
 	&& npx prisma generate
 
 # Next.js 构建产物
@@ -83,8 +85,10 @@ COPY --from=builder /app/messages ./messages
 COPY --from=builder /app/next.config.ts ./next.config.ts
 COPY --from=builder /app/middleware.ts ./middleware.ts
 
-# 运行日志目录 + 空 .env（node --env-file=.env 需要文件存在，实际 env 由 docker-compose 注入）
-RUN mkdir -p /app/logs && touch /app/.env
+# 运行日志 / 上传 / 临时目录 + 空 .env（node --env-file=.env 需要文件存在，实际 env 由 docker-compose 注入）
+RUN mkdir -p /app/logs /app/data/uploads /app/downloads && touch /app/.env && chown -R node:node /app && chmod 1777 /tmp
+
+USER node
 
 EXPOSE 3000 3010
 

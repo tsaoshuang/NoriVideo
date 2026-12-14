@@ -2,10 +2,21 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { extractStorageKey, getObjectBuffer, uploadObject } from '@/lib/storage'
 
+import { normalizeKey as normalizeSafeStorageKey } from '@/lib/storage/utils'
+
 const UPLOAD_DIR = process.env.UPLOAD_DIR || './data/uploads'
 
-function normalizeKey(key: string): string {
-  return key.replace(/^\/+/, '').replace(/\.\.(\/|\\)/g, '')
+function resolveSafeLocalUploadPath(key: string): string | null {
+  try {
+    const normalizedKey = normalizeSafeStorageKey(key)
+    if (!normalizedKey) return null
+    const rootDir = path.resolve(process.cwd(), UPLOAD_DIR)
+    const resolved = path.resolve(rootDir, normalizedKey)
+    if (!resolved.startsWith(`${rootDir}${path.sep}`)) return null
+    return resolved
+  } catch {
+    return null
+  }
 }
 
 function inferContentType(key: string): string | undefined {
@@ -21,8 +32,8 @@ function inferContentType(key: string): string | undefined {
 }
 
 async function readLocalUploadFallback(key: string): Promise<Buffer | null> {
-  const normalizedKey = normalizeKey(key)
-  const filePath = path.join(process.cwd(), UPLOAD_DIR, normalizedKey)
+  const filePath = resolveSafeLocalUploadPath(key)
+  if (!filePath) return null
   try {
     return await fs.readFile(filePath)
   } catch {

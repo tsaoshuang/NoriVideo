@@ -203,7 +203,7 @@ const ClipRenderer: React.FC<ClipRendererProps> = ({
             switch (incomingTransitionType) {
                 case 'dissolve':
                 case 'fade':
-                    opacity = enterProgress
+                    opacity *= enterProgress
                     break
                 case 'slide':
                     transform = `translateX(${(1 - enterProgress) * 100}%)`

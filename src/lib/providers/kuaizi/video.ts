@@ -132,6 +132,7 @@ async function buildKlingRequest(params: KuaiziVideoGenerateParams): Promise<Rec
   const resolution = readString(params.options.resolution).toLowerCase()
   const klingMode = readString(params.options.klingMode)
     || (resolution === '4k' ? '4k' : '')
+  const generateAudio = typeof params.options.generateAudio === 'boolean' ? params.options.generateAudio : true
   return {
     model: params.options.modelId,
     ...(prompt ? { prompt } : {}),
@@ -141,7 +142,7 @@ async function buildKlingRequest(params: KuaiziVideoGenerateParams): Promise<Rec
     ...(typeof optionalInteger(params.options.duration, 'duration') === 'number'
       ? { duration: optionalInteger(params.options.duration, 'duration') }
       : {}),
-    ...(typeof params.options.generateAudio === 'boolean' ? { generate_audio: params.options.generateAudio } : {}),
+    generate_audio: generateAudio,
     ...(klingMode ? { kling_mode: klingMode } : {}),
   }
 }
@@ -318,6 +319,8 @@ export async function buildSeedanceRequest(
     throw new Error(`KUAIZI_SEEDANCE_OUTPUT_FORMAT_UNSUPPORTED: ${outputFormat}`)
   }
 
+  const generateAudio = typeof params.options.generateAudio === 'boolean' ? params.options.generateAudio : true
+
   return {
     model: upstreamModelId,
     content,
@@ -325,7 +328,7 @@ export async function buildSeedanceRequest(
     ...(effectiveRatio ? { ratio: effectiveRatio } : {}),
     ...(typeof effectiveDuration === 'number' ? { duration: effectiveDuration } : {}),
     ...(typeof seed === 'number' ? { seed } : {}),
-    ...(typeof params.options.generateAudio === 'boolean' ? { generate_audio: params.options.generateAudio } : {}),
+    generate_audio: generateAudio,
     ...(typeof params.options.watermark === 'boolean' ? { watermark: params.options.watermark } : {}),
     ...(typeof returnLastFrame === 'boolean' ? { return_last_frame: returnLastFrame } : {}),
     ...(typeof executionExpiresAfter === 'number' ? { execution_expires_after: executionExpiresAfter } : {}),

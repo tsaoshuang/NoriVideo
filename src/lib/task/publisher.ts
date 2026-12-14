@@ -365,7 +365,7 @@ export async function publishTaskStreamEvent(params: {
   return message
 }
 
-export async function listEventsAfter(projectId: string, afterId: number, limit = 200) {
+export async function listEventsAfter(projectId: string, afterId: number, limit = 200, userId?: string) {
   const pageSize = Math.max(limit * 2, 400)
   const maxScanRows = Math.max(limit * 50, 20_000)
   let cursor = afterId
@@ -376,6 +376,7 @@ export async function listEventsAfter(projectId: string, afterId: number, limit 
     const rows = await taskEventModel.findMany({
       where: {
         projectId,
+        ...(userId ? { userId } : {}),
         id: { gt: cursor },
       },
       orderBy: { id: 'asc' },

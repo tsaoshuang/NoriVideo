@@ -28,9 +28,11 @@ export type RouteCatalogEntry = {
 }
 
 const ROUTE_FILES = [
+  'src/app/api/admin/accounts/[userId]/concurrency/route.ts',
   'src/app/api/admin/accounts/[userId]/credits/route.ts',
   'src/app/api/admin/accounts/[userId]/route.ts',
   'src/app/api/admin/accounts/bulk-credits/route.ts',
+  'src/app/api/admin/accounts/concurrency/route.ts',
   'src/app/api/admin/accounts/route.ts',
   'src/app/api/admin/activity/[userId]/route.ts',
   'src/app/api/admin/activity/route.ts',
@@ -63,6 +65,7 @@ const ROUTE_FILES = [
   'src/app/api/admin/mp/works/[id]/ban/route.ts',
   'src/app/api/admin/mp/works/[id]/unban/route.ts',
   'src/app/api/admin/mp/works/route.ts',
+  'src/app/api/admin/redemption-codes/route.ts',
   'src/app/api/admin/services/models/route.ts',
   'src/app/api/admin/services/probe/route.ts',
   'src/app/api/admin/services/route.ts',
@@ -105,6 +108,7 @@ const ROUTE_FILES = [
   'src/app/api/auth/[...nextauth]/route.ts',
   'src/app/api/auth/change-password/route.ts',
   'src/app/api/auth/register/route.ts',
+  'src/app/api/billing/redeem-code/route.ts',
   'src/app/api/collaboration/assignments/[assignmentId]/route.ts',
   'src/app/api/collaboration/assignments/[assignmentId]/navigation/route.ts',
   'src/app/api/collaboration/assignments/[assignmentId]/storyboard-review/route.ts',
@@ -158,6 +162,7 @@ const ROUTE_FILES = [
   'src/app/api/interactive/[workId]/publish/stats/route.ts',
   'src/app/api/interactive/[workId]/route.ts',
   'src/app/api/interactive/route.ts',
+  'src/app/api/invites/students/[studentUserId]/access/route.ts',
   'src/app/api/mp/auth/login/route.ts',
   'src/app/api/mp/dy/login/route.ts',
   'src/app/api/mp/dy/play/route.ts',
@@ -344,6 +349,7 @@ const ROUTE_FILES = [
   'src/app/api/user/costs/route.ts',
   'src/app/api/user/ai-story-expand/route.ts',
   'src/app/api/user/models/route.ts',
+  'src/app/api/user/profile/route.ts',
   'src/app/api/user/seedance-assets-config/test/route.ts',
   'src/app/api/user/seedance-assets-config/route.ts',
   'src/app/api/user/storage-config/route.ts',

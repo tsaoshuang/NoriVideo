@@ -9,6 +9,7 @@ const workersUtilsMock = vi.hoisted(() => ({
     characterModel: 'character-model-1',
     locationModel: 'location-model-1',
   })),
+  toSignedUrlIfCos: vi.fn((u: string | null | undefined) => (u ? `https://signed.example/${u}` : null)),
 }))
 
 const prismaMock = vi.hoisted(() => ({
@@ -28,11 +29,15 @@ const prismaMock = vi.hoisted(() => ({
 
 const sharedMock = vi.hoisted(() => ({
   generateCleanImageToStorage: vi.fn(async () => 'cos/generated-character.png'),
+  normalizeReferenceImagesForGeneration: vi.fn(async (refs: string[]) => refs.map(() => 'normalized-global-primary-ref')),
   parseJsonStringArray: vi.fn(() => []),
 }))
 
 vi.mock('@/lib/workers/utils', () => workersUtilsMock)
 vi.mock('@/lib/prisma', () => ({ prisma: prismaMock }))
+vi.mock('@/lib/media/outbound-image', () => ({
+  normalizeReferenceImagesForGeneration: sharedMock.normalizeReferenceImagesForGeneration,
+}))
 vi.mock('@/lib/workers/handlers/image-task-handler-shared', async () => {
   const actual = await vi.importActual<typeof import('@/lib/workers/handlers/image-task-handler-shared')>(
     '@/lib/workers/handlers/image-task-handler-shared',
@@ -129,6 +134,7 @@ describe('asset hub character image prompt suffix regression', () => {
       type: 'location',
       locationId: 'global-location-1',
       imageCount: 1,
+      actualQuantity: 1,
     })
     expect(sharedMock.generateCleanImageToStorage).toHaveBeenCalledTimes(1)
     expect(prismaMock.globalLocationImage.update).toHaveBeenCalledTimes(1)
@@ -167,5 +173,39 @@ describe('asset hub character image prompt suffix regression', () => {
     expect(countOccurrences(prompt, PROP_PROMPT_SUFFIX)).toBe(1)
     expect(callArg?.options).toEqual(expect.objectContaining({ aspectRatio: PROP_IMAGE_RATIO }))
     expect(callArg?.label).toBeUndefined()
+  })
+
+  it('requires primary appearance image and passes it as referenceImages for secondary global character variant', async () => {
+    prismaMock.globalCharacter.findFirst.mockResolvedValueOnce({
+      id: 'global-character-1',
+      name: 'Hero',
+      appearances: [
+        { id: 'appearance-1', appearanceIndex: 0, changeReason: 'base', description: '常态', descriptions: null, imageUrl: null, imageUrls: null },
+        { id: 'appearance-2', appearanceIndex: 1, changeReason: '受伤后', description: '额头擦伤绷带', descriptions: null, imageUrl: null, imageUrls: null },
+      ],
+    })
+    await expect(handleAssetHubImageTask(buildJob({
+      type: 'character',
+      id: 'global-character-1',
+      appearanceIndex: 1,
+    }))).rejects.toThrow('请先生成该角色的主体形象图')
+    expect(sharedMock.generateCleanImageToStorage).not.toHaveBeenCalled()
+
+    prismaMock.globalCharacter.findFirst.mockResolvedValueOnce({
+      id: 'global-character-1',
+      name: 'Hero',
+      appearances: [
+        { id: 'appearance-1', appearanceIndex: 0, changeReason: 'base', description: '常态', descriptions: null, imageUrl: 'cos/base.png', imageUrls: null },
+        { id: 'appearance-2', appearanceIndex: 1, changeReason: '受伤后', description: '额头擦伤绷带', descriptions: null, imageUrl: null, imageUrls: null },
+      ],
+    })
+    await handleAssetHubImageTask(buildJob({
+      type: 'character',
+      id: 'global-character-1',
+      appearanceIndex: 1,
+    }))
+    const callArg = (sharedMock.generateCleanImageToStorage.mock.calls[0] as unknown as [{ prompt?: string; options?: { referenceImages?: string[] } }])?.[0]
+    expect(callArg?.options?.referenceImages).toEqual(['normalized-global-primary-ref'])
+    expect(callArg?.prompt).toContain('基于参考图生成同一人物的角色变体设定图')
   })
 })

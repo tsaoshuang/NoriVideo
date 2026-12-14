@@ -45,6 +45,8 @@ export interface WorkProject {
   artStyle?: string | null
   /** Signed URL of a user-provided cover image; null keeps the generative cover. */
   coverImageUrl?: string | null
+  autoCover?: boolean
+  coverPending?: boolean
   /** Which editor created the 作品; absent on legacy DTOs means workflow. */
   creationMode?: ProjectCreationMode | 'batch_workflow'
   novelPromotionData?: WorkProjectConfig | null
@@ -88,6 +90,8 @@ export interface WorkMember {
 }
 
 export interface WorkSummary {
+  sharedCoversEnabled?: boolean
+  sharedCoverUrl?: string | null
   id: string
   name: string
   createdAt: string
@@ -204,6 +208,8 @@ export function normalizeWorkProject(value: unknown): WorkProject | null {
     genreName: optionalText(source.genreName || source.genre_name),
     aspectRatio: optionalText(source.aspectRatio || source.aspect_ratio || config.videoRatio || config.video_ratio),
     artStyle: optionalText(source.artStyle || source.art_style || config.projectStyle || config.project_style || config.artStyle || config.art_style),
+    autoCover: bool(source.autoCover),
+    coverPending: bool(source.coverPending),
     coverImageUrl: optionalText(source.coverImageUrl || source.cover_image_url),
     creationMode: (source.creationMode ?? source.creation_mode) === 'canvas'
       ? 'canvas'
@@ -274,6 +280,8 @@ export function normalizeWork(value: unknown): WorkSummary | null {
     : []
   return {
     id,
+    sharedCoversEnabled: bool(source.sharedCoversEnabled),
+    sharedCoverUrl: optionalText(source.sharedCoverUrl),
     name: text(source.name).trim() || '未命名项目',
     createdAt: text(source.createdAt || source.created_at),
     updatedAt: text(source.updatedAt || source.updated_at),

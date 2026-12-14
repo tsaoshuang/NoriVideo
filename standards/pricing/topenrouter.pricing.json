@@ -11,26 +11,26 @@
             "containsVideoInput": false,
             "resolution": "1080p"
           },
-          "amount": 77
+          "amount": 53.9
         },
         {
           "when": {
             "containsVideoInput": true,
             "resolution": "1080p"
           },
-          "amount": 46
+          "amount": 32.2
         },
         {
           "when": {
             "containsVideoInput": false
           },
-          "amount": 70
+          "amount": 49
         },
         {
           "when": {
             "containsVideoInput": true
           },
-          "amount": 42
+          "amount": 29.4
         }
       ]
     }
@@ -47,26 +47,82 @@
             "containsVideoInput": false,
             "resolution": "1080p"
           },
-          "amount": 77
+          "amount": 53.9
         },
         {
           "when": {
             "containsVideoInput": true,
             "resolution": "1080p"
           },
-          "amount": 46
+          "amount": 32.2
         },
         {
           "when": {
             "containsVideoInput": false
           },
-          "amount": 70
+          "amount": 49
         },
         {
           "when": {
             "containsVideoInput": true
           },
-          "amount": 42
+          "amount": 29.4
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "topenrouter",
+    "modelId": "wan3.0-video",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 0.645
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 1.29
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 2.58
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "topenrouter",
+    "modelId": "wan3.0-video-prime",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 1.125
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 2.25
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 4.5
         }
       ]
     }

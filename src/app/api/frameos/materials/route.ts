@@ -1,10 +1,12 @@
+import { requireCanvasInProject } from '@/lib/canvas/access'
+import { canvasMaterialWhere } from '@/lib/frameos/canvas-material-scope'
 import { NextRequest, NextResponse } from 'next/server'
 import { Prisma } from '@prisma/client'
 import { ApiError, apiHandler } from '@/lib/api-errors'
 import { isErrorResponse, requireProjectAuthLight, requireUserAuth, requireUserPermission } from '@/lib/api-auth'
 import { prisma } from '@/lib/prisma'
 import { uploadFrameosMaterial } from '@/lib/frameos/material-upload'
-import { hasAccountPermissions, isManagementRole } from '@/lib/account/permissions'
+import { hasAccountPermissions, isWorkspaceOwnerRole } from '@/lib/account/permissions'
 import { getWorkspaceActor, projectReadScopeWhere, workspaceUserWhere } from '@/lib/collaboration/access'
 import { resolveCanvasAssetProjectIds, resolveProjectAssetScope } from '@/lib/frameos/project-asset-scope'
 import { extractStorageKey, getSignedUrl } from '@/lib/storage'
@@ -55,7 +57,10 @@ export const GET = apiHandler(async (request: NextRequest) => {
   if (isErrorResponse(authResult)) return authResult
   const { session } = authResult
   const actor = getWorkspaceActor(session)
-  const workId = cleanText(params.get('workId'))
+  const forCanvas = cleanText(params.get('forCanvas'))
+  if (params.has('forCanvas') && (!forCanvas || !scopedProjectId)) throw new ApiError('INVALID_PARAMS')
+  if (forCanvas) await requireCanvasInProject(forCanvas, scopedProjectId!)
+  const workId = forCanvas ? '' : cleanText(params.get('workId'))
   const assetScope = workId && !currentProject ? await resolveProjectAssetScope(session, { workId, projectId: scopedProjectId }) : null
   const available = params.get('available') === '1'
   const scope = ['personal', 'project', 'all'].includes(cleanText(params.get('scope'))) ? cleanText(params.get('scope')) : 'all'
@@ -95,10 +100,10 @@ export const GET = apiHandler(async (request: NextRequest) => {
     : []
   const voiceWhere = category === 'voice' ? { type: 'audio' } : null
 
-  const canSyncWorkspace = isManagementRole(session.user.role)
+  const canSyncWorkspace = isWorkspaceOwnerRole(session.user.role)
   const canSyncScopedProject = Boolean(scopedProjectId)
     && hasAccountPermissions({ role: session.user.role, permissions: session.user.permissions }, ['assetWrite'])
-  if (!deleted && params.get('sync') === '1' && (canSyncWorkspace || canSyncScopedProject)) {
+  if (!forCanvas && !deleted && params.get('sync') === '1' && (canSyncWorkspace || canSyncScopedProject)) {
     await syncGeneratedImagesToMaterialLibrary({
       userId: actor.workspaceOwnerId,
       projectId: projectId || null,
@@ -128,8 +133,8 @@ export const GET = apiHandler(async (request: NextRequest) => {
     : []
   // The canvas projectId identifies a work. Derive its parent from ACL-readable
   // rows so automatic matching cannot widen to unrelated projects or libraries.
-  const currentWork = currentProject ? readableProjects.find((project) => project.id === scopedProjectId) : undefined
-  if (currentProject && !currentWork) throw new ApiError('NOT_FOUND', { message: '作品不存在或当前账号无权访问。' })
+  const currentWork = currentProject || forCanvas ? readableProjects.find((project) => project.id === scopedProjectId) : undefined
+  if ((currentProject || forCanvas) && !currentWork) throw new ApiError('NOT_FOUND', { message: '作品不存在或当前账号无权访问。' })
   const matchingProjectIds = currentWork ? await resolveCanvasAssetProjectIds(session, currentWork) : null
   const projectIds = matchingProjectIds ?? (personal
     ? [PERSONAL_MATERIAL_PROJECT_ID]
@@ -139,7 +144,18 @@ export const GET = apiHandler(async (request: NextRequest) => {
       ? Array.from(new Set([...readableProjects.map((project) => project.id), ...ACCOUNT_MATERIAL_PROJECT_IDS]))
       : [projectId])
     : [...readableProjects.map((project) => project.id), ...ACCOUNT_MATERIAL_PROJECT_IDS]))
-  const scopeWhere: Prisma.FrameosMaterialWhereInput = {
+  const onlyWork = cleanText(params.get('onlyWork'))
+  if (forCanvas && onlyWork && !projectIds.includes(onlyWork)) throw new ApiError('NOT_FOUND')
+  const mounted = forCanvas ? (await prisma.canvasNode.findMany({where:{canvasId:forCanvas},select:{data:true}})).flatMap(n=>{
+    const id=cleanText((n.data as Record<string,unknown>|null)?.materialId);return id?[id]:[]
+  }) : []
+  const canvasAccess = forCanvas ? canvasMaterialWhere(workspaceUserIds,actor.actorId,projectIds,forCanvas,'all',mounted) : null
+  const scopeWhere: Prisma.FrameosMaterialWhereInput = forCanvas ? {
+    ...canvasMaterialWhere(workspaceUserIds,actor.actorId,projectIds,forCanvas,scope,mounted),
+    ...(onlyWork ? {projectId:onlyWork} : {}),
+    deletedAt: deleted ? { not: null } : null,
+    status: 'ready',
+  } : {
     userId: { in: workspaceUserIds },
     projectId: personal ? PERSONAL_MATERIAL_PROJECT_ID : { in: projectIds },
     ...(personal
@@ -153,7 +169,6 @@ export const GET = apiHandler(async (request: NextRequest) => {
     deletedAt: deleted ? { not: null } : null,
   }
   const baseWhere: Prisma.FrameosMaterialWhereInput = {
-    ...scopeWhere,
     ...(type ? { type } : {}),
     ...(source ? { source } : {}),
     ...(favorite ? { isFavorited: true } : {}),
@@ -184,17 +199,17 @@ export const GET = apiHandler(async (request: NextRequest) => {
     ] }] } : {}),
   }
   const missingVoiceWhere: Prisma.FrameosMaterialWhereInput = {
-    AND: [baseWhere, frameosAssetCategoryWhere('character'), { type: 'image' }],
+    AND: [scopeWhere, baseWhere, frameosAssetCategoryWhere('character'), { type: 'image' }],
   }
-  const resolvedVoiceIds = deduplicate && category === 'missingVoice'
-    ? await resolveFrameosVoiceIds(missingVoiceWhere, (args) => prisma.frameosMaterial.findMany(args))
+  const resolvedVoiceIds = category === 'missingVoice'
+    ? await resolveFrameosVoiceIds(missingVoiceWhere, (args) => prisma.frameosMaterial.findMany(args), scopeWhere)
     : new Set<string>()
   const where: Prisma.FrameosMaterialWhereInput = {
     AND: [
-      baseWhere,
+      scopeWhere, baseWhere,
       ...categoryConditions,
       ...(voiceWhere ? [voiceWhere] : []),
-      ...(category === 'missingVoice' ? [{ type: 'image' }, frameosMissingVoiceWhere(resolvedVoiceIds)] : []),
+      ...(category === 'missingVoice' ? [frameosAssetCategoryWhere('character'), { type: 'image' }, frameosMissingVoiceWhere(resolvedVoiceIds)] : []),
     ],
   }
   const visiblePage = deduplicate ? null : await readFrameosVisibleMaterialPage({
@@ -215,7 +230,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
   const materials = pageMaterials.slice(0, limit)
   const detailIds = materials.map((material) => material.id)
   const materialRows = visiblePage?.slice(0, limit)
-    ?? await prisma.frameosMaterial.findMany({ where: { id: { in: detailIds } } })
+    ?? await prisma.frameosMaterial.findMany({ where: { ...scopeWhere, id: { in: detailIds } } })
   const materialsById = new Map(materialRows.map((material) => [material.id, material]))
   const orderedMaterials = detailIds.map((id) => materialsById.get(id)).filter((material): material is NonNullable<typeof material> => Boolean(material))
   const realProjectIds = Array.from(new Set(orderedMaterials
@@ -232,7 +247,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
   for (const project of projects) readableProjectNames.set(project.id, project.name)
   const voiceIds = [...new Set(orderedMaterials.map((material) => characterVoiceMaterialId(material.metadata)).filter((id): id is string => Boolean(id)))]
   const voices = voiceIds.length ? await prisma.frameosMaterial.findMany({
-    where: { ...scopeWhere, id: { in: voiceIds }, type: 'audio', status: 'ready', deletedAt: null },
+    where: { ...(canvasAccess || scopeWhere), id: { in: voiceIds }, type: 'audio', status: 'ready', deletedAt: null },
   }) : []
   const voicesById = new Map(voices.map((voice) => [voice.id, voice]))
 
@@ -243,7 +258,9 @@ export const GET = apiHandler(async (request: NextRequest) => {
       : nextMaterial.id
     : null
   const allVoiceIds = deduplicate
-    ? await resolveFrameosVoiceIds(missingVoiceWhere, (args) => prisma.frameosMaterial.findMany(args))
+    ? (category === 'missingVoice'
+      ? resolvedVoiceIds
+      : await resolveFrameosVoiceIds(missingVoiceWhere, (args) => prisma.frameosMaterial.findMany(args), scopeWhere))
     : new Set<string>()
   const missingVoiceCandidates = deduplicate ? await prisma.frameosMaterial.count({
     where: { AND: [missingVoiceWhere, frameosMissingVoiceWhere(allVoiceIds)] },
@@ -254,7 +271,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
       nextCursor,
       ...(deduplicate ? { total: filteredIds.length, missingVoiceCount: missingVoiceCandidates } : {}),
     },
-    projects: readableProjects,
+    projects: forCanvas ? readableProjects.filter(p=>projectIds.includes(p.id)) : readableProjects,
     creators: workspaceUsers
       .filter((user) => Boolean(user.name?.trim()))
       .map((user) => ({ id: user.id, name: user.name.trim() })),
@@ -273,7 +290,8 @@ export const GET = apiHandler(async (request: NextRequest) => {
         const key = voice.storageKey || extractStorageKey(voice.resultUrl)
         return { materialId: voice.id, title: voice.title, url: key ? getSignedUrl(key, 3600) : voice.resultUrl }
       })(),
-      canEdit: !material.personalOwnerId || material.personalOwnerId === actor.actorId,
+      canReturnToPersonal: material.type === 'image' && !material.personalOwnerId && !ACCOUNT_MATERIAL_PROJECT_IDS.some(id => id === material.projectId) && (material.metadata as Record<string,unknown>|null)?.assetAuthor === actor.actorId,
+      canEdit: forCanvas ? Boolean(material.personalOwnerId===actor.actorId || (!material.personalOwnerId && (actor.isManagement || (material.metadata as Record<string,unknown>|null)?.assetAuthor===actor.actorId))) : !material.personalOwnerId || material.personalOwnerId === actor.actorId,
       personal: material.personalOwnerId === actor.actorId && material.projectId === PERSONAL_MATERIAL_PROJECT_ID,
       ownerName: material.ownerName || workspaceUserNames.get(material.userId) || null,
       storageKey: material.storageKey || extractStorageKey(material.resultUrl),

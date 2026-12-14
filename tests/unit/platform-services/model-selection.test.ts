@@ -19,14 +19,16 @@ function config(): PlatformServiceConfigResponse {
       { provider: 'openlux', modelId: 'gpt-image-2.5-sunburst', modelKey: 'openlux::gpt-image-2.5-sunburst', name: 'no credentials', type: 'image' },
     ],
     defaultModels: {},
+    catalogRoutes: [],
+    customerRouteOverrides: {},
     agentModels: {},
     canvasAgentModelCatalog: { defaultModelKey: null, models: [] },
     businessModels: [
-      { key: 'nori::norivideo2.5', name: 'LanMiaoTV 2.5', description: '', type: 'video', tier: 'pro' },
-      { key: 'nori::seedance2.0', name: 'seedance2.0-pro', description: '', type: 'video', tier: 'pro' },
-      { key: 'nori::nori-image', name: 'nori-image', description: '', type: 'image', tier: 'standard' },
-      { key: 'nori::nori-gpt', name: 'nori-gpt', description: '', type: 'llm', tier: 'standard' },
-      { key: 'nori::nori-gpt-max', name: 'nori-gpt-max', description: '', type: 'llm', tier: 'pro' },
+      { key: 'nori::norivideo2.5', name: 'LanMiaoTV 2.5', customerName: 'Seedance 2.5', description: '', type: 'video', tier: 'pro' },
+      { key: 'nori::seedance2.0', name: 'seedance2.0-pro', customerName: 'Seedance 2.0', description: '', type: 'video', tier: 'pro' },
+      { key: 'nori::nori-image', name: 'nori-image', customerName: 'GPT Image 2.5', description: '', type: 'image', tier: 'standard' },
+      { key: 'nori::nori-gpt', name: 'nori-gpt', customerName: 'Nori GPT', description: '', type: 'llm', tier: 'standard' },
+      { key: 'nori::nori-gpt-max', name: 'nori-gpt-max', customerName: 'Nori GPT Max', description: '', type: 'llm', tier: 'pro' },
     ],
     modelRouting: {
       'nori::norivideo2.5': 'kuaizi::doubao-seedance-2-5-260628',
@@ -35,7 +37,24 @@ function config(): PlatformServiceConfigResponse {
       'nori::nori-gpt': 'deepseek::deepseek-chat',
       'nori::nori-gpt-max': '',
     } as PlatformServiceConfigResponse['modelRouting'],
-    storage: { type: 'tos', endpoint: '', publicEndpoint: '', region: '', bucket: '', forcePathStyle: false, hasAccessKey: false, hasSecretKey: false },
+    modelEnabled: {},
+    internalModelViewUserIds: [],
+    customerVisibleModels: {},
+    customerModelOverrides: {},
+    customerModelRoutingOverrides: {},
+    storage: {
+      type: 'tos',
+      endpoint: '',
+      publicEndpoint: '',
+      cdnDomain: '',
+      cdnAuthType: 'none',
+      region: '',
+      bucket: '',
+      forcePathStyle: false,
+      hasAccessKey: false,
+      hasSecretKey: false,
+      hasCdnAuthKey: false,
+    },
   }
 }
 
@@ -82,8 +101,8 @@ describe('configured selectable model catalog', () => {
       { provider: 'ailink', modelId: 'vig-S2.5-480-秒', modelKey: 'ailink::vig-S2.5-480-秒', name: 'vig', type: 'video' },
     )
     next.businessModels.push(
-      { key: 'nori::seedance2.0-mini', name: 'AILink Seedance 2.5', description: '', type: 'video', tier: 'pro' },
-      { key: 'nori::seedance2.0-fast', name: 'AILink vig-S2.5-480', description: '', type: 'video', tier: 'standard' },
+      { key: 'nori::seedance2.0-mini', name: 'AILink Seedance 2.5', customerName: 'Seedance 2.0 Mini', description: '', type: 'video', tier: 'pro' },
+      { key: 'nori::seedance2.0-fast', name: 'AILink vig-S2.5-480', customerName: 'Seedance 2.0 Fast', description: '', type: 'video', tier: 'standard' },
     )
     next.modelRouting['nori::seedance2.0-mini'] = 'ailink::seedance_v2.5_full'
     next.modelRouting['nori::seedance2.0-fast'] = 'ailink::vig-S2.5-480-秒'

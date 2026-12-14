@@ -45,8 +45,88 @@ function stageForEvent(event: AssetExtractionProgressEvent) {
   return 'asset_extraction_refine'
 }
 
+function parseBooleanFlag(value: unknown, defaultValue: boolean): boolean {
+  if (typeof value === 'boolean') return value
+  if (value === 1 || value === '1') return true
+  if (value === 0 || value === '0') return false
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (normalized === 'true' || normalized === 'yes' || normalized === 'on') return true
+    if (normalized === 'false' || normalized === 'no' || normalized === 'off') return false
+  }
+  return defaultValue
+}
+
+async function resolveAllowedRunOwnerIds(
+  job: Job<TaskJobData>,
+  payload: Record<string, unknown>,
+): Promise<string[]> {
+  const meta = toObject(payload.meta)
+  const billingActorId = readString(meta.quotaUserId)
+    || readString(payload.actorId)
+    || readString(payload.personalOwnerId)
+  const allowed = new Set<string>([readString(job.data.userId), billingActorId].filter(Boolean))
+  if (typeof prisma.project?.findUnique === 'function') {
+    const project = await prisma.project.findUnique({
+      where: { id: job.data.projectId },
+      select: { userId: true },
+    })
+    if (project?.userId) {
+      allowed.add(project.userId)
+    }
+  }
+  return Array.from(allowed)
+}
+
+async function assertWorkerRunWritable(params: {
+  runId: string
+  projectId: string
+  allowedUserIds: string[]
+}) {
+  const run = await prisma.graphRun.findUnique({
+    where: { id: params.runId },
+    select: {
+      id: true,
+      projectId: true,
+      userId: true,
+    },
+  })
+  if (
+    !run
+    || run.projectId !== params.projectId
+    || !params.allowedUserIds.includes(run.userId)
+  ) {
+    throw Object.assign(new Error('Asset extraction run not found or forbidden'), {
+      code: 'NOT_FOUND',
+      retryable: false,
+    })
+  }
+}
+
 export async function handleAssetExtractionTask(job: Job<TaskJobData>) {
   const payload = toObject(job.data.payload)
+  const meta = toObject(payload.meta)
+  const rawRunId = payload.runId !== undefined && payload.runId !== null && payload.runId !== ''
+    ? payload.runId
+    : meta.runId
+  const hasRunIdInput = rawRunId !== undefined && rawRunId !== null && rawRunId !== ''
+  const runId = readString(rawRunId)
+  if (hasRunIdInput && !runId) {
+    throw Object.assign(new Error('Asset extraction runId is invalid'), {
+      code: 'NOT_FOUND',
+      retryable: false,
+    })
+  }
+  let allowedRunOwnerIds: string[] = []
+  if (runId) {
+    allowedRunOwnerIds = await resolveAllowedRunOwnerIds(job, payload)
+    await assertWorkerRunWritable({
+      runId,
+      projectId: job.data.projectId,
+      allowedUserIds: allowedRunOwnerIds,
+    })
+  }
+
   const novelData = await prisma.novelPromotionProject.findUnique({
     where: { projectId: job.data.projectId },
     select: {
@@ -164,23 +244,31 @@ export async function handleAssetExtractionTask(job: Job<TaskJobData>) {
     },
   })
 
-  const persistedAssets = payload.persist === false
+  const shouldPersist = parseBooleanFlag(payload.persist, true)
+  const shouldClearExisting = parseBooleanFlag(payload.clearExisting, true)
+  const persistedAssets = !shouldPersist
     ? counts
     : await persistAssetExtractionPackage({
       projectId: job.data.projectId,
       package: extraction.package,
-      clearExisting: payload.clearExisting !== false,
+      clearExisting: shouldClearExisting,
       artStylePrompt: readString(novelData.artStylePrompt),
     })
 
-  const runId = readString(payload.runId) || readString(toObject(payload.meta).runId)
   if (runId) {
+    await assertWorkerRunWritable({
+      runId,
+      projectId: job.data.projectId,
+      allowedUserIds: allowedRunOwnerIds,
+    })
     await createArtifact({
       runId,
       stepKey: 'asset_extraction',
       artifactType: 'asset_extraction.package',
       refId: job.data.projectId,
       payload: extraction.package as unknown as Record<string, unknown>,
+      expectedProjectId: job.data.projectId,
+      allowedUserIds: allowedRunOwnerIds,
     })
   }
 

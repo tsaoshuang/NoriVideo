@@ -2052,6 +2052,10 @@ export class SuperAgentOrchestrator {
     }
 
     // 通过正式任务入口提交，确保 GraphRun 会绑定 Task 并进入 worker 队列。
+    const projectModels = await getProjectModelConfig(projectId, context.userId)
+    if (!projectModels.analysisModel) {
+      throw new Error('请先在项目或用户设置中配置文本分析模型（analysisModel）')
+    }
     const task = await submitTask({
       userId: context.userId,
       locale: normalizeLocale(context.locale),
@@ -2062,6 +2066,7 @@ export class SuperAgentOrchestrator {
       targetId: episodeId,
       payload: {
         episodeId,
+        analysisModel: projectModels.analysisModel,
         content: plan.episodeConfig.novelText || context.userInput,
         disableAgentStoryPackageFastPath: true,
       },
@@ -2160,6 +2165,10 @@ export class SuperAgentOrchestrator {
     }
 
     // 通过正式任务入口提交，确保 GraphRun 会绑定 Task 并进入 worker 队列。
+    const projectModels = await getProjectModelConfig(projectId, context.userId)
+    if (!projectModels.analysisModel) {
+      throw new Error('请先在项目或用户设置中配置文本分析模型（analysisModel）')
+    }
     const task = await submitTask({
       userId: context.userId,
       locale: normalizeLocale(context.locale),
@@ -2168,7 +2177,7 @@ export class SuperAgentOrchestrator {
       type: TASK_TYPE.SCRIPT_TO_STORYBOARD_RUN,
       targetType: 'episode',
       targetId: episodeId,
-      payload: { episodeId },
+      payload: { episodeId, analysisModel: projectModels.analysisModel },
     })
     if (!task.runId) {
       throw new Error('Failed to create script-to-storyboard run')

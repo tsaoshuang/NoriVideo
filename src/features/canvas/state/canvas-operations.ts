@@ -400,6 +400,7 @@ export function applyCanvasOperationsToDocument(
         break
       }
       case 'edge.add':
+        if (!nodes.has(operation.edge.sourceNodeId) || !nodes.has(operation.edge.targetNodeId)) break
         edges.set(operation.edge.id, { ...operation.edge, canvasId: document.edges[0]?.canvasId ?? '' })
         break
       case 'edge.delete':

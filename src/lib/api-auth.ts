@@ -3,6 +3,7 @@
  * 集中管理 Session 验证、作品权限检查等通用逻辑
  */
 
+import crypto from 'node:crypto'
 import { getServerSession } from 'next-auth/next'
 import { NextResponse } from 'next/server'
 import { headers as readHeaders } from 'next/headers'
@@ -11,9 +12,16 @@ import { prisma } from '@/lib/prisma'
 import { withPrismaRetry } from '@/lib/prisma-retry'
 import { extractModelKey } from '@/lib/config-service'
 import { getErrorSpec, type UnifiedErrorCode } from '@/lib/errors/codes'
+import { requireTeamWorkspaceMode } from '@/lib/workspace/team-mode-guard'
 import { getLogContext, setLogContext } from '@/lib/logging/context'
 import { getOrCreateTestModeSession, isTestModeEnabled } from '@/lib/test-mode'
-import { getAccountPermissionContext, getRoutePathnameContext, getRouteProjectIdContext, setAccountActorContext } from '@/lib/account/request-context'
+import {
+    getAccountPermissionContext,
+    getRouteMethodContext,
+    getRoutePathnameContext,
+    getRouteProjectIdContext,
+    setAccountActorContext,
+} from '@/lib/account/request-context'
 import { accountApiContentRestriction, readAccountContentRestrictions, type AccountContentRestriction } from '@/lib/account/content-restrictions'
 import { normalizeAccountCredit } from '@/lib/account/credits'
 import { getGenerationWalletPoints } from '@/lib/account/generation-wallet'
@@ -23,11 +31,22 @@ import {
     hasAccountPermissions,
     isAccountPermission,
     isManagementRole,
+    isWorkspaceOwnerRole,
     normalizeAccountRole,
     type AccountPermission,
     type AccountRole,
     type AccountStatus,
 } from '@/lib/account/permissions'
+import {
+    canAccessTeamWorkspaceManagement,
+    deriveAccountHierarchy,
+    hasOpsScope,
+    normalizeOpsScopes,
+    type AccountLayer,
+    type BillingOrigin,
+    type OpsScope,
+} from '@/lib/account/hierarchy'
+import { isPersonalAccessUnlocked } from '@/lib/auth/personal-access-gate'
 
 // ============================================================
 // 类型定义
@@ -40,6 +59,9 @@ export interface AuthSession {
         email?: string | null
         role?: AccountRole
         roleLabel?: string | null
+        accountLayer?: AccountLayer
+        billingOrigin?: BillingOrigin
+        opsScopes?: OpsScope[]
         status?: AccountStatus | 'revoked'
         permissions?: AccountPermission[]
         contentRestrictions?: AccountContentRestriction[]
@@ -51,6 +73,16 @@ export interface AuthSession {
         parentAccountId?: string | null
         coinCredits?: number
         pointCredits?: number
+        workspaceMode?: 'personal' | 'team'
+        workspaceSeatLimit?: number
+        teamSeatsFrozen?: boolean
+        membershipTier?: string
+        phoneMasked?: string | null
+        inviteCode?: string | null
+        accessUnlocked?: boolean
+        accessExpiresAt?: string | null
+        accessInviteCode?: string | null
+        inviteIssuerEnabled?: boolean
     }
 }
 
@@ -76,6 +108,9 @@ async function validateSessionUser(
                 email: true,
                 role: true,
                 roleLabel: true,
+                accountLayer: true,
+                billingOrigin: true,
+                opsScopes: true,
                 status: true,
                 permissions: true,
                 projectLeader: true,
@@ -83,6 +118,14 @@ async function validateSessionUser(
                 passwordChangeRequired: true,
                 workspaceOwnerId: true,
                 parentAccountId: true,
+                phoneHash: true,
+                phoneMasked: true,
+                inviteCode: true,
+                membershipTier: true,
+                accessUnlockedAt: true,
+                accessExpiresAt: true,
+                accessInviteCode: true,
+                inviteIssuerEnabled: true,
                 parentAccount: {
                     select: {
                         id: true,
@@ -100,8 +143,8 @@ async function validateSessionUser(
     if (!user) return unauthorized('登录已失效，请重新登录。')
 
     const role = normalizeAccountRole(user.role)
+    const isOwnerRole = isWorkspaceOwnerRole(role)
     const status: AccountStatus = user.status === 'active' ? 'active' : 'disabled'
-    const permissions = effectiveAccountPermissions(role, user.permissions)
     const contentRestrictions = readAccountContentRestrictions(user.permissions)
     const sessionVersion = typeof session.user.sessionVersion === 'number'
         ? session.user.sessionVersion
@@ -113,7 +156,7 @@ async function validateSessionUser(
     if (user.status !== 'active') {
         return forbidden('账号已停用，请联系管理员。')
     }
-    if (!isManagementRole(role) && user.parentAccount?.status === 'disabled') {
+    if (!isOwnerRole && user.parentAccount?.status === 'disabled') {
         return forbidden('所属管理账号已停用，请联系平台管理员。')
     }
     if (user.passwordChangeRequired) {
@@ -132,9 +175,122 @@ async function validateSessionUser(
             passwordChangeRequired: true,
         }, { status: 403, headers: { 'Cache-Control': 'private, no-store, max-age=0' } })
     }
+
+    const resolvedWorkspaceOwnerId = isOwnerRole ? user.id : (user.workspaceOwnerId || user.id)
+    let workspaceMode: 'personal' | 'team' =
+        (user.parentAccountId || !isOwnerRole || role === 'super_admin')
+            ? 'team'
+            : (role === 'personal' || Boolean((user as unknown as { phoneHash?: string | null }).phoneHash))
+                ? 'personal'
+                : 'team'
+    let workspaceSeatLimit = workspaceMode === 'personal' ? 1 : 10
+    let teamSeatsFrozen = false
+    let membershipTier = (user as unknown as { membershipTier?: string }).membershipTier || 'free'
+    let phoneMasked: string | null = (user as unknown as { phoneMasked?: string | null }).phoneMasked || null
+    let inviteCode: string | null = (user as unknown as { inviteCode?: string | null }).inviteCode || null
+
+    const teamDelegate = (prisma as unknown as {
+        workspaceTeamProfile?: {
+            findUnique?: (args: unknown) => Promise<{
+                mode?: string
+                seatLimit?: number
+                teamSeatsFrozen?: boolean
+                user?: {
+                    role?: string | null
+                    accountLayer?: string | null
+                    billingOrigin?: string | null
+                    membershipTier?: string
+                    phoneMasked?: string | null
+                    inviteCode?: string | null
+                    membershipSubscription?: {
+                        status: string
+                        currentPeriodEnd: Date
+                    } | null
+                } | null
+            } | null>
+        }
+    }).workspaceTeamProfile
+
+    if (typeof teamDelegate?.findUnique === 'function') {
+        const teamProfile = await withPrismaRetry(() =>
+            teamDelegate.findUnique!({
+                where: { userId: resolvedWorkspaceOwnerId },
+                select: {
+                    mode: true,
+                    seatLimit: true,
+                    teamSeatsFrozen: true,
+                    user: {
+                        select: {
+                            role: true,
+                            accountLayer: true,
+                            billingOrigin: true,
+                            membershipTier: true,
+                            phoneMasked: true,
+                            inviteCode: true,
+                            membershipSubscription: {
+                                select: {
+                                    status: true,
+                                    currentPeriodEnd: true,
+                                },
+                            },
+                        },
+                    },
+                },
+            }),
+        ).catch(() => null)
+        if (teamProfile) {
+            workspaceMode = teamProfile.mode === 'personal' ? 'personal' : 'team'
+            workspaceSeatLimit = typeof teamProfile.seatLimit === 'number' ? teamProfile.seatLimit : 10
+            const ownerUser = teamProfile.user
+            const isSelfServeOwner = Boolean(
+                ownerUser && (
+                    ownerUser.billingOrigin === 'self_serve'
+                    || ownerUser.accountLayer === 'personal_user'
+                    || ownerUser.role === 'personal'
+                ),
+            )
+            const liveSub = ownerUser?.membershipSubscription
+            const subExpiredNow = isSelfServeOwner && (
+                !liveSub
+                || liveSub.status !== 'active'
+                || new Date(liveSub.currentPeriodEnd).getTime() <= Date.now()
+            )
+            teamSeatsFrozen = Boolean(teamProfile.teamSeatsFrozen) || (workspaceMode === 'team' && subExpiredNow)
+            membershipTier = teamProfile.user?.membershipTier || membershipTier
+            phoneMasked = teamProfile.user?.phoneMasked || phoneMasked
+            inviteCode = teamProfile.user?.inviteCode || inviteCode
+        }
+    }
+
+    const derivedHierarchy = deriveAccountHierarchy({
+        role,
+        accountLayer: (user as unknown as { accountLayer?: string | null }).accountLayer,
+        billingOrigin: (user as unknown as { billingOrigin?: string | null }).billingOrigin,
+        parentAccountId: user.parentAccountId,
+        phoneHash: (user as unknown as { phoneHash?: string | null }).phoneHash,
+        phoneMasked,
+        workspaceMode,
+    })
+    const opsScopes = normalizeOpsScopes((user as unknown as { opsScopes?: unknown }).opsScopes)
+    const permissions = effectiveAccountPermissions(role, user.permissions, {
+        accountLayer: derivedHierarchy.accountLayer,
+        billingOrigin: derivedHierarchy.billingOrigin,
+        workspaceMode,
+        workspaceSeatLimit,
+        opsScopes,
+    })
+
     const contextualPermissions = getAccountPermissionContext().filter(isAccountPermission)
     const allRequiredPermissions = Array.from(new Set([...contextualPermissions, ...requiredPermissions]))
-    if (!hasAccountPermissions({ role, permissions }, allRequiredPermissions)) {
+    if (!hasAccountPermissions({
+        role,
+        permissions,
+        accountLayer: derivedHierarchy.accountLayer,
+        billingOrigin: derivedHierarchy.billingOrigin,
+        workspaceMode,
+        workspaceSeatLimit,
+        opsScopes,
+    }, allRequiredPermissions)) {
         return forbidden('当前账号没有执行此操作的权限。')
     }
     const routeRestriction = accountApiContentRestriction(getRoutePathnameContext())
@@ -146,18 +302,98 @@ async function validateSessionUser(
     session.user.email = user.email
     session.user.role = role
     session.user.roleLabel = user.roleLabel
+    session.user.accountLayer = derivedHierarchy.accountLayer
+    session.user.billingOrigin = derivedHierarchy.billingOrigin
+    session.user.opsScopes = opsScopes
     session.user.status = status
     session.user.permissions = permissions
     session.user.contentRestrictions = contentRestrictions
-    session.user.projectLeader = !isManagementRole(role) && user.projectLeader
+    session.user.projectLeader = !isOwnerRole && user.projectLeader
     session.user.sessionVersion = user.sessionVersion
     session.user.actorId = user.id
-    session.user.workspaceOwnerId = isManagementRole(role) ? user.id : (user.workspaceOwnerId || user.id)
+    session.user.workspaceOwnerId = resolvedWorkspaceOwnerId
     session.user.parentAccountId = user.parentAccountId
     session.user.coinCredits = normalizeAccountCredit(user.coinCredits)
     session.user.pointCredits = await getGenerationWalletPoints(user)
     session.user.id = session.user.workspaceOwnerId
     setAccountActorContext(user.id, session.user.workspaceOwnerId)
+
+    const rawAccessUnlockedAt = (user as unknown as { accessUnlockedAt?: Date | string | null }).accessUnlockedAt
+    const rawAccessExpiresAt = (user as unknown as { accessExpiresAt?: Date | string | null }).accessExpiresAt
+    const accessExpiresAtIso = rawAccessExpiresAt instanceof Date
+        ? (Number.isNaN(rawAccessExpiresAt.getTime()) ? null : rawAccessExpiresAt.toISOString())
+        : (typeof rawAccessExpiresAt === 'string' && rawAccessExpiresAt.trim() ? rawAccessExpiresAt.trim() : null)
+
+    const accessUnlocked = isPersonalAccessUnlocked({
+        role,
+        accountLayer: derivedHierarchy.accountLayer,
+        billingOrigin: derivedHierarchy.billingOrigin,
+        parentAccountId: user.parentAccountId,
+        phoneHash: (user as unknown as { phoneHash?: string | null }).phoneHash,
+        phoneMasked,
+        workspaceMode,
+        membershipTier,
+        accessUnlockedAt: rawAccessUnlockedAt,
+        accessExpiresAt: rawAccessExpiresAt,
+    })
+
+    session.user.workspaceMode = workspaceMode
+    session.user.workspaceSeatLimit = workspaceSeatLimit
+    session.user.teamSeatsFrozen = teamSeatsFrozen
+    session.user.membershipTier = membershipTier
+    session.user.phoneMasked = phoneMasked
+    session.user.inviteCode = inviteCode
+    session.user.accessUnlocked = accessUnlocked
+    session.user.accessExpiresAt = accessExpiresAtIso
+    session.user.accessInviteCode = (user as unknown as { accessInviteCode?: string | null }).accessInviteCode || null
+    session.user.inviteIssuerEnabled = Boolean((user as unknown as { inviteIssuerEnabled?: boolean | null }).inviteIssuerEnabled)
+
+    // Corner Case #2: When a Studio team subscription expires with active subaccounts,
+    // subaccounts keep read-only access (preserving wallets/works) while write calls fail with 403.
+    const requestMethod = (getRouteMethodContext() || 'GET').toUpperCase()
+    const requestPath = (getRoutePathnameContext() || '').toLowerCase()
+    const isReadMethod = requestMethod === 'GET' || requestMethod === 'HEAD' || requestMethod === 'OPTIONS'
+    const isAuthRoute = requestPath.startsWith('/api/auth/')
+    const isAuthOrPaymentRoute =
+        isAuthRoute
+        || requestPath.startsWith('/api/billing')
+        || requestPath.startsWith('/api/payments')
+
+    // Hard server-side enforcement for the ¥980 / invite-code personal access gate:
+    // locked self-serve personal accounts cannot create/mutate/generate anything until unlocked.
+    if (!accessUnlocked && !isReadMethod && !isAuthRoute) {
+        const expMs = rawAccessExpiresAt instanceof Date
+            ? rawAccessExpiresAt.getTime()
+            : (typeof rawAccessExpiresAt === 'string' ? Date.parse(rawAccessExpiresAt) : NaN)
+        const isExpiredTrial = Boolean(rawAccessUnlockedAt)
+            && rawAccessExpiresAt !== null
+            && rawAccessExpiresAt !== undefined
+            && (!Number.isFinite(expMs) || expMs <= Date.now())
+        if (isExpiredTrial) {
+            return buildErrorResponse(
+                'FORBIDDEN',
+                '您的单人试用权限已到期，请联系邀请人延长使用期限或升级会员继续使用。',
+                {
+                    code: 'PERSONAL_ACCESS_EXPIRED',
+                    accessUnlocked: false,
+                    accessExpiresAt: accessExpiresAtIso,
+                },
+            )
+        }
+        return buildErrorResponse(
+            'FORBIDDEN',
+            '请先输入有效邀请码解锁工作台使用权限。',
+            { code: 'PERSONAL_ACCESS_LOCKED', accessUnlocked: false },
+        )
+    }
+
+    if (!isOwnerRole && teamSeatsFrozen && !isReadMethod && !isAuthOrPaymentRoute) {
+        return buildErrorResponse(
+            'FORBIDDEN',
+            '团队版订阅已到期，协作席位已冻结，请联系主账号续费 Studio 团队版恢复写入。',
+            { code: 'TEAM_SUBSCRIPTION_EXPIRED', teamSeatsFrozen: true },
+        )
+    }
 
     // Route-level 作品 isolation: covers every handler that names a 作品 in its
     // path or query, including ones that only call requireUserAuth().
@@ -168,6 +404,13 @@ async function validateSessionUser(
     return null
 }
 
+function timingSafeTokenMatch(actual: string, expected: string): boolean {
+    const a = Buffer.from(actual, 'utf8')
+    const b = Buffer.from(expected, 'utf8')
+    if (a.length !== b.length) return false
+    return crypto.timingSafeEqual(a, b)
+}
+
 async function getInternalTaskSession(): Promise<AuthSession | null> {
     const expectedToken = process.env.INTERNAL_TASK_TOKEN || ''
 
@@ -176,7 +419,7 @@ async function getInternalTaskSession(): Promise<AuthSession | null> {
     const userId = incomingHeaders.get('x-internal-user-id') || ''
     if (!userId) return null
     if (expectedToken) {
-        if (token !== expectedToken) return null
+        if (!timingSafeTokenMatch(token, expectedToken)) return null
     } else if (process.env.NODE_ENV === 'production') {
         return null
     }
@@ -493,7 +736,10 @@ export async function requireUserPermission(
 export async function requireAdminAuth(): Promise<{ session: AuthSession } | NextResponse> {
     const authResult = await requireUserPermission([])
     if (authResult instanceof NextResponse) return authResult
-    if (!isManagementRole(authResult.session.user.role)) {
+    if (
+        !isManagementRole(authResult.session.user.role)
+        && !canAccessTeamWorkspaceManagement(authResult.session.user)
+    ) {
         return forbidden('仅管理账号可以执行此操作。')
     }
     return authResult
@@ -508,7 +754,45 @@ export async function requireSuperAdminAuth(): Promise<{ session: AuthSession } 
     return authResult
 }
 
+/**
+ * Allows pure B2B team_admin OR self-serve personal_user with an active Studio team workspace.
+ */
+export async function requireTeamManagerAuth(): Promise<{ session: AuthSession } | NextResponse> {
+    const authResult = await requireUserPermission(['team_manage'])
+    if (authResult instanceof NextResponse) return authResult
+    if (!canAccessTeamWorkspaceManagement(authResult.session.user)) {
+        return forbidden('仅团队管理员或已开通 Studio 工作室的账号可管理团队成员与邀请码。')
+    }
+    return authResult
+}
+
+/**
+ * Authorizes dedicated operations specialists holding `opsScopes` (e.g. `distribution_ops`).
+ * Strictly separated from `:8080` `super_admin` so platform infra stays pure.
+ */
+export async function requireOpsAuth(scope: OpsScope): Promise<{ session: AuthSession; operatorUserId: string } | NextResponse> {
+    const authResult = await requireUserPermission([])
+    if (authResult instanceof NextResponse) return authResult
+    if (!hasOpsScope(authResult.session.user, scope)) {
+        return forbidden('当前账号缺少对应的运营审核授权，请联系平台管理员开通。')
+    }
+    const operatorUserId = authResult.session.user.actorId || authResult.session.user.id
+    return { session: authResult.session, operatorUserId }
+}
+
+/**
+ * Corner Case CC-14: Operations specialists can never approve, sign, or pay out their own account.
+ */
+export function assertNotSelfOpsTarget(operatorUserId: string, targetUserId: string): NextResponse | null {
+    if (operatorUserId && targetUserId && operatorUserId === targetUserId) {
+        return forbidden('风控限制：运营专员不可审批或操作本人名下的分销与提现记录。')
+    }
+    return null
+}
+
 export const requireOwnerAuth = requireAdminAuth
+
+export { requireTeamWorkspaceMode }
 
 // ============================================================
 // 类型守卫

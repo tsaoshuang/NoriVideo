@@ -11,21 +11,31 @@ const apiDir = path.join(root, 'src', 'app', 'api')
 
 export const API_HANDLER_ALLOWLIST = new Set([
   'src/app/api/auth/[...nextauth]/route.ts',
-  'src/app/api/files/[...path]/route.ts',
+  'src/app/api/admin-auth/[...nextauth]/route.ts',
+  // Alipay async notifications require plain-text 'success' body rather than JSON apiHandler responses.
+  'src/app/api/payments/webhooks/[provider]/route.ts',
 ])
 
 export const PUBLIC_ROUTE_ALLOWLIST = new Set([
   'src/app/api/auth/[...nextauth]/route.ts',
+  'src/app/api/admin-auth/[...nextauth]/route.ts',
+  'src/app/api/auth/captcha/challenge/route.ts',
+  'src/app/api/auth/captcha/verify/route.ts',
   'src/app/api/auth/register/route.ts',
-  'src/app/api/cos/image/route.ts',
-  'src/app/api/files/[...path]/route.ts',
+  'src/app/api/auth/register-personal/route.ts',
+  'src/app/api/auth/sms/send/route.ts',
   'src/app/api/mp/auth/login/route.ts',
   'src/app/api/mp/rankings/[kind]/route.ts',
   'src/app/api/mp/releases/[releaseId]/stats/route.ts',
   'src/app/api/mp/search/route.ts',
   'src/app/api/mp/topics/[slug]/route.ts',
   'src/app/api/mp/works/route.ts',
-  'src/app/api/storage/sign/route.ts',
+  'src/app/api/payments/webhooks/[provider]/route.ts',
+  'src/app/api/referral/context/route.ts',
+  'src/app/api/referral/preview/route.ts',
+  'src/app/api/referral/touch/route.ts',
+  'src/app/api/team/invite-codes/accept/route.ts',
+  'src/app/api/team/invite-codes/preview/route.ts',
 ])
 
 export const SESSION_AUTH_ROUTE_ALLOWLIST = new Set([
@@ -37,6 +47,8 @@ export const SESSION_AUTH_ROUTE_ALLOWLIST = new Set([
 const AUTH_CALL_PATTERNS = [
   /\brequireAdminAuth\s*\(/,
   /\brequireSuperAdminAuth\s*\(/,
+  /\brequireTeamManagerAuth\s*\(/,
+  /\brequireOpsAuth\s*\(/,
   /\brequireUserAuth\s*\(/,
   /\brequireUserPermission\s*\(/,
   /\brequireProjectAuth\s*\(/,

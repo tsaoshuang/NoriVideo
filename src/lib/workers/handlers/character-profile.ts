@@ -218,6 +218,8 @@ async function handleBatchConfirmProfile(job: Job<TaskJobData>) {
     return {
       success: true,
       count: 0,
+      actualQuantity: 0,
+      skippedBilling: true,
       message: '没有待确认的角色',
     }
   }

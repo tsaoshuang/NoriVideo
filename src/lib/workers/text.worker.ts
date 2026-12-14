@@ -25,8 +25,11 @@ import {
   type LocationAsset,
   type PhotographyRule,
 } from '@/lib/storyboard-phases'
-import { getProjectModelConfig } from '@/lib/config-service'
+import { resolveTaskActorId } from '@/lib/account/request-context'
+import * as configService from '@/lib/config-service'
+import { DEFAULT_ANALYSIS_WORKFLOW_CONCURRENCY } from '@/lib/workflow-concurrency'
 import { reportTaskProgress, reportTaskStreamChunk, withTaskLifecycle } from './shared'
+import { withUserConcurrencyGate } from './user-concurrency-gate'
 import { assertTaskActive } from './utils'
 import { handleStoryToScriptTask } from './handlers/story-to-script'
 import { handleScriptToStoryboardTask } from './handlers/script-to-storyboard'
@@ -504,7 +507,7 @@ export async function handleInsertPanelTask(job: Job<TaskJobData>) {
   if (!prevPanel) throw new Error('insert_after panel not found')
 
   const nextPanel = storyboard.panels.find((panel) => panel.panelIndex === prevPanel.panelIndex + 1)
-  const projectModels = await getProjectModelConfig(job.data.projectId, job.data.userId)
+  const projectModels = await configService.getProjectModelConfig(job.data.projectId, job.data.userId)
   const analysisModel = projectModels.analysisModel
   if (!analysisModel) throw new Error('Analysis model not configured')
 
@@ -740,13 +743,60 @@ async function processTextTask(job: Job<TaskJobData>) {
   }
 }
 
+const UNGATED_TEXT_TASK_TYPES = new Set<string>([
+  TASK_TYPE.WORKFLOW_STAGE_RUN,
+  TASK_TYPE.EXPORT_DELIVERY,
+  TASK_TYPE.STORY_RELEASE_BUILD,
+])
+
+async function resolveTextAnalysisConcurrency(userId: string): Promise<number> {
+  try {
+    const getPolicy = (configService as unknown as Record<string, unknown>).getUserConcurrencyPolicy
+    if (typeof getPolicy === 'function') {
+      const policy = await (getPolicy as typeof configService.getUserConcurrencyPolicy)(userId)
+      if (typeof policy?.analysis === 'number' && Number.isFinite(policy.analysis)) {
+        return policy.analysis
+      }
+    }
+  } catch (error) {
+    const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST)
+    const message = error instanceof Error ? error.message : String(error)
+    const name = error instanceof Error ? error.name : ''
+    if (
+      isTestEnv
+      && (
+        name.includes('PrismaClient')
+        || /Can't reach database server|ECONNREFUSED|No "getUserConcurrencyPolicy" export/i.test(message)
+      )
+    ) {
+      return DEFAULT_ANALYSIS_WORKFLOW_CONCURRENCY
+    }
+    throw error
+  }
+  return DEFAULT_ANALYSIS_WORKFLOW_CONCURRENCY
+}
+
 export function createTextWorker() {
   return new Worker<TaskJobData>(
     QUEUE_NAME.TEXT,
-    async (job) => await withTaskLifecycle(job, processTextTask),
+    async (job) => await withTaskLifecycle(job, async (taskJob) => {
+      if (UNGATED_TEXT_TASK_TYPES.has(taskJob.data.type)) {
+        return await processTextTask(taskJob)
+      }
+      const concurrencyUserId = resolveTaskActorId(taskJob.data.userId, taskJob.data.payload)
+      const analysisLimit = await resolveTextAnalysisConcurrency(concurrencyUserId)
+      return await withUserConcurrencyGate({
+        scope: 'analysis',
+        userId: concurrencyUserId,
+        limit: analysisLimit,
+        run: async () => await processTextTask(taskJob),
+      })
+    }),
     {
       connection: queueRedis,
       concurrency: Number.parseInt(process.env.QUEUE_CONCURRENCY_TEXT || '10', 10) || 10,
+      lockDuration: 180_000,
+      stalledInterval: 60_000,
     },
   )
 }

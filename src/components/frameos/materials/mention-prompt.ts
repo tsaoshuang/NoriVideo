@@ -190,10 +190,16 @@ function escapeRegExp(value: string): string {
 
 export interface MentionPromptHighlightOptions {
   /** Lower-cased names already bound as generation references. */
-  boundNames: ReadonlySet<string>
+  boundNames?: ReadonlySet<string>
   /** Also mark @tokens that match no asset, so they can be fixed before submit. */
   flagUnknown?: boolean
+  /** Highlight every @asset mention token (known names + fallback @tokens) in uniform asset styling. */
+  highlightAllMentions?: boolean
+  /** Extra known asset names or aliases (e.g., shot.referencedAssetNames) matched longest-first. */
+  extraNames?: readonly string[]
 }
+
+const FALLBACK_MENTION_STOP = /[、！？,.!?;:（）()【】\[\]「」『』“”""''《》|｜]/u
 
 function splitPromptMentionPartsWithState(
   value: string,
@@ -202,17 +208,30 @@ function splitPromptMentionPartsWithState(
 ): MentionPromptPart[] {
   const parts: MentionPromptPart[] = []
   let cursor = 0
-  for (const match of scanPromptMentions(value, assets.map((asset) => asset.name))) {
-    if (match.name === null && !options.flagUnknown) continue
+  const allNames = [
+    ...assets.map((asset) => asset.name),
+    ...(options.extraNames || []),
+  ]
+  for (const match of scanPromptMentions(value, allNames)) {
+    if (match.name === null && !options.flagUnknown && !options.highlightAllMentions) continue
+    let end = match.end
+    if (match.name === null && options.highlightAllMentions) {
+      let bodyEnd = match.start + 1
+      while (bodyEnd < end && !FALLBACK_MENTION_STOP.test(value[bodyEnd])) bodyEnd += 1
+      end = bodyEnd
+      if (end <= match.start + 1) continue
+    }
     if (match.start > cursor) parts.push({ text: value.slice(cursor, match.start), mention: false })
-    const state: MentionPromptPartState = match.name === null
-      ? 'unknown'
-      : options.boundNames.has(match.name.toLocaleLowerCase()) ? 'bound' : 'unbound'
-    parts.push({ text: value.slice(match.start, match.end), mention: true, state })
-    cursor = match.end
+    const state: MentionPromptPartState | undefined = options.boundNames
+      ? (match.name === null
+          ? 'unknown'
+          : options.boundNames.has(match.name.toLocaleLowerCase()) ? 'bound' : 'unbound')
+      : undefined
+    parts.push({ text: value.slice(match.start, end), mention: true, ...(state ? { state } : {}) })
+    cursor = end
   }
   if (cursor < value.length) parts.push({ text: value.slice(cursor), mention: false })
-  return parts
+  return parts.length > 0 ? parts : [{ text: value, mention: false }]
 }
 
 /** Splits the prompt without changing its text so bound @asset names can be styled. */

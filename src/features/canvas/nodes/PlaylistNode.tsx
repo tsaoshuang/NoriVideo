@@ -110,9 +110,6 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   const pendingSeekMsRef = useRef<number | null>(null)
   const transitioningClipRef = useRef<string | null>(null)
   const items = useMemo(() => normalizeCanvasPlaylistItems(data.playlistItems), [data.playlistItems])
-  const playlistFingerprint = useMemo(() => canvasPlaylistFingerprint(items), [items])
-  const playlistFingerprintRef = useRef(playlistFingerprint)
-  playlistFingerprintRef.current = playlistFingerprint
   const [renaming, setRenaming] = useState(false)
   const [title, setTitle] = useState(data.title || '播放列表')
   const [pickerOpen, setPickerOpen] = useState(false)
@@ -143,6 +140,9 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
       sourceOutMs: item.sourceOutMs || source?.durationMs || item.durationMs || null,
     }
   }), [items, sourceById])
+  const playlistFingerprint = useMemo(() => canvasPlaylistFingerprint(resolvedItems), [resolvedItems])
+  const playlistFingerprintRef = useRef(playlistFingerprint)
+  playlistFingerprintRef.current = playlistFingerprint
   const usedNodeIds = useMemo(() => new Set(items.map((item) => item.sourceNodeId).filter(Boolean)), [items])
   const availableSources = canvasSources.filter((source) => source.id !== id && !usedNodeIds.has(source.id))
   const requestedActiveIndex = resolvedItems.findIndex((item) => item.id === activeItemId)
@@ -183,13 +183,14 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     && Boolean(render.outputUrl)
     && review.status !== 'pending_review'
 
-  const commitItems = useCallback((next: CanvasPlaylistItem[], label = '编辑播放列表') => {
-    setRender(DEFAULT_RENDER)
+  const commitItems = useCallback((next: CanvasPlaylistItem[], label = '编辑播放列表', preserveRender = false) => {
+    if (editor.readOnly) return
+    if (!preserveRender) setRender(DEFAULT_RENDER)
     editor.updateNodeData(id, { playlistItems: next }, label)
   }, [editor, id])
 
-  const updateItem = useCallback((itemId: string, patch: Partial<CanvasPlaylistItem>, label = '调整播放列表剪辑') => {
-    commitItems(items.map((item) => item.id === itemId ? { ...item, ...patch } : item), label)
+  const updateItem = useCallback((itemId: string, patch: Partial<CanvasPlaylistItem>, label = '调整播放列表剪辑', preserveRender = false) => {
+    commitItems(items.map((item) => item.id === itemId ? { ...item, ...patch } : item), label, preserveRender)
   }, [commitItems, items])
 
   const refreshReview = useCallback(async () => {
@@ -245,6 +246,10 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   }, [activeItem?.id])
 
   const saveTitle = () => {
+    if (editor.readOnly) {
+      setRenaming(false)
+      return
+    }
     const next = title.trim() || '播放列表'
     setTitle(next)
     setRenaming(false)
@@ -252,6 +257,7 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   }
 
   const addSource = (source: CanvasPlaylistVideoSource) => {
+    if (editor.readOnly) return
     const nextItem = sourceItem(source)
     commitItems([...items, nextItem], '添加播放列表视频')
     setActiveItemId(nextItem.id)
@@ -262,13 +268,16 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   }
 
   const rememberDuration = (itemId: string, durationSeconds: number) => {
+    if (editor.readOnly) return
     const durationMs = finiteDurationMs(durationSeconds * 1_000)
     const current = items.find((item) => item.id === itemId)
     if (!durationMs || !current || current.durationMs === durationMs) return
+    const isMetadataBackfill = current.durationMs == null
+      && (current.sourceOutMs == null || current.sourceOutMs <= durationMs)
     updateItem(itemId, {
       durationMs,
       sourceOutMs: !current.sourceOutMs || current.sourceOutMs > durationMs ? durationMs : current.sourceOutMs,
-    }, '读取视频时长')
+    }, '读取视频时长', isMetadataBackfill)
   }
 
   const reorderItems = (from: number, to: number) => {
@@ -401,8 +410,39 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     setError(null)
   }
 
+  const trimAtPlayhead = (edge: 'in' | 'out') => {
+    if (editor.readOnly || !activeItem || !activeClip || !activePosition || !canCutActive) return
+    videoRef.current?.pause()
+    continuePlaybackRef.current = false
+    setPlaying(false)
+    const itemIndex = items.findIndex((item) => item.id === activeItem.id)
+    if (itemIndex < 0) return
+    const sourceFrom = activeClip.trim?.from || 0
+    const sourceTo = activeClip.trim?.to || sourceFrom + activeClip.durationInFrames
+    const sourceSplit = sourceFrom + splitOffset
+    const original = items[itemIndex]
+    const updated: CanvasPlaylistItem = edge === 'in'
+      ? {
+          ...original,
+          sourceInMs: canvasPlaylistFrameToMs(sourceSplit),
+          sourceOutMs: canvasPlaylistFrameToMs(sourceTo),
+        }
+      : {
+          ...original,
+          sourceInMs: canvasPlaylistFrameToMs(sourceFrom),
+          sourceOutMs: canvasPlaylistFrameToMs(sourceSplit),
+        }
+    const next = [...items]
+    next.splice(itemIndex, 1, updated)
+    commitItems(next, edge === 'in' ? '设置片段入点' : '设置片段出点')
+    setCurrentClipMs(edge === 'in'
+      ? updated.sourceInMs || 0
+      : Math.max(updated.sourceInMs || 0, (updated.sourceOutMs || 0) - canvasPlaylistFrameToMs(1)))
+    setError(null)
+  }
+
   const removeActive = () => {
-    if (!activeItem) return
+    if (editor.readOnly || !activeItem) return
     const nextItems = items.filter((item) => item.id !== activeItem.id)
     const nextActive = nextItems[Math.min(activeIndex, Math.max(0, nextItems.length - 1))] || null
     commitItems(nextItems, '移除播放列表视频')
@@ -413,6 +453,7 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
   }
 
   const addDroppedMaterial = (rawMaterial: string) => {
+    if (editor.readOnly) return
     try {
       const material = JSON.parse(rawMaterial) as { id?: string; type?: string; title?: string; url?: string; thumbnailUrl?: string; metadata?: Record<string, unknown> }
       if (material.type !== 'video' || !material.url) throw new Error('not video')
@@ -493,6 +534,42 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
     const target = event.target as HTMLElement
     if (target.matches('input, textarea, select, [contenteditable="true"]')) return
     const mod = event.metaKey || event.ctrlKey
+    if (event.code === 'Space') {
+      event.preventDefault()
+      event.stopPropagation()
+      togglePlayback()
+      return
+    }
+    if (!mod && !event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+      event.preventDefault()
+      event.stopPropagation()
+      const delta = (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? CANVAS_PLAYLIST_FPS : 1)
+      seekTimeline(currentFrame + delta)
+      return
+    }
+    if (!mod && !event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      event.preventDefault()
+      event.stopPropagation()
+      const nextIndex = clamp(activeIndex + (event.key === 'ArrowUp' ? -1 : 1), 0, Math.max(0, resolvedItems.length - 1))
+      if (nextIndex !== activeIndex) {
+        const nextClip = timelineProject.timeline[nextIndex]
+        selectAndSeek(nextIndex, nextClip?.trim?.from, playing)
+      }
+      return
+    }
+    if (!mod && !event.altKey && (event.key === 'Home' || event.key === 'End')) {
+      event.preventDefault()
+      event.stopPropagation()
+      seekTimeline(event.key === 'Home' ? 0 : totalFrames)
+      return
+    }
+    if (!mod && !event.altKey && event.key.toLowerCase() === 'm') {
+      event.preventDefault()
+      event.stopPropagation()
+      if (videoRef.current) videoRef.current.muted = !videoRef.current.muted
+      return
+    }
+    if (editor.readOnly) return
     if (mod && event.key.toLowerCase() === 'z') {
       event.preventDefault()
       event.stopPropagation()
@@ -506,16 +583,16 @@ function PlaylistNodeImpl({ id, data, selected }: NodeProps<CanvasFlowNode>) {
       void editor.saveCanvas()
       return
     }
-    if (event.code === 'Space') {
-      event.preventDefault()
-      event.stopPropagation()
-      togglePlayback()
-      return
-    }
     if (!mod && !event.altKey && event.key.toLowerCase() === 'c') {
       event.preventDefault()
       event.stopPropagation()
       splitAtPlayhead()
+      return
+    }
+    if (!mod && !event.altKey && (event.key.toLowerCase() === 'i' || event.key.toLowerCase() === 'o')) {
+      event.preventDefault()
+      event.stopPropagation()
+      trimAtPlayhead(event.key.toLowerCase() === 'i' ? 'in' : 'out')
       return
     }
     if (event.key === 'Delete' || event.key === 'Backspace') {

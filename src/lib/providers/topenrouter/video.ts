@@ -1,6 +1,11 @@
 import { getProviderConfig } from '@/lib/api-config'
 import type { GenerateResult } from '@/lib/generators/base'
 import {
+  normalizeReferenceImagesForGeneration,
+  normalizeToOriginalMediaUrl,
+  normalizeToPublicImageUrlForGeneration,
+} from '@/lib/media/outbound-image'
+import {
   normalizeSeedanceImageReference,
   normalizeSeedanceImageReferences,
   normalizeSeedanceMediaReference,
@@ -10,10 +15,11 @@ import {
   isTopenrouterAssetUri,
   resolveTopenrouterImageToAssetUri,
 } from './assets'
-import { getTopenrouterModelDefinition } from './catalog'
+import { getTopenrouterModelDefinition, type TopenrouterModelDefinition } from './catalog'
 import { TopenrouterHttpError, asRecord, readFiniteNumber, readString, requestTopenrouter } from './client'
 import { formatTopenrouterExternalId } from './external-id'
 import type { TopenrouterGenerateRequestOptions } from './types'
+import { resolveWanPromptExtend } from '@/lib/video/wan-prompt-extend'
 
 export interface TopenrouterVideoGenerateParams {
   userId: string
@@ -28,11 +34,28 @@ type ContentItem =
   | { type: 'video_url'; video_url: { url: string }; role: 'reference_video' }
   | { type: 'audio_url'; audio_url: { url: string }; role: 'reference_audio' }
 
+type WanMediaType =
+  | 'first_frame'
+  | 'last_frame'
+  | 'reference_image'
+  | 'reference_video'
+  | 'reference_audio'
+  | 'file'
+  | 'link'
+
+type WanMediaItem = {
+  type: WanMediaType
+  url: string
+}
+
 type SeedanceOmniReferenceTaskType = 'auto' | 'reference' | 'edit' | 'extend'
 
 const SEEDANCE_25_TASK_TYPES = new Set<SeedanceOmniReferenceTaskType>(['auto', 'reference', 'edit', 'extend'])
 
 const ASSET_REGISTRATION_CONCURRENCY = 3
+
+const TOPENROUTER_SEEDANCE_CREATE_PATH = '/api/v3/contents/generations/tasks'
+const TOPENROUTER_WAN3_CREATE_PATH = '/api/v1/services/aigc/video-generation/video-synthesis'
 
 function stringArray(value: unknown): string[] {
   return Array.isArray(value) ? value.map(readString).filter(Boolean) : []
@@ -47,6 +70,14 @@ async function normalizeMediaReference(value: string, modelKey: string, kind: 'V
     }
     throw error
   }
+}
+
+async function normalizeWanMediaUrl(value: string, kind: 'VIDEO' | 'AUDIO' | 'FILE'): Promise<string> {
+  const normalized = await normalizeToOriginalMediaUrl(value)
+  if (!/^(?:https?:\/\/|data:)/i.test(normalized)) {
+    throw new Error(`TOPENROUTER_${kind}_URL_PUBLIC_REQUIRED`)
+  }
+  return normalized
 }
 
 async function mapWithConcurrency<T, R>(
@@ -86,6 +117,15 @@ function pickAllowed(value: string, allowed: readonly string[], code: string): s
   return candidate
 }
 
+function pickAllowedCaseInsensitive(value: string, allowed: readonly string[], code: string): string | undefined {
+  const normalized = value.trim()
+  if (!normalized) return undefined
+  const lower = normalized.toLowerCase()
+  const matched = allowed.find((item) => item.toLowerCase() === lower)
+  if (!matched) throw new Error(`${code}: ${normalized}`)
+  return matched
+}
+
 function normalizeDuration(
   value: unknown,
   range: readonly [number, number],
@@ -103,10 +143,143 @@ function normalizeDuration(
   return parsed
 }
 
+async function buildTopenrouterWan3VideoRequest(
+  params: TopenrouterVideoGenerateParams,
+  model: TopenrouterModelDefinition,
+): Promise<{ model: TopenrouterModelDefinition; body: Record<string, unknown> }> {
+  const prompt = readString(params.prompt) || readString(params.options.prompt)
+  const firstFrame = readString(params.imageUrl)
+  const lastFrame = readString(params.options.lastFrameImageUrl)
+  if (lastFrame && !model.supportsFirstLastFrame) {
+    throw new Error(`TOPENROUTER_VIDEO_LAST_FRAME_UNSUPPORTED: ${model.modelId}`)
+  }
+  if (lastFrame && !firstFrame) throw new Error('TOPENROUTER_VIDEO_FIRST_FRAME_REQUIRED')
+
+  const referenceImageUrls = stringArray(params.options.referenceImages)
+  if (referenceImageUrls.length > model.maxReferenceImages) {
+    throw new Error(`TOPENROUTER_VIDEO_REFERENCE_IMAGES_LIMIT: ${referenceImageUrls.length}`)
+  }
+  const referenceVideoUrls = stringArray(params.options.videos)
+  if (referenceVideoUrls.length > model.maxReferenceVideos) {
+    throw new Error(`TOPENROUTER_VIDEO_REFERENCE_VIDEOS_LIMIT: ${referenceVideoUrls.length}`)
+  }
+  const referenceAudioUrls = stringArray(params.options.audios)
+  if (referenceAudioUrls.length > model.maxReferenceAudios) {
+    throw new Error(`TOPENROUTER_VIDEO_REFERENCE_AUDIOS_LIMIT: ${referenceAudioUrls.length}`)
+  }
+  const fileUrls = stringArray(params.options.files)
+  const linkUrls = stringArray(params.options.links)
+
+  const hasFirstLastFrame = Boolean(firstFrame || lastFrame)
+  const hasReferenceMedia = referenceImageUrls.length > 0
+    || referenceVideoUrls.length > 0
+    || referenceAudioUrls.length > 0
+    || fileUrls.length > 0
+    || linkUrls.length > 0
+  if (hasFirstLastFrame && hasReferenceMedia) {
+    throw new Error('TOPENROUTER_WAN_MEDIA_MODE_CONFLICT: first_frame/last_frame cannot be combined with reference media')
+  }
+  if (!prompt && !hasFirstLastFrame && !hasReferenceMedia) {
+    throw new Error('TOPENROUTER_VIDEO_CONTENT_REQUIRED')
+  }
+
+  const audio = typeof params.options.generateAudio === 'boolean'
+    ? params.options.generateAudio
+    : typeof params.options.audio === 'boolean'
+      ? params.options.audio
+      : true
+
+  const resolution = readString(params.options.resolution)
+  const resolvedResolution = resolution
+    ? pickAllowedCaseInsensitive(resolution, model.resolutions, 'TOPENROUTER_VIDEO_RESOLUTION_UNSUPPORTED')
+    : '720P'
+  const ratio = pickAllowed(
+    readString(params.options.aspectRatio) || readString(params.options.ratio),
+    model.ratios,
+    'TOPENROUTER_VIDEO_RATIO_UNSUPPORTED',
+  )
+  const duration = normalizeDuration(params.options.duration, model.durationRange, true)
+  const seed = readFiniteNumber(params.options.seed)
+  const promptExtend = resolveWanPromptExtend({
+    modelKey: model.modelId,
+    sources: [params.options],
+    supported: model.protocol === 'wan3',
+  })
+  const watermark = typeof params.options.watermark === 'boolean'
+    ? params.options.watermark
+    : undefined
+
+  const media: WanMediaItem[] = []
+  if (firstFrame) {
+    media.push({
+      type: 'first_frame',
+      url: await normalizeToPublicImageUrlForGeneration(firstFrame),
+    })
+  }
+  if (lastFrame) {
+    media.push({
+      type: 'last_frame',
+      url: await normalizeToPublicImageUrlForGeneration(lastFrame),
+    })
+  }
+  if (referenceImageUrls.length > 0) {
+    const normalizedImages = await normalizeReferenceImagesForGeneration(
+      referenceImageUrls,
+      {
+        context: { provider: params.options.provider, modelId: model.modelId },
+        onIssue: (issue) => {
+          throw new Error(`TOPENROUTER_VIDEO_REFERENCE_IMAGE_INVALID[${issue.index + 1}]: ${issue.message}`)
+        },
+      },
+    )
+    for (const url of normalizedImages) {
+      media.push({ type: 'reference_image', url })
+    }
+  }
+  for (const url of referenceVideoUrls) {
+    media.push({ type: 'reference_video', url: await normalizeWanMediaUrl(url, 'VIDEO') })
+  }
+  for (const url of referenceAudioUrls) {
+    media.push({ type: 'reference_audio', url: await normalizeWanMediaUrl(url, 'AUDIO') })
+  }
+  for (const url of fileUrls) {
+    media.push({ type: 'file', url: await normalizeWanMediaUrl(url, 'FILE') })
+  }
+  for (const url of linkUrls) {
+    media.push({ type: 'link', url })
+  }
+
+  const input: Record<string, unknown> = {
+    ...(prompt ? { prompt } : {}),
+    ...(media.length > 0 ? { media } : {}),
+  }
+  const parameters: Record<string, unknown> = {
+    ...(resolvedResolution ? { resolution: resolvedResolution } : {}),
+    ...(ratio ? { ratio } : {}),
+    ...(typeof duration === 'number' ? { duration } : {}),
+    audio,
+    ...(seed !== undefined && Number.isInteger(seed) ? { seed } : {}),
+    ...(typeof promptExtend === 'boolean' ? { prompt_extend: promptExtend } : {}),
+    ...(typeof watermark === 'boolean' ? { watermark } : {}),
+  }
+
+  return {
+    model,
+    body: {
+      model: model.modelId,
+      input,
+      ...(Object.keys(parameters).length > 0 ? { parameters } : {}),
+    },
+  }
+}
+
 export async function buildTopenrouterVideoRequest(
   params: TopenrouterVideoGenerateParams,
-): Promise<{ model: ReturnType<typeof getTopenrouterModelDefinition>; body: Record<string, unknown> }> {
+): Promise<{ model: TopenrouterModelDefinition; body: Record<string, unknown> }> {
   const model = getTopenrouterModelDefinition(params.options.modelId)
+  if (model.protocol === 'wan3') {
+    return await buildTopenrouterWan3VideoRequest(params, model)
+  }
 
   const prompt = readString(params.prompt) || readString(params.options.prompt)
   const firstFrame = readString(params.imageUrl)
@@ -273,6 +446,30 @@ async function applyTopenrouterFacePassAssets(input: {
 export async function generateTopenrouterVideo(params: TopenrouterVideoGenerateParams): Promise<GenerateResult> {
   const { model, body } = await buildTopenrouterVideoRequest(params)
   const config = await getProviderConfig(params.userId, params.options.provider)
+
+  if (model.protocol === 'wan3') {
+    const payload = await requestTopenrouter({
+      apiKey: config.apiKey,
+      baseUrl: config.baseUrl,
+      path: TOPENROUTER_WAN3_CREATE_PATH,
+      method: 'POST',
+      body,
+    })
+    const output = asRecord(asRecord(payload)?.output)
+    const taskId = readString(output?.task_id)
+    if (!taskId) throw new Error('TOPENROUTER_VIDEO_TASK_ID_MISSING')
+    return {
+      success: true,
+      async: true,
+      requestId: taskId,
+      externalId: formatTopenrouterExternalId({
+        providerId: params.options.provider,
+        modelId: model.modelId,
+        taskId,
+      }),
+    }
+  }
+
   const skipAssetFacePass = params.options.skipAssetFacePass === true
   const rawContent = body.content as ContentItem[]
 
@@ -293,7 +490,7 @@ export async function generateTopenrouterVideo(params: TopenrouterVideoGenerateP
     payload = await requestTopenrouter({
       apiKey: config.apiKey,
       baseUrl: config.baseUrl,
-      path: '/api/v3/contents/generations/tasks',
+      path: TOPENROUTER_SEEDANCE_CREATE_PATH,
       method: 'POST',
       body: effectiveBody,
     })
@@ -309,7 +506,7 @@ export async function generateTopenrouterVideo(params: TopenrouterVideoGenerateP
       payload = await requestTopenrouter({
         apiKey: config.apiKey,
         baseUrl: config.baseUrl,
-        path: '/api/v3/contents/generations/tasks',
+        path: TOPENROUTER_SEEDANCE_CREATE_PATH,
         method: 'POST',
         body: { ...body, content: refreshed.content },
       })

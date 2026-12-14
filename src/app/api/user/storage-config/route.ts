@@ -1,9 +1,11 @@
 import fs from 'node:fs/promises'
+import net from 'node:net'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
-import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
+import { isErrorResponse, requireSuperAdminAuth } from '@/lib/api-auth'
+import { assertSafeExternalUrl, safeFetch } from '@/lib/security/safe-fetch'
 import { deleteObject, getObjectBuffer, getSignedObjectUrl, resetStorageProvider, uploadObject } from '@/lib/storage'
 
 const ENV_FILE = path.join(process.cwd(), '.env.local')
@@ -106,9 +108,23 @@ function assertStorageConfigAccessAllowed() {
   throw new ApiError('NOT_FOUND')
 }
 
+async function assertValidTosEndpoint(rawUrl: string, fieldName: string): Promise<string> {
+  let parsed: URL
+  try {
+    parsed = await assertSafeExternalUrl(rawUrl)
+  } catch {
+    throw new ApiError('INVALID_PARAMS', { message: `${fieldName} 必须为合法的公网 HTTPS 对象存储地址` })
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (parsed.protocol !== 'https:' || net.isIP(host)) {
+    throw new ApiError('INVALID_PARAMS', { message: `${fieldName} 仅允许使用 HTTPS 公网域名` })
+  }
+  return parsed.origin
+}
+
 export const GET = apiHandler(async () => {
   assertStorageConfigAccessAllowed()
-  const authResult = await requireUserAuth()
+  const authResult = await requireSuperAdminAuth()
   if (isErrorResponse(authResult)) return authResult
   const state = await readEnvState()
   return NextResponse.json({ success: true, config: toResponseConfig(state.values) })
@@ -116,16 +132,22 @@ export const GET = apiHandler(async () => {
 
 export const PUT = apiHandler(async (request: NextRequest) => {
   assertStorageConfigAccessAllowed()
-  const authResult = await requireUserAuth()
+  const authResult = await requireSuperAdminAuth()
   if (isErrorResponse(authResult)) return authResult
   const body = await request.json().catch(() => null) as Record<string, unknown> | null
   if (!body) throw new ApiError('INVALID_PARAMS', { message: '配置格式无效' })
 
   const state = await readEnvState()
-  const endpoint = readString(body.endpoint) || DEFAULT_TOS_ENDPOINT
-  const publicEndpoint = readString(body.publicEndpoint) || endpoint
+  const endpoint = await assertValidTosEndpoint(readString(body.endpoint) || DEFAULT_TOS_ENDPOINT, 'TOS Endpoint')
+  const publicEndpoint = await assertValidTosEndpoint(readString(body.publicEndpoint) || endpoint, 'TOS Public Endpoint')
   const bucket = readString(body.bucket) || DEFAULT_TOS_BUCKET
   const region = readString(body.region) || DEFAULT_TOS_REGION
+  if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket)) {
+    throw new ApiError('INVALID_PARAMS', { message: 'TOS Bucket 名称格式无效（仅允许小写字母、数字和连字符，长度 3-63）。' })
+  }
+  if (!/^[a-z0-9-]{2,64}$/.test(region)) {
+    throw new ApiError('INVALID_PARAMS', { message: 'TOS Region 格式无效。' })
+  }
   const accessKey = readString(body.accessKey)
   const secretKey = readString(body.secretKey)
 
@@ -155,7 +177,7 @@ export const PUT = apiHandler(async (request: NextRequest) => {
 
 export const POST = apiHandler(async () => {
   assertStorageConfigAccessAllowed()
-  const authResult = await requireUserAuth()
+  const authResult = await requireSuperAdminAuth()
   if (isErrorResponse(authResult)) return authResult
   resetStorageProvider()
 
@@ -168,7 +190,7 @@ export const POST = apiHandler(async () => {
     const signedUrl = await getSignedObjectUrl(key, 300)
     const [buffer, response] = await Promise.all([
       getObjectBuffer(key),
-      fetch(signedUrl),
+      safeFetch(signedUrl),
     ])
     const text = response.ok ? await response.text() : ''
     if (!response.ok || buffer.toString() !== content || text !== content) {

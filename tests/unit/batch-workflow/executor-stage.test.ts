@@ -23,9 +23,19 @@ vi.mock('@/lib/batch-workflow/service', async (importOriginal) => {
   return { ...actual, resolveWorkflowSkill: serviceMock.resolveWorkflowSkill }
 })
 vi.mock('@/lib/model-gateway/llm', () => llmMock)
+vi.mock('@/lib/billing/service', () => ({
+  withTextBilling: async (_u: string, _m: string, _in: number, _out: number, _r: unknown, fn: () => Promise<unknown>) => await fn(),
+}))
 vi.mock('@/lib/task/submitter', () => submitMock)
 vi.mock('@/lib/volcengine/video-understanding', () => videoMock)
 vi.mock('@/lib/providers/openlux/video-understanding', () => geminiVideoMock)
+vi.mock('@/lib/storage', () => ({
+  downloadObjectToFile: vi.fn(async () => {
+    throw Object.assign(new Error('ENOENT: mocked storage object absent'), { code: 'ENOENT' })
+  }),
+  extractStorageKey: (input: string | null | undefined) => input || null,
+  getObjectBuffer: vi.fn(async () => null),
+}))
 vi.mock('@/lib/platform-services/config', () => ({ getPlatformServiceConfigResponse: () => ({ models: [], defaults: {} }) }))
 vi.mock('@/lib/platform-services/model-selection', () => ({
   resolveModelKeyForViewer: (_c: unknown, key: string) => ({ allowed: true, modelKey: key, runtimeModelKey: key }),
@@ -91,7 +101,7 @@ beforeEach(() => {
   prismaMock.task.findUnique.mockImplementation(async ({ where }: any) => db.tasks.find((task) => task.id === where.id) ?? null)
   prismaMock.task.findMany.mockImplementation(async () => db.tasks)
   prismaMock.user.findMany.mockResolvedValue([])
-  prismaMock.frameosMaterial.findFirst.mockResolvedValue(null)
+  prismaMock.frameosMaterial.findFirst.mockResolvedValue({ id: 'mat-1', storageKey: 'video.mp4' })
   prismaMock.frameosMaterial.findMany.mockResolvedValue([])
   prismaMock.frameosToolboxAsset.findMany.mockResolvedValue([])
   serviceMock.resolveWorkflowSkill.mockImplementation(async ({ stage }: any) => skill(stage))
@@ -198,7 +208,7 @@ describe('workflow QC correction and model failures', () => {
     expect(correctionPrompt).toContain('requiredKeywords')
     expect(result.outcome).toBe('waiting_review')
     expect(db.items[0].stageOutputs.script_rewrite.qc).toMatchObject({ status: 'passed', retryCount: 1 })
-    expect(db.items[0].stageStates.script_rewrite).toMatchObject({ qcStatus: 'passed', attempt: 2, skillVersion: 3, modelKey: 'model-1' })
+    expect(db.items[0].stageStates.script_rewrite).toMatchObject({ qcStatus: 'passed', attempt: 2, skillVersion: 3, modelKey: 'nori::nori-deepseek' })
   })
 
   it('keeps the prior approved artifact and uses the worker QC failure sentinel after two failures', async () => {
@@ -209,9 +219,19 @@ describe('workflow QC correction and model failures', () => {
     const result = await runWorker()
     expect(llmMock.runModelGatewayTextCompletion).toHaveBeenCalledTimes(2)
     expect(result.outcome).toBe('failed')
-    expect(result.item.errorMessage).toBe('质量检查失败')
+    expect(result.item.errorMessage).toContain('包含禁用关键词「wrong」')
     expect(db.items[0].stageOutputs.script_rewrite).toEqual(previous)
-    expect(db.items[0].stageStates.script_rewrite).toMatchObject({ qcStatus: 'failed', attempt: 2, skillVersion: 3 })
+    expect(db.items[0].stageStates.script_rewrite).toMatchObject({
+      qcStatus: 'failed',
+      attempt: 2,
+      skillVersion: 3,
+      qcReport: {
+        status: 'failed',
+        retryCount: 1,
+        violations: [expect.objectContaining({ rule: 'forbiddenKeywords', path: 'scenes' })],
+      },
+    })
+    expect(result.item.stageStates.script_rewrite.qcReport?.violations).toHaveLength(1)
   })
 
   it('uses edited S1 text and preserves sourceBeatId during worker normalization', async () => {
@@ -231,7 +251,7 @@ describe('workflow QC correction and model failures', () => {
     llmMock.runModelGatewayTextCompletion.mockResolvedValue({ content: '{"scenes":[{"sceneIndex":1,"location":"店"}]}' })
     const result = await runWorker()
     expect(result.outcome).toBe('failed')
-    expect(result.item.errorMessage).toBe('质量检查失败')
+    expect(result.item.errorMessage).toContain('缺少 beat')
     expect(llmMock.runModelGatewayTextCompletion).toHaveBeenCalledTimes(2)
     expect(db.items[0].stageOutputs.script_rewrite).toBeUndefined()
   })
@@ -444,18 +464,326 @@ describe('step revision guard and stageState traceability fields', () => {
     expect(db.items[0].executionKey).not.toBe('exec')
   })
 
-  it('keeps qcStatus, attempt and modelKey when mapping a row, and adds no keys for legacy rows', async () => {
+  it('keeps qcStatus, qcReport, attempt and modelKey when mapping a row, and adds no keys for legacy rows', async () => {
     const { mapBatchItemRow } = await import('@/lib/batch-workflow/service')
+    const sampleReport = {
+      status: 'failed' as const,
+      violations: [{ rule: 'maxChars', message: '资产「许暖」的生图提示词长度 950 超过上限 900。', path: 'items[0].imagePrompt' }],
+      retryCount: 1,
+      checkedAt: '2026-11-29T00:00:00.000Z',
+    }
     const traced = mapBatchItemRow(itemRow(0, {
-      stageStates: { script_rewrite: { status: 'waiting_review', skillSlug: 's', qcStatus: 'failed', attempt: 2, modelKey: 'model-1' } },
+      stageStates: { script_rewrite: { status: 'waiting_review', skillSlug: 's', qcStatus: 'failed', qcReport: sampleReport, attempt: 2, modelKey: 'model-1' } },
     }) as any)
-    expect(traced.stageStates.script_rewrite).toMatchObject({ qcStatus: 'failed', attempt: 2, modelKey: 'model-1' })
+    expect(traced.stageStates.script_rewrite).toMatchObject({ qcStatus: 'failed', qcReport: sampleReport, attempt: 2, modelKey: 'model-1' })
 
     const legacy = mapBatchItemRow(itemRow(0, {
-      stageStates: { script_rewrite: { status: 'completed', skillSlug: 's', qcStatus: 'bogus', attempt: 'x' } },
+      stageStates: { script_rewrite: { status: 'completed', skillSlug: 's', qcStatus: 'bogus', qcReport: { status: 'bogus' }, attempt: 'x' } },
     }) as any)
     expect(legacy.stageStates.script_rewrite).not.toHaveProperty('qcStatus')
+    expect(legacy.stageStates.script_rewrite).not.toHaveProperty('qcReport')
     expect(legacy.stageStates.script_rewrite).not.toHaveProperty('attempt')
     expect(legacy.stageStates.script_rewrite).not.toHaveProperty('modelKey')
+    expect(legacy.stageStates.script_rewrite).not.toHaveProperty('executionKey')
+  })
+})
+
+describe('cross-stage executionKey isolation and orphaned running recovery', () => {
+  it('preserves S2 executionKey and taskIds when concurrent S3 asset images finish during sync and commits S2 output', async () => {
+    db.items = [itemRow(0, {
+      currentStage: 'script_rewrite',
+      status: 'waiting_review',
+      stageStates: {
+        ...Object.fromEntries(WORKFLOW_STAGES.map((s) => [s, { status: 'pending', skillSlug: '' }])),
+        script_analysis: { status: 'approved', skillSlug: 's1' },
+        script_rewrite: { status: 'waiting_review', skillSlug: 's2' },
+        asset_extraction: { status: 'waiting_review', skillSlug: 's3', taskIds: ['img-task-1'] },
+      },
+      stageOutputs: {
+        script_analysis: { fullScriptText: '山药棒原稿', beats: [] },
+        script_rewrite: { scenes: [scene('old-51-scenes')] },
+        asset_extraction: {
+          styleBible: '写实', colorPalette: '暖色', lightingDirection: '自然光',
+          totalCount: 1, readyCount: 0, pendingCount: 1, failedCount: 0,
+          items: [{
+            id: 'a1', kind: 'prop', name: '山药棒', aliases: [], roleOrUsage: '商品', description: '山药棒',
+            imagePrompt: '山药棒静物', aspectRatio: '1:1', status: 'processing',
+            toolboxAssetId: 'tb-img-1', taskId: 'img-task-1', imageUrl: null, storageKey: null, materialId: null, errorMessage: null,
+            versions: [{
+              versionIndex: 1, source: 'generated', status: 'processing',
+              toolboxAssetId: 'tb-img-1', taskId: 'img-task-1', imageUrl: null, storageKey: null, materialId: null,
+              prompt: '山药棒静物', modelKey: 'img-m', aspectRatio: '1:1', resolution: '1K', errorMessage: null, createdAt: new Date().toISOString(),
+            }],
+            selectedVersionIndex: 0,
+          }],
+        },
+      },
+    })]
+
+    // 1. User starts S2 rewrite
+    const started = await runBatchItemStage({
+      workspaceOwnerId: 'ws-1', actorId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0', stage: 'script_rewrite',
+    })
+    expect(started.outcome).toBe('running')
+    const s2ExecKey = db.items[0].executionKey
+    const s2TaskId = db.items[0].stageStates.script_rewrite.taskIds[0]
+    expect(s2ExecKey).toBeTruthy()
+    expect(db.items[0].stageStates.script_rewrite.executionKey).toBe(s2ExecKey)
+    expect(s2TaskId).toBeTruthy()
+    db.tasks = [
+      { id: s2TaskId, status: 'processing' },
+      { id: 'img-task-1', status: 'completed' },
+    ]
+    prismaMock.frameosToolboxAsset.findMany.mockResolvedValue([
+      { id: 'tb-img-1', status: 'ready', resultUrl: 'tos://yam-stick.png', materialId: 'mat-yam', errorMessage: null, params: {}, updatedAt: new Date() },
+    ])
+
+    // 2. While S2 LLM is in flight, polling invokes syncBatchItemTaskStatuses as S3 image becomes ready
+    llmMock.runModelGatewayTextCompletion.mockImplementationOnce(async () => {
+      const syncRes = await syncBatchItemTaskStatuses({ workspaceOwnerId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0' })
+      expect(syncRes.changed).toBe(true)
+      // S3 image updated, yet S2 executionKey, stage executionKey, taskIds, currentStage, status are all intact!
+      expect(db.items[0].stageOutputs.asset_extraction.items[0]).toMatchObject({ status: 'ready', imageUrl: 'tos://yam-stick.png' })
+      expect(db.items[0].executionKey).toBe(s2ExecKey)
+      expect(db.items[0].stageStates.script_rewrite.executionKey).toBe(s2ExecKey)
+      expect(db.items[0].stageStates.script_rewrite.taskIds).toEqual([s2TaskId])
+      expect(db.items[0].currentStage).toBe('script_rewrite')
+      expect(db.items[0].status).toBe('running')
+      return { content: JSON.stringify({ scenes: [scene('new-rewritten-script')] }) }
+    })
+
+    // 3. Worker finishes S2 and commits new script instead of skipping
+    const finished = await runBatchItemStage({
+      workspaceOwnerId: 'ws-1', actorId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0',
+      stage: 'script_rewrite', executionKey: s2ExecKey, taskId: s2TaskId,
+    })
+    expect(finished.outcome).toBe('waiting_review')
+    expect(db.items[0].stageOutputs.script_rewrite.scenes[0].visualAction).toBe('new-rewritten-script')
+    expect(db.items[0].stageStates.script_rewrite.status).toBe('waiting_review')
+    expect(db.items[0].executionKey).toBeNull()
+    expect(db.items[0].stageStates.script_rewrite.executionKey).toBeNull()
+  })
+
+  it('transitions S3 from running to waiting_review without clobbering a concurrently running S2', async () => {
+    db.items = [itemRow(0, {
+      executionKey: 'exec-s2',
+      currentStage: 'script_rewrite',
+      status: 'running',
+      stageStates: {
+        ...Object.fromEntries(WORKFLOW_STAGES.map((s) => [s, { status: 'pending', skillSlug: '' }])),
+        script_rewrite: { status: 'running', executionKey: 'exec-s2', taskIds: ['task-s2'], startedAt: new Date().toISOString() },
+        asset_extraction: { status: 'running', taskIds: ['img-task-1'], startedAt: new Date().toISOString() },
+      },
+      stageOutputs: {
+        script_analysis: { fullScriptText: '原稿', beats: [] },
+        asset_extraction: {
+          styleBible: '写实', colorPalette: '', lightingDirection: '',
+          totalCount: 1, readyCount: 0, pendingCount: 1, failedCount: 0,
+          items: [{
+            id: 'a1', kind: 'character', name: '主角', aliases: [], roleOrUsage: '', description: '',
+            imagePrompt: 'p', aspectRatio: '9:16', status: 'processing',
+            toolboxAssetId: 'tb-img-1', taskId: 'img-task-1', imageUrl: null, storageKey: null, materialId: null, errorMessage: null,
+            versions: [{
+              versionIndex: 1, source: 'generated', status: 'processing',
+              toolboxAssetId: 'tb-img-1', taskId: 'img-task-1', imageUrl: null, storageKey: null, materialId: null,
+              prompt: 'p', modelKey: 'm', aspectRatio: '9:16', resolution: '1K', errorMessage: null, createdAt: new Date().toISOString(),
+            }],
+            selectedVersionIndex: 0,
+          }],
+        },
+      },
+    })]
+    db.tasks = [
+      { id: 'task-s2', status: 'processing' },
+      { id: 'img-task-1', status: 'completed' },
+    ]
+    prismaMock.frameosToolboxAsset.findMany.mockResolvedValue([
+      { id: 'tb-img-1', status: 'ready', resultUrl: 'tos://hero.png', materialId: 'mat-hero', errorMessage: null, params: {}, updatedAt: new Date() },
+    ])
+
+    const syncRes = await syncBatchItemTaskStatuses({ workspaceOwnerId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0' })
+    expect(syncRes.changed).toBe(true)
+    expect(db.items[0].stageStates.asset_extraction.status).toBe('waiting_review')
+    expect(db.items[0].stageStates.asset_extraction.taskIds).toEqual([])
+    expect(db.items[0].executionKey).toBe('exec-s2')
+    expect(db.items[0].currentStage).toBe('script_rewrite')
+    expect(db.items[0].status).toBe('running')
+    expect(db.items[0].stageStates.script_rewrite).toMatchObject({ status: 'running', executionKey: 'exec-s2', taskIds: ['task-s2'] })
+  })
+
+  it('preserves S4 executionKey when a concurrent S5 video take settles during sync', async () => {
+    db.items = [itemRow(0, {
+      executionKey: 'exec-s4',
+      currentStage: 'storyboard',
+      status: 'running',
+      stageStates: {
+        ...Object.fromEntries(WORKFLOW_STAGES.map((s) => [s, { status: 'pending', skillSlug: '' }])),
+        storyboard: { status: 'running', executionKey: 'exec-s4', taskIds: ['task-s4'], startedAt: new Date().toISOString() },
+        video_gen: { status: 'running', taskIds: ['vid-task-1'], startedAt: new Date().toISOString() },
+      },
+      stageOutputs: {
+        script_analysis: { fullScriptText: '原稿', beats: [] },
+        video_gen: {
+          modelKey: 'v', aspectRatio: '9:16', resolution: '480p', generateAudio: false, inputMode: 'text',
+          totalCount: 1, readyCount: 0, pendingCount: 1, failedCount: 0,
+          shots: [{
+            shotId: 's1', shotIndex: 1, title: 'S1', durationSec: 5, prompt: 'p', referencedAssetIds: [],
+            takes: [{ takeIndex: 0, status: 'processing', assetId: 'tb-vid-1', taskId: 'vid-task-1', videoUrl: null }],
+            selectedTakeIndex: 0,
+          }],
+        },
+      },
+    })]
+    db.tasks = [
+      { id: 'task-s4', status: 'processing' },
+      { id: 'vid-task-1', status: 'completed' },
+    ]
+    prismaMock.frameosToolboxAsset.findMany.mockResolvedValue([
+      { id: 'tb-vid-1', status: 'ready', resultUrl: 'tos://shot1.mp4', materialId: 'mat-v1', errorMessage: null, params: {}, updatedAt: new Date() },
+    ])
+
+    const syncRes = await syncBatchItemTaskStatuses({ workspaceOwnerId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0' })
+    expect(syncRes.changed).toBe(true)
+    expect(db.items[0].stageStates.video_gen.status).toBe('waiting_review')
+    expect(db.items[0].executionKey).toBe('exec-s4')
+    expect(db.items[0].currentStage).toBe('storyboard')
+    expect(db.items[0].status).toBe('running')
+    expect(db.items[0].stageStates.storyboard.taskIds).toEqual(['task-s4'])
+  })
+
+  it('allows S2 to commit via its per-stage executionKey even if another stage concurrently updated item.executionKey', async () => {
+    db.items = [itemRow(0, {
+      executionKey: 'exec-s2',
+      currentStage: 'script_rewrite',
+      status: 'running',
+      stageStates: {
+        ...Object.fromEntries(WORKFLOW_STAGES.map((s) => [s, { status: 'pending', skillSlug: '' }])),
+        script_rewrite: { status: 'running', executionKey: 'exec-s2', taskIds: ['task-s2'], startedAt: new Date().toISOString() },
+      },
+    })]
+    db.tasks = [{ id: 'task-s2', status: 'processing' }]
+    llmMock.runModelGatewayTextCompletion.mockImplementationOnce(async () => {
+      // Simulate another stage (S5) starting concurrently and claiming item.executionKey
+      db.items[0].executionKey = 'exec-s5'
+      db.items[0].currentStage = 'video_gen'
+      db.items[0].stageStates.video_gen = { status: 'running', executionKey: 'exec-s5', taskIds: ['task-s5'], startedAt: new Date().toISOString() }
+      return { content: JSON.stringify({ scenes: [scene('isolated-s2')] }) }
+    })
+
+    const res = await runBatchItemStage({
+      workspaceOwnerId: 'ws-1', actorId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0',
+      stage: 'script_rewrite', executionKey: 'exec-s2', taskId: 'task-s2',
+    })
+    expect(res.outcome).toBe('waiting_review')
+    expect(db.items[0].stageOutputs.script_rewrite.scenes[0].visualAction).toBe('isolated-s2')
+    expect(db.items[0].stageStates.script_rewrite.status).toBe('waiting_review')
+    expect(db.items[0].stageStates.script_rewrite.executionKey).toBeNull()
+    // S5's item-level executionKey and running status are preserved untouched
+    expect(db.items[0].executionKey).toBe('exec-s5')
+    expect(db.items[0].currentStage).toBe('video_gen')
+    expect(db.items[0].status).toBe('running')
+  })
+
+  it('still skips an older S2 worker when a newer S2 run replaced stageStates.script_rewrite.executionKey', async () => {
+    db.items = [itemRow(0, {
+      executionKey: 'exec-s2-old',
+      currentStage: 'script_rewrite',
+      status: 'running',
+      stageStates: {
+        ...Object.fromEntries(WORKFLOW_STAGES.map((s) => [s, { status: 'pending', skillSlug: '' }])),
+        script_rewrite: { status: 'running', executionKey: 'exec-s2-old', taskIds: ['task-old'], startedAt: new Date().toISOString() },
+      },
+    })]
+    db.tasks = [{ id: 'task-old', status: 'processing' }]
+    llmMock.runModelGatewayTextCompletion.mockImplementationOnce(async () => {
+      db.items[0].executionKey = 'exec-s2-new'
+      db.items[0].stageStates.script_rewrite.executionKey = 'exec-s2-new'
+      db.items[0].stageStates.script_rewrite.taskIds = ['task-new']
+      return { content: JSON.stringify({ scenes: [scene('stale-s2')] }) }
+    })
+
+    const res = await runBatchItemStage({
+      workspaceOwnerId: 'ws-1', actorId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0',
+      stage: 'script_rewrite', executionKey: 'exec-s2-old', taskId: 'task-old',
+    })
+    expect(res.outcome).toBe('skipped')
+    expect(db.items[0].stageOutputs.script_rewrite).toBeUndefined()
+    expect(db.items[0].stageStates.script_rewrite.executionKey).toBe('exec-s2-new')
+  })
+
+  it('heals an orphaned running text stage whose executionKey was cleared or whose worker task already completed without commit', async () => {
+    // Case A: Exact "山药棒" stuck state — status='running', executionKey=null, taskIds=[]
+    db.items = [itemRow(0, {
+      executionKey: null,
+      currentStage: 'script_rewrite',
+      status: 'running',
+      stageStates: {
+        ...Object.fromEntries(WORKFLOW_STAGES.map((s) => [s, { status: 'pending', skillSlug: '' }])),
+        script_rewrite: { status: 'running', taskIds: [], startedAt: new Date().toISOString() },
+      },
+      stageOutputs: {
+        script_analysis: { fullScriptText: '原稿', beats: [] },
+        script_rewrite: { scenes: [scene('keep-prior-51-scenes')] },
+      },
+    })]
+    const resA = await syncBatchItemTaskStatuses({ workspaceOwnerId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0' })
+    expect(resA.changed).toBe(true)
+    expect(db.items[0].status).toBe('failed')
+    expect(db.items[0].stageStates.script_rewrite.status).toBe('failed')
+    expect(db.items[0].stageOutputs.script_rewrite.scenes[0].visualAction).toBe('keep-prior-51-scenes')
+
+    // Case B: Worker task already COMPLETED in DB (e.g. skipped write) while stage stayed running
+    db.items = [itemRow(0, {
+      executionKey: 'exec-s2',
+      currentStage: 'script_rewrite',
+      status: 'running',
+      stageStates: {
+        ...Object.fromEntries(WORKFLOW_STAGES.map((s) => [s, { status: 'pending', skillSlug: '' }])),
+        script_rewrite: { status: 'running', executionKey: 'exec-s2', taskIds: ['task-done'], startedAt: new Date().toISOString() },
+      },
+    })]
+    db.tasks = [{ id: 'task-done', status: 'completed' }]
+    const resB = await syncBatchItemTaskStatuses({ workspaceOwnerId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0' })
+    expect(resB.changed).toBe(true)
+    expect(db.items[0]).toMatchObject({ status: 'failed', executionKey: null, currentStage: 'script_rewrite' })
+    expect(db.items[0].stageStates.script_rewrite).toMatchObject({ status: 'failed', taskIds: [], executionKey: null })
+  })
+
+  it('still clears executionKey when S3 itself owns executionKey and settles with no other running stage', async () => {
+    db.items = [itemRow(0, {
+      executionKey: 'exec-s3',
+      currentStage: 'asset_extraction',
+      status: 'running',
+      stageStates: {
+        ...Object.fromEntries(WORKFLOW_STAGES.map((s) => [s, { status: 'pending', skillSlug: '' }])),
+        asset_extraction: { status: 'running', executionKey: 'exec-s3', taskIds: ['img-task-1'], startedAt: new Date().toISOString() },
+      },
+      stageOutputs: {
+        asset_extraction: {
+          styleBible: '写实', colorPalette: '', lightingDirection: '',
+          totalCount: 1, readyCount: 0, pendingCount: 1, failedCount: 0,
+          items: [{
+            id: 'a1', kind: 'prop', name: '山药棒', aliases: [], roleOrUsage: '', description: '',
+            imagePrompt: 'p', aspectRatio: '1:1', status: 'processing',
+            toolboxAssetId: 'tb-img-1', taskId: 'img-task-1', imageUrl: null, storageKey: null, materialId: null, errorMessage: null,
+            versions: [{
+              versionIndex: 1, source: 'generated', status: 'processing',
+              toolboxAssetId: 'tb-img-1', taskId: 'img-task-1', imageUrl: null, storageKey: null, materialId: null,
+              prompt: 'p', modelKey: 'm', aspectRatio: '1:1', resolution: '1K', errorMessage: null, createdAt: new Date().toISOString(),
+            }],
+            selectedVersionIndex: 0,
+          }],
+        },
+      },
+    })]
+    db.tasks = [{ id: 'img-task-1', status: 'completed' }]
+    prismaMock.frameosToolboxAsset.findMany.mockResolvedValue([
+      { id: 'tb-img-1', status: 'ready', resultUrl: 'tos://yam.png', materialId: 'mat-1', errorMessage: null, params: {}, updatedAt: new Date() },
+    ])
+
+    const res = await syncBatchItemTaskStatuses({ workspaceOwnerId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0' })
+    expect(res.changed).toBe(true)
+    expect(db.items[0]).toMatchObject({ status: 'waiting_review', currentStage: 'asset_extraction', executionKey: null })
+    expect(db.items[0].stageStates.asset_extraction).toMatchObject({ status: 'waiting_review', taskIds: [], executionKey: null })
   })
 })

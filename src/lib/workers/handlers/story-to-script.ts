@@ -1,6 +1,7 @@
 import type { Job } from 'bullmq'
 import { prisma } from '@/lib/prisma'
 import { executeAiTextStep } from '@/lib/ai-runtime'
+import { resolveTaskActorId } from '@/lib/account/request-context'
 import {
   getUserWorkflowConcurrencyConfig,
   resolveProjectModelCapabilityGenerationOptions,
@@ -124,7 +125,7 @@ export async function handleStoryToScriptTask(job: Job<TaskJobData>) {
       modelType: 'llm',
       modelKey: model,
     }),
-    getUserWorkflowConcurrencyConfig(job.data.userId),
+    getUserWorkflowConcurrencyConfig(resolveTaskActorId(job.data.userId, job.data.payload)),
   ])
   const capabilityReasoningEffort = llmCapabilityOptions.reasoningEffort
   const reasoningEffort = requestedReasoningEffort

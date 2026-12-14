@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const deleteObjectMock = vi.hoisted(() => vi.fn())
+const safeDeleteMock = vi.hoisted(() => vi.fn())
 const resolveStorageKeyFromMediaValueMock = vi.hoisted(() => vi.fn())
 const prismaMock = vi.hoisted(() => ({
   novelPromotionLocation: {
@@ -20,6 +21,10 @@ vi.mock('@/lib/prisma', () => ({
 
 vi.mock('@/lib/storage', () => ({
   deleteObject: deleteObjectMock,
+}))
+
+vi.mock('@/lib/media/storage-ownership', () => ({
+  safeDeleteStorageObjectIfUnreferenced: safeDeleteMock,
 }))
 
 vi.mock('@/lib/media/service', () => ({
@@ -45,6 +50,7 @@ describe('project location-backed selection service', () => {
     }))
     resolveStorageKeyFromMediaValueMock.mockImplementation(async (value: string) => `key:${value}`)
     deleteObjectMock.mockResolvedValue(undefined)
+    safeDeleteMock.mockResolvedValue(true)
     prismaMock.locationImage.deleteMany.mockResolvedValue({ count: 1 })
     prismaMock.locationImage.update.mockResolvedValue(undefined)
     prismaMock.novelPromotionLocation.update.mockResolvedValue(undefined)
@@ -76,7 +82,10 @@ describe('project location-backed selection service', () => {
 
     expect(result).toEqual({ success: true })
     expect(resolveStorageKeyFromMediaValueMock).toHaveBeenCalledWith('https://example.com/prop-1.png')
-    expect(deleteObjectMock).toHaveBeenCalledWith('key:https://example.com/prop-1.png')
+    expect(safeDeleteMock).toHaveBeenCalledWith({
+      storageKey: 'key:https://example.com/prop-1.png',
+      workspaceOwnerId: undefined,
+    })
     expect(prismaMock.locationImage.deleteMany).toHaveBeenCalledWith({
       where: {
         locationId: 'prop-1',
@@ -122,6 +131,6 @@ describe('project location-backed selection service', () => {
       code: 'INVALID_PARAMS',
     })
     expect(prismaMock.locationImage.deleteMany).not.toHaveBeenCalled()
-    expect(deleteObjectMock).not.toHaveBeenCalled()
+    expect(safeDeleteMock).not.toHaveBeenCalled()
   })
 })

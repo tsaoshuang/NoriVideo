@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
+import { assertOwnedMediaValueForWrite } from '@/lib/media/storage-ownership'
 import { serializeStructuredJsonField } from '@/lib/novel-promotion/panel-ai-data-sync'
 import { syncProjectAssignmentsForProject } from '@/lib/collaboration/assignments'
 
@@ -114,6 +115,20 @@ export const POST = apiHandler(async (
     throw new ApiError('INVALID_PARAMS')
   }
 
+  let validatedImageUrl: string | null = null
+  if (imageUrl !== undefined && imageUrl !== null && imageUrl !== '') {
+    if (typeof imageUrl !== 'string') {
+      throw new ApiError('INVALID_PARAMS', { message: 'imageUrl 必须为字符串。' })
+    }
+    await assertOwnedMediaValueForWrite({
+      rawValue: imageUrl,
+      workspaceOwnerId: authResult.session.user.id,
+      projectId,
+      allowExternalHttps: false,
+    })
+    validatedImageUrl = imageUrl.trim()
+  }
+
   // 验证 storyboard 存在，并获取现有 panels 以计算正确的 panelIndex
   const novelPromotionProject = await getNovelPromotionProject(projectId)
   const storyboard = await prisma.novelPromotionStoryboard.findFirst({
@@ -157,7 +172,7 @@ export const POST = apiHandler(async (
       duration: duration ?? null,
       videoPrompt: videoPrompt ?? null,
       firstLastFramePrompt: firstLastFramePrompt ?? null,
-      imageUrl: imageUrl ?? null,
+      imageUrl: validatedImageUrl,
       imagePrompt: imagePrompt ?? null,
     }
   })

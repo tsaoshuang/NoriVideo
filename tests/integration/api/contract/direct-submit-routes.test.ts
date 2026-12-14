@@ -151,7 +151,8 @@ const prismaMock = vi.hoisted(() => ({
     updateMany: vi.fn(async () => ({ count: 0 })),
   },
   characterAppearance: {
-    findFirst: vi.fn(async () => ({ id: 'appearance-1' })),
+    findFirst: vi.fn(async () => ({ id: 'appearance-1', appearanceIndex: 0, characterId: 'character-1' })),
+    findUnique: vi.fn(async () => ({ id: 'appearance-1', appearanceIndex: 0, characterId: 'character-1' })),
   },
   locationImage: {
     findFirst: vi.fn(async () => ({ id: 'location-image-1' })),
@@ -258,6 +259,13 @@ vi.mock('@/lib/billing', () => ({
 vi.mock('@/lib/providers/bailian/voice-design', () => ({
   validateVoicePrompt: vi.fn(() => ({ valid: true })),
   validatePreviewText: vi.fn(() => ({ valid: true })),
+}))
+vi.mock('@/lib/platform-services/config', () => ({
+  getPlatformServiceConfigResponse: vi.fn(() => ({ models: [], catalogRoutes: [] })),
+}))
+vi.mock('@/lib/platform-services/model-selection', () => ({
+  viewerContextFromSession: vi.fn(() => ({ userId: 'user-1' })),
+  resolveModelKeyForViewer: vi.fn((_cfg: unknown, key: string) => ({ allowed: true, modelKey: key, runtimeModelKey: key })),
 }))
 vi.mock('@/lib/media/outbound-image', () => ({
   sanitizeImageInputsForTaskPayload: vi.fn((inputs: unknown[]) => ({

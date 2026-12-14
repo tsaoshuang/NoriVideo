@@ -11,7 +11,11 @@ import {
 import { normalizeSeedanceImageReference, normalizeSeedanceMediaReference } from '@/lib/media/seedance-reference'
 import { registerFrameosMaterial } from '@/lib/frameos/material-service'
 import { ownedMaterialScope } from '@/lib/frameos/material-ownership'
-import { compileSeedanceMentionPrompt, type SeedanceMentionReference } from '@/lib/novel-promotion/seedance-prompt-assets'
+import {
+  compileWorkflowVideoPrompt,
+  resolveVideoReferenceSyntax,
+  type SeedanceMentionReference,
+} from '@/lib/novel-promotion/seedance-prompt-assets'
 import { projectCanvasToolboxTaskTerminal } from '@/lib/canvas/toolbox-node-binding'
 import { workerTaskWillRetry } from '../retry-state'
 import { normalizeCanvasGenerationMaterialReferences } from '@/lib/canvas/generation-reference-contract'
@@ -25,6 +29,16 @@ import { frameosAssetCategoryFromMetadata, normalizeFrameosAssetCategory } from 
 import { pickVideoResultMetadata, type VideoResultMetadata } from '@/lib/video-result'
 import { parseModelKeyStrict } from '@/lib/model-config-contract'
 import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
+import {
+  isBopbopModelKey,
+  isBopbopSeedanceVideoModelKey,
+  isBytestreamHappywanVideoModelKey,
+  isBytestreamWanVideoModelKey,
+  resolveVideoModelSurfaceFlags,
+} from '@/lib/canvas/generator-options'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveEffectiveRoute } from '@/lib/platform-services/model-selection'
+import { readExplicitPromptExtend, resolveWanPromptExtend } from '@/lib/video/wan-prompt-extend'
 import { enhanceCanvasVideo, type CanvasVideoOperationHooks } from '@/lib/canvas/video-operations'
 import { warmVideoPoster } from '../video-poster-warmup'
 
@@ -37,7 +51,7 @@ type GeneratedVideo = VideoResultMetadata & {
 
 function isSeedancePrivateAssetModel(modelKey: string): boolean {
   const parsed = parseModelKeyStrict(resolveRuntimeModelKey(modelKey) || modelKey)
-  return (parsed?.provider === 'kuaizi' || parsed?.provider === 'topenrouter')
+  return (parsed?.provider === 'kuaizi' || parsed?.provider === 'topenrouter' || parsed?.provider === 'bytestream')
     && /^doubao-seedance-2-(?:0|5)(?:-|$)/i.test(parsed.modelId)
 }
 
@@ -220,10 +234,22 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
   const referenceAudioNames = readStringArray(payload.referenceAudioNames)
   const referenceImageMentionNames = readNestedStringArray(payload.referenceImageMentionNames)
   const referenceImageAliases = readNestedStringArray(payload.referenceImageAliases)
+  const referenceImageKinds = Array.isArray(payload.referenceImageKinds)
+    ? payload.referenceImageKinds.map((value) => (
+        value === 'character' || value === 'location' || value === 'prop' ? value : undefined
+      ))
+    : []
   const referenceVideoMentionNames = readNestedStringArray(payload.referenceVideoMentionNames)
   const referenceAudioMentionNames = readNestedStringArray(payload.referenceAudioMentionNames)
   const inputMode = readString(payload.inputMode) || 'text'
-  const videoCapabilities = resolveBuiltinCapabilitiesByModelKey('video', modelId)
+  let initialRuntimeVideoModelKey = resolveRuntimeModelKey(modelId) || modelId
+  try {
+    const routed = resolveEffectiveRoute(getPlatformServiceConfigResponse(), modelId, { userId: job.data.userId })
+    if (routed?.targetModelKey) initialRuntimeVideoModelKey = routed.targetModelKey
+  } catch {
+    // Fallback to static runtime key mapping in isolated unit tests without platform service config.
+  }
+  const videoCapabilities = resolveBuiltinCapabilitiesByModelKey('video', initialRuntimeVideoModelKey)
   const videoInputSchema = resolveCanvasGenerationInputSchema('video', videoCapabilities)
   const referenceLimit = videoInputSchema.image.max + videoInputSchema.video.max + videoInputSchema.audio.max
   const materialReferenceContract = normalizeCanvasGenerationMaterialReferences({
@@ -276,16 +302,29 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
       ? await prisma.frameosMaterial.findMany({ where: { id: { in: kindMaterialIds } }, select: { id: true, type: true, metadata: true } })
       : []
     const kindRowById = new Map(kindRows.map((row) => [row.id, row]))
-    const imageKindByPosition = kindMaterialIds
+    const nonVideoAudioIds = kindMaterialIds.filter((materialId) => {
+      const row = kindRowById.get(materialId)
+      return !row || row.type === 'image'
+    })
+    const imageKindCandidateIds = nonVideoAudioIds.length === referenceImages.length
+      ? nonVideoAudioIds
+      : kindMaterialIds.filter((materialId) => kindRowById.get(materialId)?.type === 'image')
+    const imageKindByPosition = imageKindCandidateIds
       .map((materialId) => kindRowById.get(materialId))
-      .filter((row) => row?.type === 'image')
       .map((row) => {
         const category = frameosAssetCategoryFromMetadata(row?.metadata)
         return category === 'character' || category === 'location' || category === 'prop' ? category : undefined
       })
+    const runtimeVideoModelKey = initialRuntimeVideoModelKey
+    const isBopbopVideo = isBopbopSeedanceVideoModelKey(runtimeVideoModelKey) || isBopbopModelKey(runtimeVideoModelKey)
+    const videoSurfaceFlags = resolveVideoModelSurfaceFlags(runtimeVideoModelKey)
     const isFirstLastFrame = inputMode === 'firstlastframe'
+    if (isBopbopVideo && isFirstLastFrame) {
+      throw new Error('BOPBOP_VIDEO_FIRST_LAST_FRAME_UNSUPPORTED: bopbop video models do not support firstlastframe mode')
+    }
     const isImageToVideo = inputMode === 'image'
-    const useReferenceMode = !isImageToVideo && !isFirstLastFrame
+    const useReferenceMode = isBopbopVideo ? !isFirstLastFrame : (!isImageToVideo && !isFirstLastFrame)
+    const usesFirstFrameUrl = !isBopbopVideo && (isImageToVideo || isFirstLastFrame)
     const mentionReferences: SeedanceMentionReference[] = [
       ...imageNumbers.map((imageNumber, index) => ({
         type: 'image' as const,
@@ -293,7 +332,7 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
         names: referenceImageMentionNames[index] || [],
         aliases: referenceImageAliases[index],
         fallbackNames: imageTitles[index] ? [imageTitles[index]] : [],
-        kind: imageKindByPosition[index],
+        kind: imageKindByPosition[index] ?? referenceImageKinds[index],
       })),
       ...referenceVideos.map((_, index) => ({
         type: 'video' as const,
@@ -308,7 +347,20 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
         fallbackNames: referenceAudioNames[index] ? [referenceAudioNames[index]] : [],
       })),
     ]
-    const prompt = compileSeedanceMentionPrompt(rawPrompt, mentionReferences, { mediaReferences: useReferenceMode }).prompt
+    const generationOptionsObj = readJsonObject(payload.generationOptions)
+    const referenceSyntax = resolveVideoReferenceSyntax(
+      modelId,
+      readString(payload.referenceSyntax) || readString(generationOptionsObj.referenceSyntax),
+    )
+    const prompt = compileWorkflowVideoPrompt(rawPrompt, mentionReferences, {
+      mediaReferences: useReferenceMode,
+      referenceSyntax,
+    }).prompt
+    const explicitPromptExtend = readExplicitPromptExtend(payload, generationOptionsObj)
+    const payloadPromptExtend = resolveWanPromptExtend({
+      modelKey: runtimeVideoModelKey,
+      sources: [payload, generationOptionsObj],
+    }) ?? explicitPromptExtend
     const expectedImageRoles = materialReferenceContract.references.map((item) => item.role)
     if (
       isFirstLastFrame
@@ -321,8 +373,8 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
     }
     const firstFrameIndex = isFirstLastFrame ? referenceImageRoles.indexOf('FIRST_FRAME') : 0
     const lastFrameIndex = isFirstLastFrame ? referenceImageRoles.indexOf('LAST_FRAME') : -1
-    const sourceImage = (isImageToVideo || isFirstLastFrame) ? imageAt(firstFrameIndex) : ''
-    if ((isImageToVideo || isFirstLastFrame) && !sourceImage) {
+    const sourceImage = usesFirstFrameUrl ? imageAt(firstFrameIndex) : ''
+    if ((isImageToVideo || isFirstLastFrame) && !imageAt(firstFrameIndex)) {
       throw new Error('Toolbox video mode requires a reference image')
     }
     const lastFrameImage = isFirstLastFrame ? imageAt(lastFrameIndex) : ''
@@ -332,24 +384,91 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
     const normalizedVideos = useReferenceMode ? await normalizeReferenceMedia(referenceVideos, modelId) : []
     const normalizedAudios = useReferenceMode ? await normalizeReferenceMedia(referenceAudios, modelId) : []
     const requestedOmniTaskType = readOmniReferenceTaskType(
-      payload.omniReferenceTaskType ?? readJsonObject(payload.generationOptions).omniReferenceTaskType,
+      payload.omniReferenceTaskType ?? generationOptionsObj.omniReferenceTaskType,
     )
-    const explicitOmniTaskType = useReferenceMode
-      && normalizedVideos.length > 0
-      && requestedOmniTaskType
-      && requestedOmniTaskType !== 'auto'
-      ? requestedOmniTaskType
-      : undefined
+    const payloadResolution = readString(payload.resolution)
     const payloadAspectRatio = readString(payload.aspectRatio)
     const payloadDuration = readNumber(payload.duration)
+    if (isBopbopVideo) {
+      if (requestedOmniTaskType === 'extend') {
+        throw new Error('BOPBOP_SEEDANCE_TASK_MODE_UNSUPPORTED: extend mode is not supported on bopbop')
+      }
+      if (requestedOmniTaskType === 'edit') {
+        if (!videoSurfaceFlags.omniReferenceTaskModes.includes('edit')) {
+          throw new Error(`BOPBOP_SEEDANCE_TASK_MODE_UNSUPPORTED: edit is not supported on ${runtimeVideoModelKey}`)
+        }
+        if (normalized.length > 0 || normalizedAudios.length > 0 || normalizedVideos.length !== 1) {
+          throw new Error('BOPBOP_VIDEO_EDIT_INVALID_REFERENCES: edit accepts only 1 video and 0 image/audio')
+        }
+        if (payloadResolution && !['480p', '720p'].includes(payloadResolution.toLowerCase())) {
+          throw new Error(`BOPBOP_VIDEO_EDIT_RESOLUTION_UNSUPPORTED: ${payloadResolution}`)
+        }
+      } else {
+        if (videoCapabilities?.video?.inputSchema?.video && normalizedVideos.length > videoInputSchema.video.max) {
+          throw new Error(`BOPBOP_VIDEO_REFERENCE_VIDEOS_LIMIT: ${normalizedVideos.length}`)
+        }
+        if (
+          isBopbopSeedanceVideoModelKey(runtimeVideoModelKey)
+          && normalizedVideos.length > 0
+          && payloadResolution
+          && ['1080p', '4k'].includes(payloadResolution.toLowerCase())
+        ) {
+          throw new Error(`BOPBOP_VIDEO_REFERENCE_RESOLUTION_FORBIDDEN: ${payloadResolution} does not support video references`)
+        }
+      }
+      if (payloadDuration !== undefined) {
+        const capabilityDurations = (videoCapabilities?.video?.durationOptions || [])
+          .map(Number)
+          .filter((value) => Number.isInteger(value) && value > 0)
+        const fallbackMaxDuration = runtimeVideoModelKey.toLowerCase().includes('2.5') ? 30 : 15
+        const isAllowedDuration = capabilityDurations.length > 0
+          ? capabilityDurations.includes(payloadDuration)
+          : (payloadDuration >= 4 && payloadDuration <= fallbackMaxDuration)
+        if (!Number.isInteger(payloadDuration) || payloadDuration === -1 || !isAllowedDuration) {
+          throw new Error(`BOPBOP_VIDEO_DURATION_UNSUPPORTED: ${payloadDuration}`)
+        }
+      }
+    }
+    const supportsGenerateAudio = !isBopbopVideo && videoCapabilities?.video?.supportGenerateAudio === true
+    const requestedGenerateAudio = typeof payload.generateAudio === 'boolean'
+      ? payload.generateAudio
+      : typeof generationOptionsObj.generateAudio === 'boolean'
+        ? generationOptionsObj.generateAudio
+        : undefined
+    const effectiveGenerateAudio = isBopbopVideo
+      ? undefined
+      : typeof requestedGenerateAudio === 'boolean'
+        ? requestedGenerateAudio
+        : supportsGenerateAudio
+          ? true
+          : undefined
+    const hasAnyReferenceMedia = normalized.length > 0 || normalizedVideos.length > 0 || normalizedAudios.length > 0
+    const explicitOmniTaskType = useReferenceMode
+      && requestedOmniTaskType
+      && requestedOmniTaskType !== 'auto'
+      && (
+        normalizedVideos.length > 0
+        || (
+          requestedOmniTaskType === 'reference'
+          && videoSurfaceFlags.omniReferenceTaskModes.includes('reference')
+          && hasAnyReferenceMedia
+        )
+      )
+      ? requestedOmniTaskType
+      : undefined
     const buildGenerationOptions = (images: string[], retryOverride?: SeedanceReferenceRetryPatch) => {
       const effectiveOmniTaskType = retryOverride?.omitOmniReferenceTaskType
         ? undefined
         : retryOverride?.omniReferenceTaskType ?? explicitOmniTaskType
-      const effectiveAspectRatio = retryOverride?.aspectRatio
-        ?? (effectiveOmniTaskType === 'edit' || effectiveOmniTaskType === 'extend'
+      const rawAspectRatio = retryOverride?.aspectRatio
+        ?? (!isBopbopVideo && (effectiveOmniTaskType === 'edit' || effectiveOmniTaskType === 'extend')
           ? 'adaptive'
           : payloadAspectRatio)
+      const isBopbopEditOrDisallowedAdaptive = isBopbopVideo && (
+        effectiveOmniTaskType === 'edit'
+        || (!videoSurfaceFlags.supportsAdaptiveAspectRatio && rawAspectRatio.toLowerCase() === 'adaptive')
+      )
+      const effectiveAspectRatio = isBopbopEditOrDisallowedAdaptive ? '' : rawAspectRatio
       // Keep capability duration positive (4..30) when calling
       // resolveVideoSourceFromGeneration; kuaizi/video.ts and huimengi/video.ts
       // force upstream ratio='adaptive' and duration=-1 for omniReferenceTaskType='edit'.
@@ -361,9 +480,10 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
         ...(isFirstLastFrame ? { lastFrameImageUrl: lastFrameImage } : {}),
         ...(payloadDuration !== undefined && payloadDuration > 0 ? { duration: payloadDuration } : {}),
         ...(readNumber(payload.fps) !== undefined ? { fps: readNumber(payload.fps) } : {}),
-        ...(readString(payload.resolution) ? { resolution: readString(payload.resolution) } : {}),
+        ...(payloadResolution ? { resolution: payloadResolution } : {}),
         ...(effectiveAspectRatio ? { aspectRatio: effectiveAspectRatio } : {}),
-        ...(typeof payload.generateAudio === 'boolean' ? { generateAudio: payload.generateAudio } : {}),
+        ...(typeof effectiveGenerateAudio === 'boolean' ? { generateAudio: effectiveGenerateAudio } : {}),
+        ...(typeof payloadPromptExtend === 'boolean' ? { promptExtend: payloadPromptExtend } : {}),
         ...(effectiveOmniTaskType ? { omniReferenceTaskType: effectiveOmniTaskType } : {}),
         generationMode: isFirstLastFrame ? 'firstlastframe' as const : 'normal' as const,
       }
@@ -378,7 +498,11 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
         options: initialOptions,
       })
     } catch (firstError) {
-      const retryPatch = useReferenceMode && normalizedVideos.length > 0
+      const retryPatch = !isBopbopVideo
+        && !isBytestreamHappywanVideoModelKey(runtimeVideoModelKey)
+        && !isBytestreamWanVideoModelKey(runtimeVideoModelKey)
+        && useReferenceMode
+        && normalizedVideos.length > 0
         ? classifySeedanceReferenceRetry(firstError, {
             omniReferenceTaskType: initialOptions.omniReferenceTaskType,
             aspectRatio: initialOptions.aspectRatio,

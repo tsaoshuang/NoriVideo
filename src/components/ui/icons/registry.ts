@@ -79,6 +79,7 @@ import ChartBar from './ph/chart-bar'
 import ClipboardText from './ph/clipboard-text'
 import FilmStrip from './ph/film-strip'
 import VideoCamera from './ph/video-camera'
+import { Moon, Sun } from './ThemeIcons'
 
 export const iconRegistry = {
   clipboardCheckSolid: ClipboardText,
@@ -200,6 +201,8 @@ export const iconRegistry = {
   folderOpen: FolderOpen,
   gripVertical: GripVertical,
   history: History,
+  sun: Sun,
+  moon: Moon,
 } as const satisfies Record<string, IconComponent>
 
 export type AppIconName = keyof typeof iconRegistry

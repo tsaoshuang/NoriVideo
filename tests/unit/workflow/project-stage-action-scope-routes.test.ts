@@ -23,7 +23,12 @@ const stageActionMocks = vi.hoisted(() => ({
   retryStage: vi.fn(),
 }))
 
+const collaborationMock = vi.hoisted(() => ({
+  requireProjectAssignmentReviewer: vi.fn(async () => ({ canReviewAssignments: true })),
+}))
+
 vi.mock('@/lib/api-auth', () => authMock)
+vi.mock('@/lib/collaboration/access', () => collaborationMock)
 vi.mock('@/lib/prisma', () => ({
   prisma: prismaMock,
 }))

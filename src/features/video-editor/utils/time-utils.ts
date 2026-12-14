@@ -1,5 +1,12 @@
 import { VideoClip, ComputedClip, VideoEditorProject } from '../types/editor.types'
 
+function getTransitionOverlapFrames(clip: VideoClip, nextClip: VideoClip | undefined): number {
+    if (!nextClip || !clip.transition || clip.transition.type === 'none') return 0
+    const transitionDuration = Math.max(0, clip.transition.durationInFrames || 0)
+    if (transitionDuration <= 0) return 0
+    return Math.max(0, Math.min(clip.durationInFrames - 1, nextClip.durationInFrames - 1, transitionDuration))
+}
+
 /**
  * 计算时间轴总时长 (帧数)
  * 考虑转场重叠
@@ -8,12 +15,12 @@ export function calculateTimelineDuration(clips: VideoClip[]): number {
     if (clips.length === 0) return 0
 
     return clips.reduce((total, clip, index) => {
-        let duration = clip.durationInFrames
+        let duration = Math.max(0, clip.durationInFrames)
 
         // 最后一个片段不减去转场时间
-        if (index < clips.length - 1 && clip.transition) {
+        if (index < clips.length - 1) {
             // 转场会让总时长减少（重叠部分）
-            duration -= Math.min(clip.durationInFrames - 1, clips[index + 1].durationInFrames - 1, clip.transition.durationInFrames)
+            duration -= getTransitionOverlapFrames(clip, clips[index + 1])
         }
 
         return total + duration
@@ -29,11 +36,11 @@ export function computeClipPositions(clips: VideoClip[]): ComputedClip[] {
 
     return clips.map((clip, index) => {
         const startFrame = currentFrame
-        const endFrame = startFrame + clip.durationInFrames
+        const endFrame = startFrame + Math.max(0, clip.durationInFrames)
 
         // 计算下一个片段的起始位置（考虑转场重叠）
-        if (clip.transition && index < clips.length - 1) {
-            currentFrame = endFrame - Math.min(clip.durationInFrames - 1, clips[index + 1].durationInFrames - 1, clip.transition.durationInFrames)
+        if (index < clips.length - 1) {
+            currentFrame = endFrame - getTransitionOverlapFrames(clip, clips[index + 1])
         } else {
             currentFrame = endFrame
         }

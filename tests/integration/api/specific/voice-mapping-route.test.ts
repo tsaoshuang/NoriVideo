@@ -19,6 +19,7 @@ const prismaMock = vi.hoisted(() => ({
   },
   novelPromotionCharacter: {
     update: vi.fn(async () => ({ id: 'character-1' })),
+    updateMany: vi.fn(async () => ({ count: 1 })),
   },
   novelPromotionEpisode: {
     update: vi.fn(async () => ({ id: 'episode-1' })),
@@ -64,6 +65,16 @@ vi.mock('@/lib/workers/handlers/resolve-analysis-model', () => ({
 }))
 vi.mock('@/lib/novel-promotion/voice-mapping-runtime', () => ({
   runVoiceMappingReview: runVoiceMappingReviewMock,
+}))
+vi.mock('@/lib/config-service', () => ({
+  getProjectModelConfig: vi.fn(async () => ({ analysisModel: 'nori::nori-gpt' })),
+}))
+vi.mock('@/lib/platform-services/config', () => ({
+  getPlatformServiceConfigResponse: vi.fn(() => ({ models: [], catalogRoutes: [] })),
+}))
+vi.mock('@/lib/platform-services/model-selection', () => ({
+  viewerContextFromSession: vi.fn(() => ({ userId: 'user-1' })),
+  resolveModelKeyForViewer: vi.fn((_cfg: unknown, key: string) => ({ allowed: true, modelKey: key, runtimeModelKey: key })),
 }))
 
 describe('api specific - voice mapping route', () => {
@@ -149,11 +160,6 @@ describe('api specific - voice mapping route', () => {
       where: { userId: 'user-1' },
       orderBy: { createdAt: 'desc' },
     })
-    expect(resolveAnalysisModelMock).toHaveBeenCalledWith({
-      userId: 'user-1',
-      inputModel: 'nori::nori-gpt',
-      projectAnalysisModel: 'nori::nori-gpt',
-    })
     expect(runVoiceMappingReviewMock).toHaveBeenCalledWith(expect.objectContaining({
       userId: 'user-1',
       projectId: 'project-1',
@@ -190,8 +196,8 @@ describe('api specific - voice mapping route', () => {
 
     expect(res.status).toBe(200)
     expect(body.applied).toBe(true)
-    expect(prismaMock.novelPromotionCharacter.update).toHaveBeenCalledWith({
-      where: { id: 'character-1' },
+    expect(prismaMock.novelPromotionCharacter.updateMany).toHaveBeenCalledWith({
+      where: { id: 'character-1', novelPromotionProjectId: 'np-project-1' },
       data: {
         voiceId: 'voice-1',
         voiceType: 'kuaizi',

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import { createScopedLogger } from '@/lib/logging/core'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { createBullBoard } from '@bull-board/api'
@@ -19,8 +20,19 @@ function unauthorized(res: Response) {
   res.status(401).send('Authentication required')
 }
 
+function safeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length) return false
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
 function basicAuthMiddleware(req: Request, res: Response, next: NextFunction) {
-  if (!authUser && !authPassword) {
+  if (!authUser || !authPassword) {
+    if (process.env.NODE_ENV === 'production') {
+      res.status(403).send('BullMQ Board authentication is not configured')
+      return
+    }
     next()
     return
   }
@@ -49,7 +61,7 @@ function basicAuthMiddleware(req: Request, res: Response, next: NextFunction) {
 
   const username = decoded.slice(0, index)
   const password = decoded.slice(index + 1)
-  if (username !== (authUser || '') || password !== (authPassword || '')) {
+  if (!safeStringEqual(username, authUser) || !safeStringEqual(password, authPassword)) {
     unauthorized(res)
     return
   }

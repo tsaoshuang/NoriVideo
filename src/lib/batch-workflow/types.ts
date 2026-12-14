@@ -12,6 +12,8 @@
  * IMPORTANT: 100% browser/client-safe. Do NOT import Node built-ins, Prisma, or server modules here.
  */
 
+import { findQuotedDialogueRanges, isInsideQuotedDialogue } from '@/lib/prompt-mentions'
+
 export const WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE = 'short_drama_commerce' as const
 export const WORKFLOW_TRACK_DRAMA_REMAKE = 'drama_remake' as const
 export const WORKFLOW_TRACK_FILM_STYLE_REMAKE = 'film_style_remake' as const
@@ -28,9 +30,9 @@ export type WorkflowTrack = (typeof WORKFLOW_TRACKS)[number]
 export const BATCH_WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE = WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE
 
 export const WORKFLOW_TRACK_LABELS: Record<string, string> = {
-  [WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE]: '漫剧 / 短剧带货',
-  [WORKFLOW_TRACK_DRAMA_REMAKE]: '爆款短剧二创',
-  [WORKFLOW_TRACK_FILM_STYLE_REMAKE]: '影视风格翻拍',
+  [WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE]: '短剧带货',
+  [WORKFLOW_TRACK_DRAMA_REMAKE]: '短剧带货',
+  [WORKFLOW_TRACK_FILM_STYLE_REMAKE]: '短剧带货',
 }
 
 export const BATCH_WORKFLOW_TRACK_LABELS = WORKFLOW_TRACK_LABELS
@@ -43,7 +45,24 @@ export const WORKFLOW_STAGES = [
   'video_gen',
 ] as const
 
+import {
+  CUSTOM_VISUAL_STYLE_ID,
+  findWorkflowVisualStyle,
+} from './visual-styles'
+
 export type WorkflowStage = (typeof WORKFLOW_STAGES)[number]
+
+/** Stages governed by customizable LLM/extraction Skills (S5 video_gen executes S4 prompts directly via global model settings). */
+export const WORKFLOW_SKILL_STAGES = [
+  'script_analysis',
+  'script_rewrite',
+  'asset_extraction',
+  'storyboard',
+] as const satisfies readonly WorkflowStage[]
+
+export function stageUsesWorkflowSkill(stage: WorkflowStage): boolean {
+  return stage !== 'video_gen'
+}
 
 // Backwards-friendly stage aliases
 export const BATCH_WORKFLOW_STAGES = WORKFLOW_STAGES
@@ -119,7 +138,7 @@ export const WORKFLOW_STAGE_META: Record<WorkflowStage, WorkflowStageMeta> = {
     code: 'S3',
     label: '解析资产 & 出图',
     shortLabel: 'S3 资产',
-    description: '提取角色、场景、道具与视觉画风规范，优先复用工作区已有素材，并支持批量出图、单卡重抽与角色音色绑定',
+    description: '提取角色、场景、道具与视觉画风规范，支持按需开启工作区资产库复用，并支持批量出图、单卡重抽与角色音色绑定',
     accentToken: '--fos-hue-asset',
     defaultGateMode: 'manual_review',
     consumesImageCredits: true,
@@ -152,6 +171,34 @@ export const BATCH_STAGE_META = WORKFLOW_STAGE_META
 // ============================================================
 
 export type VideoAspectRatio = '9:16' | '16:9' | '3:4' | '4:3' | '1:1' | '21:9' | 'adaptive'
+export type ImageAspectRatio = 'auto' | '16:9' | '9:16' | '1:1' | '4:3' | '3:4' | '21:9' | '3:2' | '2:3'
+export const IMAGE_ASPECT_RATIO_VALUES: readonly Exclude<VideoAspectRatio, 'adaptive'>[] = [
+  '16:9',
+  '9:16',
+  '1:1',
+  '4:3',
+  '3:4',
+  '21:9',
+]
+export const ALL_IMAGE_ASPECT_RATIO_VALUES: readonly Exclude<ImageAspectRatio, 'auto'>[] = [
+  '16:9',
+  '9:16',
+  '1:1',
+  '4:3',
+  '3:4',
+  '21:9',
+  '3:2',
+  '2:3',
+]
+export const VIDEO_ASPECT_RATIO_VALUES: readonly VideoAspectRatio[] = [
+  '9:16',
+  '16:9',
+  '3:4',
+  '4:3',
+  '1:1',
+  '21:9',
+  'adaptive',
+]
 export type VideoInputMode = 'text' | 'image' | 'firstlastframe'
 export type ImageQualityLevel = 'low' | 'medium' | 'high'
 export type VideoUnderstandingModelId = 'gemini-3.8-flash' | 'doubao-seed-2-1-pro'
@@ -173,11 +220,11 @@ export interface VideoUnderstandingModelOption {
 export const VIDEO_UNDERSTANDING_MODEL_OPTIONS: readonly VideoUnderstandingModelOption[] = [
   {
     id: 'gemini-3.8-flash',
-    label: 'Gemini 3.8 Flash',
-    shortLabel: 'Gemini 3.8 Flash',
+    label: 'Gemini 3.6 Flash',
+    shortLabel: 'Gemini 3.6 Flash',
     providerLabel: 'OpenLux · 原生视听理解',
-    runtimeModelKey: 'openlux::gemini-3.8-flash',
-    description: 'Google 原生音视频理解，同步识别画面动作、人声对白与音效，响应更快',
+    runtimeModelKey: 'openlux::gemini-3.6-flash',
+    description: 'Google 原生音视频理解，同步识别画面动作、人声对白与音效；超过 5 分钟自动分段解析并支持断点续传（最高 2GB / 60 分钟）',
   },
   {
     id: 'doubao-seed-2-1-pro',
@@ -185,7 +232,7 @@ export const VIDEO_UNDERSTANDING_MODEL_OPTIONS: readonly VideoUnderstandingModel
     shortLabel: '豆包 Seed 2.1 Pro',
     providerLabel: '火山方舟 · 视频理解',
     runtimeModelKey: 'ark::doubao-seed-2-1-pro-260628',
-    description: '火山方舟 Files API 抽帧视频理解，支持超长及大体积原片（最高 512MB）',
+    description: '火山方舟视频理解，超过 5 分钟自动智能切片分段解析、全局角色对齐与断点续传（最高 2GB / 60 分钟）',
   },
 ]
 
@@ -195,6 +242,7 @@ export interface WorkflowModelConfig {
   imageModelKey: string
   videoModelKey: string
   textCreativity: number
+  imageAspectRatio: ImageAspectRatio
   imageResolution: string
   imageQuality: ImageQualityLevel
   videoAspectRatio: VideoAspectRatio
@@ -202,21 +250,188 @@ export interface WorkflowModelConfig {
   videoDurationSeconds: number
   videoGenerateAudio: boolean
   videoInputMode: VideoInputMode
+  visualStyleId?: string | null
+  visualStyleName?: string | null
+  visualStylePrompt?: string | null
 }
 
 export const DEFAULT_WORKFLOW_MODEL_CONFIG: WorkflowModelConfig = {
   videoUnderstandingModel: 'doubao-seed-2-1-pro',
-  textModelKey: 'nori::nori-gpt',
-  imageModelKey: 'nori::nori-image',
-  videoModelKey: 'nori::norivideo2.5',
+  textModelKey: 'nori::nori-deepseek',
+  imageModelKey: 'nori::nori-image-fast',
+  videoModelKey: 'nori::wan3.0',
   textCreativity: 0.6,
+  imageAspectRatio: '16:9',
   imageResolution: 'auto',
   imageQuality: 'high',
   videoAspectRatio: '9:16',
-  videoResolution: '720p',
+  videoResolution: '480p',
   videoDurationSeconds: 5,
   videoGenerateAudio: true,
   videoInputMode: 'text',
+  visualStyleId: null,
+  visualStyleName: null,
+  visualStylePrompt: null,
+}
+
+/** Default video resolution and preferred model keys for the "Create Work / Create Workflow" step. */
+export const CREATE_WORKFLOW_DEFAULT_VIDEO_RESOLUTION = '480p' as const
+
+export const PREFERRED_CREATE_WORKFLOW_TEXT_MODEL_KEYS = [
+  'nori::nori-deepseek',
+  'openlux::deepseek-v4.1-flash',
+  'kuaizi::deepseek-v4-flash',
+  'nori::nori-gemini',
+  'openlux::gemini-3.6-flash',
+  'openlux::gemini-3-flash-preview',
+  'openlux::gemini-3.1-flash-lite',
+] as const
+
+export const PREFERRED_CREATE_WORKFLOW_IMAGE_MODEL_KEYS = [
+  'nori::nori-image-fast',
+  'nori::nori-image-mini',
+  'openlux::gpt-image-2.5-flare',
+  'openlux::gpt-image-2.5-flare-c',
+  'nori::nori-image-2.6',
+  'openlux::gpt-image-2.6-flare-c',
+] as const
+
+export const PREFERRED_CREATE_WORKFLOW_VIDEO_MODEL_KEYS = [
+  'nori::wan3.0',
+  'topenrouter::wan3.0-video',
+] as const
+
+/**
+ * Picks the default text LLM for creating a new workflow:
+ * prefers DeepSeek Flash (`nori::nori-deepseek` / `deepseek-v4.1-flash` / `deepseek-v4-flash`),
+ * then Gemini Flash / viewer fallback / first available.
+ */
+export function pickCreateWorkflowDefaultTextModelKey(
+  models: ReadonlyArray<{ modelKey: string; name?: string | null; available?: boolean }>,
+  fallbackPreferred?: string | null,
+): string {
+  const isAvailable = (model: { available?: boolean }) => model.available !== false
+  const exactDeepSeekKeys = [
+    'nori::nori-deepseek',
+    'openlux::deepseek-v4.1-flash',
+    'kuaizi::deepseek-v4-flash',
+  ] as const
+  for (const key of exactDeepSeekKeys) {
+    const exact = models.find((model) => model.modelKey === key && isAvailable(model))
+    if (exact) return exact.modelKey
+  }
+  const fuzzyDeepSeekFlash = models.find((model) => {
+    if (!isAvailable(model)) return false
+    const hay = `${model.modelKey} ${model.name || ''}`
+    return /(?:deepseek.*flash|nori-deepseek(?!-pro))/i.test(hay) && !/-(?:image|tts)/i.test(hay)
+  })
+  if (fuzzyDeepSeekFlash) return fuzzyDeepSeekFlash.modelKey
+  for (const key of PREFERRED_CREATE_WORKFLOW_TEXT_MODEL_KEYS) {
+    const exact = models.find((model) => model.modelKey === key && isAvailable(model))
+    if (exact) return exact.modelKey
+  }
+  const fuzzyGeminiFlash = models.find((model) => {
+    if (!isAvailable(model)) return false
+    const hay = `${model.modelKey} ${model.name || ''}`
+    return /(gemini.*flash|nori-gemini)/i.test(hay) && !/-(?:image|tts)/i.test(hay)
+  })
+  if (fuzzyGeminiFlash) return fuzzyGeminiFlash.modelKey
+  if (fallbackPreferred && models.some((model) => model.modelKey === fallbackPreferred && isAvailable(model))) {
+    return fallbackPreferred
+  }
+  const firstAvailable = models.find(isAvailable)
+  return firstAvailable?.modelKey
+    || models[0]?.modelKey
+    || fallbackPreferred
+    || PREFERRED_CREATE_WORKFLOW_TEXT_MODEL_KEYS[0]
+}
+
+/**
+ * Picks the default image model for creating a new workflow:
+ * strictly selects the cheapest available image model by `unitPriceCny` / `retailPriceCny`
+ * (tie-breaking by `PREFERRED_CREATE_WORKFLOW_IMAGE_MODEL_KEYS`), falling back to preferred keys.
+ */
+export function pickCreateWorkflowDefaultImageModelKey(
+  models: ReadonlyArray<{
+    modelKey: string
+    name?: string | null
+    available?: boolean
+    unitPriceCny?: number | null
+    retailPriceCny?: number | null
+  }>,
+  fallbackPreferred?: string | null,
+): string {
+  const isAvailable = (model: { available?: boolean }) => model.available !== false
+  const readPrice = (model: { unitPriceCny?: number | null; retailPriceCny?: number | null }): number | null => {
+    const raw = typeof model.unitPriceCny === 'number' ? model.unitPriceCny : model.retailPriceCny
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null
+  }
+  const prefRank = (key: string): number => {
+    const idx = PREFERRED_CREATE_WORKFLOW_IMAGE_MODEL_KEYS.indexOf(
+      key as (typeof PREFERRED_CREATE_WORKFLOW_IMAGE_MODEL_KEYS)[number],
+    )
+    return idx >= 0 ? idx : 999
+  }
+
+  const pricedAvailable = models
+    .filter((model) => isAvailable(model) && readPrice(model) !== null)
+    .map((model, idx) => ({ model, price: readPrice(model)!, idx }))
+  if (pricedAvailable.length > 0) {
+    pricedAvailable.sort((a, b) => {
+      if (Math.abs(a.price - b.price) >= 0.001) return a.price - b.price
+      const rankDiff = prefRank(a.model.modelKey) - prefRank(b.model.modelKey)
+      return rankDiff !== 0 ? rankDiff : a.idx - b.idx
+    })
+    return pricedAvailable[0].model.modelKey
+  }
+
+  for (const key of PREFERRED_CREATE_WORKFLOW_IMAGE_MODEL_KEYS) {
+    const exact = models.find((model) => model.modelKey === key && isAvailable(model))
+    if (exact) return exact.modelKey
+  }
+  if (fallbackPreferred && models.some((model) => model.modelKey === fallbackPreferred && isAvailable(model))) {
+    return fallbackPreferred
+  }
+  const firstAvailable = models.find(isAvailable)
+  return firstAvailable?.modelKey
+    || models[0]?.modelKey
+    || fallbackPreferred
+    || PREFERRED_CREATE_WORKFLOW_IMAGE_MODEL_KEYS[0]
+}
+
+/**
+ * Picks the default video model for creating a new video workflow work:
+ * prefers Wan 3.0 when available for the current viewer, and gracefully falls back
+ * to the viewer's configured default or first available model otherwise.
+ */
+export function pickCreateWorkflowDefaultVideoModelKey(
+  models: ReadonlyArray<{ modelKey: string; name?: string | null; available?: boolean }>,
+  fallbackPreferred?: string | null,
+): string {
+  const isAvailable = (model: { available?: boolean }) => model.available !== false
+  for (const key of PREFERRED_CREATE_WORKFLOW_VIDEO_MODEL_KEYS) {
+    const exact = models.find((model) => model.modelKey === key && isAvailable(model))
+    if (exact) return exact.modelKey
+  }
+  const standardWan3 = models.find((model) => {
+    if (!isAvailable(model)) return false
+    const haystack = `${model.modelKey} ${model.name || ''}`
+    return /(?:^|[^a-z0-9])wan\s*3(?:\.0)?(?:[^a-z0-9]|$)/i.test(haystack)
+      && !/prime|value/i.test(haystack)
+  })
+  if (standardWan3) return standardWan3.modelKey
+  const anyWan3 = models.find((model) =>
+    isAvailable(model) && /wan\s*3(?:\.0)?/i.test(`${model.modelKey} ${model.name || ''}`),
+  )
+  if (anyWan3) return anyWan3.modelKey
+  if (fallbackPreferred && models.some((model) => model.modelKey === fallbackPreferred && isAvailable(model))) {
+    return fallbackPreferred
+  }
+  const firstAvailable = models.find(isAvailable)
+  return firstAvailable?.modelKey
+    || models[0]?.modelKey
+    || fallbackPreferred
+    || PREFERRED_CREATE_WORKFLOW_VIDEO_MODEL_KEYS[0]
 }
 
 export interface ScriptAnalysisStageParams {
@@ -227,10 +442,23 @@ export interface ScriptAnalysisStageParams {
   targetStage?: 'script_rewrite' | 'asset_extraction' | null
 }
 
+export const WORKFLOW_TARGET_DURATION_MIN_SEC = 5
+export const WORKFLOW_TARGET_DURATION_MAX_SEC = 3600
+/** Default single-shot duration ceiling (seconds) for workflow storyboard & video generation unless overridden or bounded lower by the selected video model. */
+export const DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC = 15
+
 export interface ScriptRewriteStageParams {
   rewriteIntensity?: 'light' | 'medium' | 'heavy'
-  targetDurationSec?: number
+  /**
+   * Target total duration in seconds.
+   * - Positive number: explicit preset or custom target duration (`5..3600`).
+   * - `null`: explicitly follow source video / S1 original script duration (overrides any saved `durationTargetSec` or preset defaults).
+   * - `undefined`: omitted (inherits template / item defaults, otherwise follows source).
+   */
+  targetDurationSec?: number | null
   tone?: string
+  /** Whether S2 script rewrite should replace the original product with a specified e-commerce product. */
+  replaceProduct?: boolean
   productBrief?: {
     productName?: string
     sellingPoints?: string[]
@@ -238,12 +466,18 @@ export interface ScriptRewriteStageParams {
     ctaText?: string
   }
   customInstruction?: string
+  /** Optional 1-based chapter indices from a segmented long video; empty/omitted rewrites the full drama. */
+  chapterIndices?: number[]
 }
 
 export interface AssetExtractionStageParams {
   artStyle?: string
   preferWorkspaceReuse?: boolean
   autoGenerateImages?: boolean
+  /**
+   * @deprecated Asset extraction no longer caps asset counts per kind.
+   * Retained strictly for backward compatibility with legacy persisted snapshots.
+   */
   maxAssetsPerKind?: number
   customInstruction?: string
 }
@@ -251,16 +485,20 @@ export interface AssetExtractionStageParams {
 export interface StoryboardStageParams {
   targetShotCount?: number
   pacingStyle?: string
-  maxShotDurationSec?: number
+  maxShotDurationSec?: number | null
+  enforceMaxShotDurationSec?: boolean
   customInstruction?: string
 }
 
 export interface VideoGenStageParams {
+  videoModelKey?: string
   aspectRatio?: VideoAspectRatio
   resolution?: string
   durationSeconds?: number
   generateAudio?: boolean
   inputMode?: VideoInputMode
+  promptExtend?: boolean
+  referenceSyntax?: 'auto' | 'seedance' | 'wan'
   customInstruction?: string
 }
 
@@ -298,6 +536,7 @@ export interface WorkflowSkillModelPreferences {
   resolution?: string
   durationSeconds?: number
   generateAudio?: boolean
+  promptExtend?: boolean
   defaultStageParams?: Record<string, unknown> | null
 }
 
@@ -395,6 +634,8 @@ export interface BatchItemInputPayload {
   sourceVideoDurationSec?: number | null
   // Option B: Skip video analysis and paste/import an existing script directly
   skipVideoAnalysis?: boolean
+  /** Optional: when importing an existing script directly, skip S2 script rewrite and jump straight to S3 asset extraction. */
+  skipScriptRewrite?: boolean
   pastedScript?: string | null
   // Optional creative / commerce brief metadata
   aspectRatio?: VideoAspectRatio
@@ -423,6 +664,56 @@ export interface WorkflowQcReport {
 }
 
 // Stage 1: script_analysis -> OriginalScriptArtifact
+export const SCRIPT_DIALOGUE_DELIVERIES = [
+  'dialogue',
+  'offscreen',
+  'voiceover',
+  'inner_monologue',
+  'group',
+] as const
+
+export type ScriptDialogueDelivery = (typeof SCRIPT_DIALOGUE_DELIVERIES)[number]
+
+export const SCRIPT_DIALOGUE_DELIVERY_LABELS: Record<ScriptDialogueDelivery, string> = {
+  dialogue: '对白',
+  offscreen: '画外音',
+  voiceover: '旁白',
+  inner_monologue: '内心独白',
+  group: '群杂',
+}
+
+export const SCRIPT_DIALOGUE_SPANS = [
+  'single',
+  'continues_from_prev',
+  'continues_to_next',
+  'cross_beat',
+] as const
+
+export type ScriptDialogueSpan = (typeof SCRIPT_DIALOGUE_SPANS)[number]
+
+export const SCRIPT_DIALOGUE_SPAN_LABELS: Record<ScriptDialogueSpan, string> = {
+  single: '单镜',
+  continues_from_prev: '承接上镜',
+  continues_to_next: '延续下镜',
+  cross_beat: '跨多镜',
+}
+
+export interface ScriptDialogueLine {
+  /** 说话人称谓（角色名、旁白、画外音、众人等） */
+  speaker: string
+  /** 逐字台词文本（不含「说话人：」前缀） */
+  text: string
+  /** 发声方式：镜头内对白 / 画外音(OS) / 旁白(VO) / 内心独白 / 群杂 */
+  delivery: ScriptDialogueDelivery
+  /** 跨镜头衔接标记：单镜完整 / 承接上镜 / 延续下镜 / 跨多镜连续 */
+  span?: ScriptDialogueSpan
+  /** 可选语气或情绪标注（如「冷笑」「低声」「哽咽」） */
+  emotion?: string
+  /** 可选行级精确时间锚点（秒，用于一镜多台词精确定位） */
+  startSec?: number | null
+  endSec?: number | null
+}
+
 export interface OriginalScriptBeat {
   beatIndex: number
   startSec?: number | null
@@ -430,10 +721,90 @@ export interface OriginalScriptBeat {
   timecode?: string
   sceneHeading: string
   visualAction: string
+  /** 兼容汇总字段：由 dialogueLines 中对白/画外音/群杂行自动同步聚合 */
   dialogue: string
+  /** 兼容汇总字段：由 dialogueLines 中旁白/内心独白行自动同步聚合 */
   voiceover?: string
+  /** 结构化台词数组：完整表达一镜多台词、说话人、发声方式与跨镜头衔接 */
+  dialogueLines?: ScriptDialogueLine[]
   sfxOrMusic?: string
   hookNote?: string
+}
+
+export interface OriginalScriptChapter {
+  chapterIndex: number
+  title: string
+  startSec: number
+  endSec: number
+  timecode: string
+  summary: string
+  beatStartIndex: number
+  beatEndIndex: number
+}
+
+export interface LongVideoMeta {
+  segmented: boolean
+  videoEngine: VideoUnderstandingModelId
+  segmentCount: number
+  resumedSegments: number
+  durationSec: number
+  overlapSec: number
+  mergeModelKey?: string | null
+  characterAliases?: Record<string, string>
+}
+
+export interface LongVideoSegmentCheckpoint {
+  segmentIndex: number
+  startSec: number
+  endSec: number
+  coreStartSec: number
+  coreEndSec: number
+  status: 'completed' | 'failed'
+  title?: string
+  summary?: string
+  genre?: string
+  hookAnalysis?: string
+  characters?: Array<{
+    name: string
+    role: string
+    traits: string
+    visualNote?: string
+  }>
+  locations?: Array<{
+    name: string
+    description: string
+  }>
+  props?: Array<{
+    name: string
+    description: string
+  }>
+  beats: OriginalScriptBeat[]
+  cutHints?: number[]
+  model?: string
+  usage?: { inputTokens: number; outputTokens: number }
+  completedAt?: string
+  error?: string
+}
+
+export interface LongVideoAnalysisCheckpoint {
+  version: 1
+  storageKey: string
+  videoEngine: VideoUnderstandingModelId
+  durationSec: number
+  segmentCount: number
+  planHash: string
+  segments: Record<string, LongVideoSegmentCheckpoint>
+  updatedAt: string
+}
+
+export interface LongVideoProgressSummary {
+  mode: 'segmented'
+  totalSegments: number
+  completedSegments: number
+  failedSegments: number
+  currentPhase: 'downloading' | 'slicing' | 'analyzing' | 'merging' | 'completed'
+  durationSec: number
+  updatedAt: string
 }
 
 export interface OriginalScriptArtifact {
@@ -458,6 +829,8 @@ export interface OriginalScriptArtifact {
     description: string
   }>
   beats: OriginalScriptBeat[]
+  chapters?: OriginalScriptChapter[]
+  longVideoMeta?: LongVideoMeta
   fullScriptText: string
   editedScriptText?: string
   qc?: WorkflowQcReport
@@ -527,6 +900,14 @@ export interface WorkflowAssetImageVersion {
   createdAt: string
 }
 
+export const LOCATION_REVERSE_ANGLE_PROMPT = [
+  '基于参考图生成同一空间的反打视角：相机移动到原视角的正对面，朝原相机所在方向拍摄，呈现原相机背后原本不可见的那半个空间。该侧可能是墙面、窗、门洞，也可能是继续延伸的开放区域，依据原图的光影方向、镜面与玻璃中的反射、家具朝向、地面拼缝与吊顶灯具的延伸线判断，不得默认为一堵墙；若原图有直射光却看不到光源，应结合投影方向判断光源位于画外何处，仅当证据指向原相机背后时，反打图才呈现对应的窗、门洞或其他光源。',
+  '保持一致：空间的整体风格、装修档次、材质与色调、光源位置与色温、时间与氛围、镜头焦段、相机视高与透视强弱保持一致，并按照新机位重新建立透视关系。',
+  '保持连续：两个机位都能看到的部分（地面、顶面、两侧侧墙的重叠段、两机位之间的物体）与原图一致；原图中可见且空置的地面与墙面不得新增物体；按新机位重新计算各元素的左右位置，原图左侧墙在反打图中成为右侧墙，墙上的门窗与陈设跟着墙走，不得对调两面侧墙。这是三维空间的重新投影，不是对原图进行镜像或翻转。',
+  '合理推断：只在原图完全不可见的区域推断门窗、家具与陈设布局，需符合原图可推断出的空间结构与布局逻辑，风格与原图统一；开放或半开放空间不得在近处凭空立墙截断，应保持原图可推断的通透关系，延续原功能区或呈现有证据支持的相邻区域。',
+  '禁止：直接镜像或左右翻转原图；复刻原图构图；把原图中已可见的主体作为本图画面中心；无空间证据时默认生成一面正对镜头、平铺满画面的实墙。',
+].join('\n')
+
 export interface WorkflowAssetItem {
   id: string
   kind: WorkflowAssetKind
@@ -539,7 +920,16 @@ export interface WorkflowAssetItem {
   voiceMaterialTitle?: string | null
   voiceMaterialUrl?: string | null
   imagePrompt: string
-  aspectRatio: VideoAspectRatio
+  aspectRatio: Exclude<ImageAspectRatio, 'auto'> | VideoAspectRatio
+  aspectRatioCustomized?: boolean
+  /** Optional source asset ID when derived from an existing asset (e.g., character causal variant or location reverse-angle view). */
+  sourceAssetId?: string | null
+  /** Optional reference image (storageKey or URL) passed to image-to-image generation and retries. */
+  referenceImageUrl?: string | null
+  /** True when batch generation deferred this variant until its `sourceAssetId` base asset finishes generating. */
+  awaitingSourceAsset?: boolean
+  /** Actor who originally initiated Wave 1 generation, used to bill Wave 2 variant cascade accurately. */
+  requestedByActorId?: string | null
   status: WorkflowAssetImageStatus
   materialId?: string | null
   imageUrl?: string | null
@@ -568,6 +958,7 @@ export interface StoryboardShotItem {
   shotId: string
   shotIndex: number
   sceneIndex: number
+  sceneEndIndex?: number
   title: string
   durationSec: number
   shotType: string
@@ -619,9 +1010,11 @@ export interface VideoShotTake {
 }
 
 export interface VideoGenShotOverride {
+  videoModelKey?: string
   durationSeconds?: number
   prompt?: string
   inputMode?: VideoInputMode
+  generateAudio?: boolean
 }
 
 export interface VideoGenShotEntry {
@@ -635,6 +1028,27 @@ export interface VideoGenShotEntry {
   selectedTakeIndex: number
 }
 
+export type WorkflowExportKind = 'final_mp4' | 'jianying_project' | 'clips_zip'
+
+export interface WorkflowExportRecord {
+  kind: WorkflowExportKind
+  taskId: string | null
+  status: 'queued' | 'processing' | 'ready' | 'failed'
+  progress?: number
+  fingerprint: string
+  burnSubtitles?: boolean
+  storageKey?: string | null
+  materialId?: string | null
+  fileName?: string | null
+  fileSizeBytes?: number | null
+  durationMs?: number | null
+  clipCount?: number | null
+  warning?: string | null
+  error?: string | null
+  createdAt: string
+  completedAt?: string | null
+}
+
 export interface VideoGenArtifact {
   modelKey: string
   aspectRatio: VideoAspectRatio
@@ -646,6 +1060,7 @@ export interface VideoGenArtifact {
   totalCount: number
   pendingCount: number
   failedCount: number
+  exports?: Partial<Record<WorkflowExportKind, WorkflowExportRecord>>
   qc?: WorkflowQcReport
 }
 
@@ -660,6 +1075,7 @@ export interface BatchStageState {
   skillName?: string | null
   skillVersion?: number
   qcStatus?: WorkflowQcReport['status']
+  qcReport?: WorkflowQcReport
   attempt?: number
   modelKey?: string | null
   startedAt?: string | null
@@ -667,16 +1083,76 @@ export interface BatchStageState {
   durationMs?: number | null
   error?: string | null
   reviewNote?: string | null
+  /** Execution token owned specifically by this stage so concurrent async updates in other stages cannot invalidate it. */
+  executionKey?: string | null
   taskIds?: string[]
+  /** Append-only audit trail of all historical media task IDs across reruns so cost totals never drop prior billed tasks. */
+  historicalTaskIds?: string[]
   stale?: boolean
   staleReason?: string | null
   trialPending?: boolean
+  /** Token usage of the latest LLM/vision execution of this stage. */
+  usage?: WorkflowStageUsage
+  /** Catalog-priced CNY cost of the latest execution (absent when the model is unpriced). */
+  costCny?: number
+  /** Cumulative CNY cost across every execution of this stage, including regenerations. */
+  costCnyTotal?: number
+  /** Lightweight segmented analysis progress summary for long videos (> 5 min). */
+  longVideoProgress?: LongVideoProgressSummary | null
+}
+
+export interface WorkflowStageUsage {
+  inputTokens: number
+  outputTokens: number
+  calls: number
+}
+
+export type BatchCostBasis = 'charged' | 'frozen' | 'estimated'
+
+export interface BatchTaskCostEntry {
+  cny: number
+  basis: BatchCostBasis
+}
+
+export interface BatchItemCostDTO {
+  total: number
+  byStage: Record<WorkflowStage, number>
+  /** Portion of `byStage[stage]` still frozen/quoted for in-flight async tasks of that stage. */
+  pendingByStage?: Record<WorkflowStage, number>
+}
+
+export interface BatchItemEstimateDTO {
+  stages: Record<WorkflowStage, number | null>
+  assetImages: number | null
+  /** Rough cost of generating a single asset image with the current image model config. */
+  singleAssetImage?: number | null
+  /** Rough cost of generating one video take for each shot in this item (keyed by shotId). */
+  videoPerShot?: Record<string, number | null>
+  /** Rough cost of generating one video take by duration seconds (for live UI duration tweaks). */
+  videoByDuration?: Record<number, number | null>
+  /** Rough cost of generating one take for every shot in this item (used by 全部再抽一版). */
+  videoAllShots?: number | null
+}
+
+export interface BatchRunCostDTO {
+  currency: 'CNY'
+  total: number
+  byStage: Record<WorkflowStage, number>
+  items: Record<string, BatchItemCostDTO>
+  taskCosts: Record<string, BatchTaskCostEntry>
+  /** Per item, the rough cost of (re)running each stage with the current model config; null when unpriced. */
+  estimates: Record<string, BatchItemEstimateDTO>
+  /** Portion of `total` that is still a quote (frozen/estimated), not a settled charge. */
+  pendingCny: number
+  unpricedModels: string[]
+  generatedAt: string
 }
 
 export type BatchItemStageState = BatchStageState
 
 export interface BatchItemStageOutputs {
   script_analysis?: OriginalScriptArtifact
+  longVideoCheckpoint?: LongVideoAnalysisCheckpoint | null
   script_rewrite?: RewrittenScriptArtifact
   asset_extraction?: AssetsArtifact
   storyboard?: StoryboardArtifact
@@ -711,6 +1187,7 @@ export interface BatchRunDTO {
   templateId: string
   templateSnapshot: WorkflowTemplateSnapshot
   modelConfig: WorkflowModelConfig
+  modelDisplayNames?: Record<string, string>
   title: string
   track: string
   runMode: BatchRunMode
@@ -815,6 +1292,7 @@ export interface CreateInitialBatchRunForProjectInput {
   items?: BatchRunItemSeedInput[] | null
   // Backwards-friendly single-entry shortcut fields
   pastedScript?: string | null
+  skipScriptRewrite?: boolean
   sourceVideoMaterialId?: string | null
   sourceVideoStorageKey?: string | null
   sourceVideoUrl?: string | null
@@ -883,7 +1361,7 @@ export interface RunStageSkillTrialInput {
 
 export interface RunStageSkillTrialResult {
   stage: WorkflowStage
-  baseSkill: Pick<WorkflowSkillDTO, 'id' | 'slug' | 'name' | 'version'>
+  baseSkill: Pick<WorkflowSkillDTO, 'id' | 'slug' | 'name' | 'version'> | null
   trialOutput: unknown
   rawSkillPatch: StageSkillDraftPatch
   durationMs: number
@@ -1021,17 +1499,32 @@ function cleanStrList(value: unknown): string[] {
   return Array.from(new Set(value.map(cleanStr).filter(Boolean)))
 }
 
-export function normalizeVideoAspectRatio(value: unknown, fallback: VideoAspectRatio = '9:16'): VideoAspectRatio {
+export function isValidImageAspectRatioInput(value: unknown): value is ImageAspectRatio {
+  if (typeof value !== 'string') return false
+  const raw = value.trim()
+  return raw === 'auto' || (ALL_IMAGE_ASPECT_RATIO_VALUES as readonly string[]).includes(raw)
+}
+
+export function isValidVideoAspectRatioInput(value: unknown): value is VideoAspectRatio {
+  if (typeof value !== 'string') return false
+  return (VIDEO_ASPECT_RATIO_VALUES as readonly string[]).includes(value.trim())
+}
+
+export function normalizeVideoAspectRatio(
+  value: unknown,
+  fallback: VideoAspectRatio = DEFAULT_WORKFLOW_MODEL_CONFIG.videoAspectRatio,
+): VideoAspectRatio {
+  const raw = cleanStr(value)
   if (
-    value === '9:16'
-    || value === '16:9'
-    || value === '3:4'
-    || value === '4:3'
-    || value === '1:1'
-    || value === '21:9'
-    || value === 'adaptive'
+    raw === '9:16'
+    || raw === '16:9'
+    || raw === '3:4'
+    || raw === '4:3'
+    || raw === '1:1'
+    || raw === '21:9'
+    || raw === 'adaptive'
   ) {
-    return value
+    return raw
   }
   return fallback
 }
@@ -1075,6 +1568,27 @@ export function resolveVideoUnderstandingModelLabel(value: unknown): string {
   return VIDEO_UNDERSTANDING_MODEL_OPTIONS.find((item) => item.id === id)?.label || '豆包 Seed 2.1 Pro'
 }
 
+export function normalizeImageAspectRatio(
+  value: unknown,
+  fallback: ImageAspectRatio = DEFAULT_WORKFLOW_MODEL_CONFIG.imageAspectRatio,
+): ImageAspectRatio {
+  const raw = cleanStr(value)
+  if (raw === 'auto' || raw === 'adaptive') return 'auto'
+  if (
+    raw === '16:9'
+    || raw === '9:16'
+    || raw === '1:1'
+    || raw === '4:3'
+    || raw === '3:4'
+    || raw === '21:9'
+    || raw === '3:2'
+    || raw === '2:3'
+  ) {
+    return raw
+  }
+  return fallback
+}
+
 export function normalizeWorkflowModelConfig(
   raw?: Partial<WorkflowModelConfig> | Record<string, unknown> | null,
   fallback: WorkflowModelConfig = DEFAULT_WORKFLOW_MODEL_CONFIG,
@@ -1088,6 +1602,41 @@ export function normalizeWorkflowModelConfig(
       ? qualityRaw
       : fallback.imageQuality
 
+  const hasExplicitVisualStyle =
+    obj.visualStyleId !== undefined
+    || obj.visualStyleName !== undefined
+    || obj.visualStylePrompt !== undefined
+
+  let visualStyleId: string | null = fallback.visualStyleId ?? null
+  let visualStyleName: string | null = fallback.visualStyleName ?? null
+  let visualStylePrompt: string | null = fallback.visualStylePrompt ?? null
+
+  if (hasExplicitVisualStyle) {
+    const rawId = obj.visualStyleId === null ? '' : cleanStr(obj.visualStyleId)
+    const rawName = obj.visualStyleName === null ? '' : cleanStr(obj.visualStyleName).slice(0, 80)
+    const rawPrompt = obj.visualStylePrompt === null ? '' : cleanStr(obj.visualStylePrompt).slice(0, 1000)
+    if (!rawId && !rawPrompt) {
+      visualStyleId = null
+      visualStyleName = null
+      visualStylePrompt = null
+    } else {
+      const preset = rawId && rawId !== CUSTOM_VISUAL_STYLE_ID ? findWorkflowVisualStyle(rawId) : null
+      if (preset) {
+        visualStyleId = preset.id
+        visualStyleName = rawName || preset.name
+        visualStylePrompt = rawPrompt || preset.prompt
+      } else if (rawPrompt) {
+        visualStyleId = rawId || CUSTOM_VISUAL_STYLE_ID
+        visualStyleName = rawName || '自定义画面风格'
+        visualStylePrompt = rawPrompt
+      } else {
+        visualStyleId = null
+        visualStyleName = null
+        visualStylePrompt = null
+      }
+    }
+  }
+
   return {
     videoUnderstandingModel: normalizeVideoUnderstandingModel(
       obj.videoUnderstandingModel,
@@ -1099,17 +1648,142 @@ export function normalizeWorkflowModelConfig(
     textCreativity: Number.isFinite(creativityNum)
       ? Math.max(0, Math.min(1.2, Math.round(creativityNum * 100) / 100))
       : fallback.textCreativity,
+    imageAspectRatio: normalizeImageAspectRatio(obj.imageAspectRatio, fallback.imageAspectRatio),
     imageResolution: cleanStr(obj.imageResolution) || fallback.imageResolution,
     imageQuality,
     videoAspectRatio: normalizeVideoAspectRatio(obj.videoAspectRatio, fallback.videoAspectRatio),
     videoResolution: cleanStr(obj.videoResolution) || fallback.videoResolution,
     videoDurationSeconds: Number.isFinite(durationNum)
-      ? Math.max(2, Math.min(30, Math.round(durationNum)))
+      ? Math.max(2, Math.min(120, Math.round(durationNum)))
       : fallback.videoDurationSeconds,
     videoGenerateAudio: typeof obj.videoGenerateAudio === 'boolean'
       ? obj.videoGenerateAudio
       : fallback.videoGenerateAudio,
     videoInputMode: normalizeVideoInputMode(obj.videoInputMode, fallback.videoInputMode),
+    visualStyleId,
+    visualStyleName,
+    visualStylePrompt,
+  }
+}
+
+export function sanitizeTargetDurationSec(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null
+  const num = Number(value)
+  if (!Number.isFinite(num) || num <= 0) return null
+  return Math.max(
+    WORKFLOW_TARGET_DURATION_MIN_SEC,
+    Math.min(WORKFLOW_TARGET_DURATION_MAX_SEC, Math.round(num)),
+  )
+}
+
+function parseTimecodeTokenToSec(token: string): number | null {
+  const parts = token.trim().split(':').map((p) => Number(p))
+  if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isFinite(n) || n < 0)) {
+    return null
+  }
+  if (parts.length === 2) return parts[0] * 60 + parts[1]
+  return parts[0] * 3600 + parts[1] * 60 + parts[2]
+}
+
+function estimateSelectedChaptersDurationSec(
+  chapters: readonly OriginalScriptChapter[] | undefined,
+  selectedChapterIndices: readonly number[] | null | undefined,
+): number | null {
+  if (!chapters || chapters.length === 0 || !selectedChapterIndices || selectedChapterIndices.length === 0) {
+    return null
+  }
+  const wanted = new Set(
+    selectedChapterIndices.map((n) => Math.floor(Number(n))).filter((n) => Number.isFinite(n) && n >= 1),
+  )
+  if (wanted.size === 0) return null
+  let total = 0
+  let matchedAny = false
+  for (const ch of chapters) {
+    if (!wanted.has(ch.chapterIndex)) continue
+    if (
+      typeof ch.startSec === 'number'
+      && typeof ch.endSec === 'number'
+      && Number.isFinite(ch.startSec)
+      && Number.isFinite(ch.endSec)
+      && ch.endSec > ch.startSec
+    ) {
+      total += ch.endSec - ch.startSec
+      matchedAny = true
+      continue
+    }
+    const range = typeof ch.timecode === 'string' ? ch.timecode.split(/[-–—~至]/).map((s) => s.trim()) : []
+    if (range.length === 2) {
+      const start = parseTimecodeTokenToSec(range[0])
+      const end = parseTimecodeTokenToSec(range[1])
+      if (start !== null && end !== null && end > start) {
+        total += end - start
+        matchedAny = true
+      }
+    }
+  }
+  return matchedAny && total > 0 ? sanitizeTargetDurationSec(total) : null
+}
+
+export interface ResolvedStage2Duration {
+  mode: 'follow_source' | 'explicit'
+  targetSec: number
+  sourceSec: number | null
+}
+
+/**
+ * Resolves the effective Stage 2 rewrite target duration with explicit precedence:
+ * 1. `stageParams.targetDurationSec === null`: explicit "跟随原片" -> ALWAYS uses source duration
+ *    (`selectedChapters` -> `s1.estimatedDurationSec` -> `inputPayload.sourceVideoDurationSec`),
+ *    intentionally bypassing any `inputPayload.durationTargetSec` saved at creation time.
+ * 2. `stageParams.targetDurationSec` is a valid positive number: explicit preset/custom target duration.
+ * 3. `stageParams.targetDurationSec === undefined`: falls back to `inputPayload.durationTargetSec`,
+ *    then source duration, then 30s default.
+ */
+export function resolveStage2TargetDuration(params: {
+  stageParams?: Pick<ScriptRewriteStageParams, 'targetDurationSec' | 'chapterIndices'> | null
+  inputPayload?: Pick<BatchItemInputPayload, 'durationTargetSec' | 'sourceVideoDurationSec'> | null
+  s1?: Pick<OriginalScriptArtifact, 'estimatedDurationSec' | 'chapters'> | null
+  selectedChapterIndices?: readonly number[] | null
+}): ResolvedStage2Duration {
+  const chapterIndices = params.selectedChapterIndices ?? params.stageParams?.chapterIndices
+  const chapterSec = estimateSelectedChaptersDurationSec(params.s1?.chapters, chapterIndices)
+  const sourceSec =
+    chapterSec
+    ?? sanitizeTargetDurationSec(params.s1?.estimatedDurationSec)
+    ?? sanitizeTargetDurationSec(params.inputPayload?.sourceVideoDurationSec)
+    ?? null
+
+  const rawStageTarget = params.stageParams?.targetDurationSec
+  if (rawStageTarget === null) {
+    return {
+      mode: 'follow_source',
+      targetSec: sourceSec ?? 30,
+      sourceSec,
+    }
+  }
+
+  const explicitStageTarget = sanitizeTargetDurationSec(rawStageTarget)
+  if (explicitStageTarget !== null) {
+    return {
+      mode: 'explicit',
+      targetSec: explicitStageTarget,
+      sourceSec,
+    }
+  }
+
+  const itemTarget = sanitizeTargetDurationSec(params.inputPayload?.durationTargetSec)
+  if (itemTarget !== null) {
+    return {
+      mode: 'explicit',
+      targetSec: itemTarget,
+      sourceSec,
+    }
+  }
+
+  return {
+    mode: 'follow_source',
+    targetSec: sourceSec ?? 30,
+    sourceSec,
   }
 }
 
@@ -1126,14 +1800,12 @@ export function normalizeBatchItemInputPayload(raw?: Partial<BatchItemInputPaylo
     : null
   const hasVideo = Boolean(sourceVideoMaterialId || sourceVideoStorageKey || sourceVideoUrl)
   const skipVideoAnalysis = obj.skipVideoAnalysis === true || (!hasVideo && Boolean(pastedScript))
+  const skipScriptRewrite = obj.skipScriptRewrite === true
   const sourceType: BatchItemSourceType = skipVideoAnalysis
     ? 'pasted_script'
     : (hasVideo || obj.sourceType === 'video' ? 'video' : 'pasted_script')
 
-  const targetSecRaw = Number(obj.durationTargetSec)
-  const durationTargetSec = Number.isFinite(targetSecRaw) && targetSecRaw > 0
-    ? Math.max(8, Math.min(300, Math.round(targetSecRaw)))
-    : undefined
+  const durationTargetSec = sanitizeTargetDurationSec(obj.durationTargetSec) ?? undefined
 
   return {
     sourceType,
@@ -1143,6 +1815,7 @@ export function normalizeBatchItemInputPayload(raw?: Partial<BatchItemInputPaylo
     sourceVideoFileName,
     sourceVideoDurationSec,
     skipVideoAnalysis,
+    ...(skipScriptRewrite ? { skipScriptRewrite: true } : {}),
     pastedScript,
     aspectRatio: normalizeVideoAspectRatio(obj.aspectRatio, '9:16'),
     ...(durationTargetSec ? { durationTargetSec } : {}),
@@ -1177,6 +1850,844 @@ export function clampImagePrompt(prompt: string, maxChars = 900): string {
   return slice.trim()
 }
 
+export function normalizeScriptDialogueDelivery(
+  value: unknown,
+  fallback: ScriptDialogueDelivery = 'dialogue',
+): ScriptDialogueDelivery {
+  const raw = cleanStr(value).toLowerCase().replace(/\s+/g, '')
+  if (!raw) return fallback
+  if (raw === 'dialogue' || raw === 'dialog' || raw === 'onscreen' || raw === 'on_screen' || raw === 'speech' || raw === '对白' || raw === '台词' || raw === '对话' || raw === '入画对白') {
+    return 'dialogue'
+  }
+  if (raw === 'offscreen' || raw === 'off_screen' || raw === 'off-screen' || raw === 'os' || raw === 'o.s.' || raw === 'o.s' || raw === '画外音' || raw === '画外' || raw === '场外音' || raw === '电话音') {
+    return 'offscreen'
+  }
+  if (raw === 'voiceover' || raw === 'voice_over' || raw === 'voice-over' || raw === 'vo' || raw === 'v.o.' || raw === 'v.o' || raw === 'narration' || raw === 'narrator' || raw === '旁白' || raw === '解说' || raw === '口播' || raw === '画外旁白') {
+    return 'voiceover'
+  }
+  if (raw === 'inner_monologue' || raw === 'inner-monologue' || raw === 'monologue' || raw === 'inner' || raw === 'thought' || raw === 'internal' || raw === '内心独白' || raw === '内心' || raw === '心声' || raw === '独白' || raw === '内心os' || raw === '心理独白' || raw === '心里话') {
+    return 'inner_monologue'
+  }
+  if (raw === 'group' || raw === 'crowd' || raw === 'chorus' || raw === 'walla' || raw === '群杂' || raw === '众人' || raw === '齐声' || raw === '多人' || raw === '合' || raw === '合唱') {
+    return 'group'
+  }
+  return fallback
+}
+
+export function normalizeScriptDialogueSpan(value: unknown): ScriptDialogueSpan {
+  const raw = cleanStr(value).toLowerCase().replace(/\s+/g, '')
+  if (!raw || raw === 'single' || raw === '单镜' || raw === '本镜完整' || raw === '完整') {
+    return 'single'
+  }
+  if (raw === 'continues_from_prev' || raw === 'from_prev' || raw === 'prev' || raw === 'continue_prev' || raw === 'continued' || raw === '承接上镜' || raw === '承上镜' || raw === '承上' || raw === '续上镜' || raw === '续上' || raw === '接上镜') {
+    return 'continues_from_prev'
+  }
+  if (raw === 'continues_to_next' || raw === 'to_next' || raw === 'next' || raw === 'continue_next' || raw === 'continues' || raw === '延续下镜' || raw === '延下镜' || raw === '续下镜' || raw === '接下镜' || raw === '未完') {
+    return 'continues_to_next'
+  }
+  if (raw === 'cross_beat' || raw === 'cross-beat' || raw === 'cross_shot' || raw === 'cross-shot' || raw === 'both' || raw === 'continuing' || raw === '跨镜' || raw === '跨多镜' || raw === '跨镜头' || raw === '承上启下') {
+    return 'cross_beat'
+  }
+  return 'single'
+}
+
+const NON_CHARACTER_SPEAKERS = new Set([
+  '旁白', '解说', '口播', '画外音', '内心独白', '内心OS', '心声', '独白', '众人', '群杂', '大家', '围观群众', 'OS', 'VO',
+])
+
+export function isNamedCharacterSpeaker(speaker: string): boolean {
+  const trimmed = speaker.trim()
+  if (!trimmed) return false
+  return !NON_CHARACTER_SPEAKERS.has(trimmed) && !NON_CHARACTER_SPEAKERS.has(trimmed.toUpperCase())
+}
+
+function parseDialogueModifiers(tokens: string[]): {
+  delivery?: ScriptDialogueDelivery
+  span?: ScriptDialogueSpan
+  emotions: string[]
+} {
+  let delivery: ScriptDialogueDelivery | undefined
+  let span: ScriptDialogueSpan | undefined
+  const emotions: string[] = []
+  for (const rawToken of tokens) {
+    const token = rawToken.trim()
+    if (!token) continue
+    const d = normalizeScriptDialogueDelivery(token, 'dialogue')
+    const tokenLower = token.toLowerCase().replace(/\s+/g, '')
+    const isExplicitDialogue = tokenLower === 'dialogue' || tokenLower === '对白' || tokenLower === '台词' || tokenLower === '入画对白'
+    if (d !== 'dialogue' || isExplicitDialogue) {
+      delivery = d
+      continue
+    }
+    const s = normalizeScriptDialogueSpan(token)
+    if (s !== 'single' || tokenLower === '单镜' || tokenLower === 'single') {
+      span = s
+      continue
+    }
+    emotions.push(token)
+  }
+  return { delivery, span, emotions }
+}
+
+function splitModifierString(raw: string): string[] {
+  return raw
+    .split(/[·・/|、,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function parseSingleDialogueLineText(
+  rawLine: string,
+  defaultDelivery: ScriptDialogueDelivery,
+  defaultSpeaker = '',
+): ScriptDialogueLine | null {
+  let working = rawLine.trim()
+  if (!working) return null
+
+  let delivery: ScriptDialogueDelivery = defaultDelivery
+  let span: ScriptDialogueSpan = 'single'
+  const emotions: string[] = []
+
+  // Optional leading bracket tags such as "[画外音] 林莉：..." or "（承接上镜）旁白：..."
+  const leadingTagPattern = /^(?:\[([^\]]{1,24})\]|【([^】]{1,24})】|\(([^)]{1,24})\)|（([^）]{1,24})）)\s*/
+  let guard = 0
+  while (guard < 3) {
+    const match = working.match(leadingTagPattern)
+    if (!match) break
+    const tagContent = (match[1] || match[2] || match[3] || match[4] || '').trim()
+    const parsed = parseDialogueModifiers(splitModifierString(tagContent))
+    if (!parsed.delivery && !parsed.span) break
+    if (parsed.delivery) delivery = parsed.delivery
+    if (parsed.span) span = parsed.span
+    if (parsed.emotions.length > 0) emotions.push(...parsed.emotions)
+    working = working.slice(match[0].length).trim()
+    guard += 1
+  }
+
+  // Match "Speaker（optional modifiers）：text" or "Speaker: text"
+  const speakerColonPattern = /^([^\s:：，。！？、()（）[\]【】「」"“]{1,16})(?:\s*(?:\(([^)]{1,32})\)|（([^）]{1,32})）))?\s*[:：]\s*(.+)$/
+  const m = working.match(speakerColonPattern)
+  if (m) {
+    const rawSpeaker = m[1].trim()
+    const parenContent = (m[2] || m[3] || '').trim()
+    const text = m[4].trim()
+    if (!text) return null
+
+    if (parenContent) {
+      const parsed = parseDialogueModifiers(splitModifierString(parenContent))
+      if (parsed.delivery) delivery = parsed.delivery
+      if (parsed.span) span = parsed.span
+      if (parsed.emotions.length > 0) emotions.push(...parsed.emotions)
+    }
+
+    const speakerUpper = rawSpeaker.toUpperCase()
+    let speaker = rawSpeaker
+    if (rawSpeaker === '旁白' || rawSpeaker === '解说' || rawSpeaker === '口播' || rawSpeaker === '画外旁白' || speakerUpper === 'VO') {
+      delivery = 'voiceover'
+      speaker = '旁白'
+    } else if (rawSpeaker === '画外音' || rawSpeaker === '画外' || speakerUpper === 'OS') {
+      delivery = 'offscreen'
+      speaker = '画外音'
+    } else if (rawSpeaker === '内心独白' || rawSpeaker === '内心OS' || rawSpeaker === '心声' || rawSpeaker === '独白' || rawSpeaker === '心理独白') {
+      delivery = 'inner_monologue'
+      speaker = defaultSpeaker || '内心独白'
+    } else if (rawSpeaker === '众人' || rawSpeaker === '群杂' || rawSpeaker === '大家' || rawSpeaker === '围观群众') {
+      delivery = 'group'
+      speaker = rawSpeaker
+    }
+
+    const emotion = emotions.join(' · ')
+    return {
+      speaker,
+      text,
+      delivery,
+      ...(span !== 'single' ? { span } : {}),
+      ...(emotion ? { emotion } : {}),
+    }
+  }
+
+  // Unattributed plain line
+  const fallbackSpeaker = defaultSpeaker
+    || (delivery === 'voiceover' ? '旁白' : delivery === 'offscreen' ? '画外音' : delivery === 'inner_monologue' ? '内心独白' : delivery === 'group' ? '众人' : '')
+  const emotion = emotions.join(' · ')
+  return {
+    speaker: fallbackSpeaker,
+    text: working,
+    delivery,
+    ...(span !== 'single' ? { span } : {}),
+    ...(emotion ? { emotion } : {}),
+  }
+}
+
+/**
+ * Hydrates legacy `dialogue` + `voiceover` (+ optional top-level `speaker`) strings into
+ * structured `ScriptDialogueLine[]` without losing multi-line turns or delivery hints.
+ */
+export function parseLegacyBeatDialogueLines(params: {
+  dialogue?: string | null
+  voiceover?: string | null
+  speaker?: string | null
+}): ScriptDialogueLine[] {
+  const lines: ScriptDialogueLine[] = []
+  const defaultSpeaker = cleanStr(params.speaker)
+
+  const dialogueRaw = cleanStr(params.dialogue)
+  if (dialogueRaw) {
+    for (const part of dialogueRaw.split(/\r?\n/)) {
+      const parsed = parseSingleDialogueLineText(part, 'dialogue', defaultSpeaker)
+      if (parsed) lines.push(parsed)
+    }
+  }
+
+  const voiceoverRaw = cleanStr(params.voiceover)
+  if (voiceoverRaw) {
+    for (const part of voiceoverRaw.split(/\r?\n/)) {
+      const parsed = parseSingleDialogueLineText(part, 'voiceover', defaultSpeaker)
+      if (parsed) lines.push(parsed)
+    }
+  }
+
+  return lines
+}
+
+/**
+ * Normalizes raw LLM/API `dialogueLines` into strict `ScriptDialogueLine[]`, with seamless
+ * fallback to legacy `dialogue` / `voiceover` / `speaker` fields.
+ */
+export function normalizeScriptDialogueLines(
+  rawLines: unknown,
+  fallback?: { dialogue?: string | null; voiceover?: string | null; speaker?: string | null },
+): ScriptDialogueLine[] {
+  const normalized: ScriptDialogueLine[] = []
+  const defaultSpeaker = cleanStr(fallback?.speaker)
+
+  if (Array.isArray(rawLines)) {
+    for (const entry of rawLines) {
+      if (typeof entry === 'string') {
+        const parsed = parseSingleDialogueLineText(entry, 'dialogue', defaultSpeaker)
+        if (parsed) normalized.push(parsed)
+        continue
+      }
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const obj = entry as Record<string, unknown>
+      let text = cleanStr(obj.text ?? obj.line ?? obj.content ?? obj.dialogue)
+      if (!text) continue
+
+      const rawSpeaker = cleanStr(obj.speaker ?? obj.character ?? obj.role) || defaultSpeaker
+      const delivery = normalizeScriptDialogueDelivery(
+        obj.delivery ?? obj.type ?? obj.mode ?? obj.voiceType,
+        rawSpeaker === '旁白' || rawSpeaker === '解说'
+          ? 'voiceover'
+          : rawSpeaker === '画外音'
+            ? 'offscreen'
+            : rawSpeaker === '内心独白' || rawSpeaker === '心声'
+              ? 'inner_monologue'
+              : rawSpeaker === '众人' || rawSpeaker === '群杂'
+                ? 'group'
+                : 'dialogue',
+      )
+      const span = normalizeScriptDialogueSpan(obj.span ?? obj.continuity ?? obj.crossBeat)
+      const emotion = cleanStr(obj.emotion ?? obj.tone ?? obj.mood)
+      const speaker = rawSpeaker
+        || (delivery === 'voiceover'
+          ? '旁白'
+          : delivery === 'offscreen'
+            ? '画外音'
+            : delivery === 'inner_monologue'
+              ? '内心独白'
+              : delivery === 'group'
+                ? '众人'
+                : '')
+
+      // Strip redundant "Speaker：" prefix if LLM repeated speaker inside text
+      if (speaker) {
+        const escaped = speaker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const redundantPrefix = new RegExp(`^${escaped}\\s*[:：]\\s*`)
+        const stripped = text.replace(redundantPrefix, '').trim()
+        if (stripped) text = stripped
+      }
+
+      const startRaw = obj.startSec ?? obj.start_time
+      const endRaw = obj.endSec ?? obj.end_time
+      const startNum = startRaw !== undefined && startRaw !== null && startRaw !== '' ? Number(startRaw) : NaN
+      const endNum = endRaw !== undefined && endRaw !== null && endRaw !== '' ? Number(endRaw) : NaN
+
+      normalized.push({
+        speaker,
+        text,
+        delivery,
+        ...(span !== 'single' ? { span } : {}),
+        ...(emotion ? { emotion } : {}),
+        ...(Number.isFinite(startNum) && startNum >= 0 ? { startSec: startNum } : {}),
+        ...(Number.isFinite(endNum) && endNum >= 0 ? { endSec: endNum } : {}),
+      })
+    }
+  }
+
+  if (normalized.length > 0) {
+    // Preserve separate legacy voiceover if the model emitted both dialogueLines (only dialogue) and voiceover
+    const fallbackVo = cleanStr(fallback?.voiceover)
+    const hasVoInLines = normalized.some((l) => l.delivery === 'voiceover' || l.delivery === 'inner_monologue')
+    if (fallbackVo && !hasVoInLines) {
+      for (const part of fallbackVo.split(/\r?\n/)) {
+        const parsed = parseSingleDialogueLineText(part, 'voiceover', defaultSpeaker)
+        if (parsed) normalized.push(parsed)
+      }
+    }
+    return normalized
+  }
+
+  return parseLegacyBeatDialogueLines({
+    dialogue: fallback?.dialogue,
+    voiceover: fallback?.voiceover,
+    speaker: fallback?.speaker,
+  })
+}
+
+export function formatScriptDialogueLine(line: ScriptDialogueLine): string {
+  const text = line.text.trim()
+  if (!text) return ''
+  const speaker = line.speaker.trim()
+  const tags: string[] = []
+
+  if (line.delivery === 'offscreen' && speaker !== '画外音') {
+    tags.push(SCRIPT_DIALOGUE_DELIVERY_LABELS.offscreen)
+  } else if (line.delivery === 'voiceover' && speaker !== '旁白') {
+    tags.push(SCRIPT_DIALOGUE_DELIVERY_LABELS.voiceover)
+  } else if (line.delivery === 'inner_monologue' && speaker !== '内心独白') {
+    tags.push(SCRIPT_DIALOGUE_DELIVERY_LABELS.inner_monologue)
+  } else if (line.delivery === 'group' && speaker !== '众人' && speaker !== '群杂') {
+    tags.push(SCRIPT_DIALOGUE_DELIVERY_LABELS.group)
+  }
+
+  if (line.span && line.span !== 'single') {
+    tags.push(SCRIPT_DIALOGUE_SPAN_LABELS[line.span])
+  }
+  if (line.emotion?.trim()) {
+    tags.push(line.emotion.trim())
+  }
+
+  const tagStr = tags.length > 0 ? `（${tags.join(' · ')}）` : ''
+  if (speaker) return `${speaker}${tagStr}：${text}`
+  if (tagStr) return `${tagStr}${text}`
+  return text
+}
+
+/**
+ * Returns the structured dialogue lines of a beat, automatically hydrating legacy beats
+ * that only stored flat `dialogue` / `voiceover` strings.
+ */
+export function getBeatDialogueLines(beat: Pick<OriginalScriptBeat, 'dialogue' | 'voiceover' | 'dialogueLines'>): ScriptDialogueLine[] {
+  if (Array.isArray(beat.dialogueLines)) {
+    return beat.dialogueLines
+  }
+  return parseLegacyBeatDialogueLines({
+    dialogue: beat.dialogue,
+    voiceover: beat.voiceover,
+  })
+}
+
+/**
+ * Computes backward-compatible `dialogue` and `voiceover` summary strings from structured `dialogueLines`.
+ */
+export function deriveLegacyDialogueFields(lines: readonly ScriptDialogueLine[]): {
+  dialogue: string
+  voiceover?: string
+} {
+  const spokenParts: string[] = []
+  const voiceoverParts: string[] = []
+
+  for (const line of lines) {
+    const text = line.text.trim()
+    if (!text) continue
+    if (line.delivery === 'voiceover' || line.delivery === 'inner_monologue') {
+      const isPlainNarrator =
+        line.delivery === 'voiceover'
+        && (!line.speaker.trim() || line.speaker.trim() === '旁白')
+        && (!line.span || line.span === 'single')
+        && !line.emotion?.trim()
+      voiceoverParts.push(isPlainNarrator ? text : formatScriptDialogueLine(line))
+    } else {
+      spokenParts.push(formatScriptDialogueLine(line))
+    }
+  }
+
+  return {
+    dialogue: spokenParts.join('\n').trim(),
+    ...(voiceoverParts.length > 0 ? { voiceover: voiceoverParts.join('\n').trim() } : {}),
+  }
+}
+
+/**
+ * Updates a beat's structured `dialogueLines` and keeps `dialogue` / `voiceover` cleanly in sync.
+ */
+export function syncBeatDialogueFields(
+  beat: OriginalScriptBeat,
+  lines: readonly ScriptDialogueLine[],
+  options?: { preserveEmptyRows?: boolean },
+): OriginalScriptBeat {
+  const cleanedLines = (options?.preserveEmptyRows
+    ? lines.map((line) => ({ ...line }))
+    : lines
+        .filter((line) => line.text.trim().length > 0)
+        .map((line) => ({
+          speaker: line.speaker.trim(),
+          text: line.text.trim(),
+          delivery: normalizeScriptDialogueDelivery(line.delivery, 'dialogue'),
+          ...(line.span && line.span !== 'single' ? { span: normalizeScriptDialogueSpan(line.span) } : {}),
+          ...(line.emotion?.trim() ? { emotion: line.emotion.trim() } : {}),
+          ...(typeof line.startSec === 'number' && Number.isFinite(line.startSec) ? { startSec: line.startSec } : {}),
+          ...(typeof line.endSec === 'number' && Number.isFinite(line.endSec) ? { endSec: line.endSec } : {}),
+        })))
+
+  const derived = deriveLegacyDialogueFields(cleanedLines)
+  const next: OriginalScriptBeat = {
+    ...beat,
+    dialogue: derived.dialogue,
+    dialogueLines: cleanedLines,
+  }
+  if (derived.voiceover) {
+    next.voiceover = derived.voiceover
+  } else {
+    delete next.voiceover
+  }
+  return next
+}
+
+/**
+ * Formats a beat's speech lines for full-script / edited-script text export.
+ * Uses chronological `dialogueLines` when available; falls back to legacy `dialogue`/`voiceover`.
+ */
+export function formatBeatDialogueForScript(
+  beat: Pick<OriginalScriptBeat, 'dialogue' | 'voiceover' | 'dialogueLines'>,
+): string[] {
+  if (Array.isArray(beat.dialogueLines) && beat.dialogueLines.length > 0) {
+    const formatted = beat.dialogueLines
+      .map((line) => {
+        const rendered = formatScriptDialogueLine(line)
+        if (!rendered) return ''
+        if (!line.speaker.trim() && line.delivery === 'dialogue' && (!line.span || line.span === 'single') && !line.emotion?.trim()) {
+          return `对白：${rendered}`
+        }
+        return rendered
+      })
+      .filter(Boolean)
+    if (formatted.length > 0) return formatted
+  }
+  const fallback: string[] = []
+  if (beat.dialogue?.trim()) fallback.push(`对白：${beat.dialogue.trim()}`)
+  if (beat.voiceover?.trim()) fallback.push(`旁白：${beat.voiceover.trim()}`)
+  return fallback
+}
+
+function normalizeScriptSegmentTimecode(
+  rawTimecode: string | null | undefined,
+  startSec: number | null | undefined,
+  endSec: number | null | undefined,
+  cursorSec: number,
+  fallbackDurationSec: number,
+): { label: string; nextCursorSec: number } {
+  if (rawTimecode && rawTimecode.trim()) {
+    const parsed = parseExplicitTimecodeRange(rawTimecode)
+    if (parsed) {
+      return {
+        label: `${formatPastedScriptTimecode(parsed.startSec)}-${formatPastedScriptTimecode(parsed.endSec)}`,
+        nextCursorSec: Math.max(cursorSec, parsed.endSec),
+      }
+    }
+    const compact = rawTimecode.trim().replace(/\s*[-–—~至]\s*/g, '-')
+    return {
+      label: compact,
+      nextCursorSec: cursorSec + Math.max(2, Math.round(fallbackDurationSec)),
+    }
+  }
+  const start = typeof startSec === 'number' && Number.isFinite(startSec) && startSec >= 0
+    ? Math.round(startSec)
+    : Math.max(0, Math.round(cursorSec))
+  const end = typeof endSec === 'number' && Number.isFinite(endSec) && endSec > start
+    ? Math.round(endSec)
+    : start + Math.max(2, Math.round(fallbackDurationSec))
+  return {
+    label: `${formatPastedScriptTimecode(start)}-${formatPastedScriptTimecode(end)}`,
+    nextCursorSec: end,
+  }
+}
+
+function formatDialogueSpokenLinesForSegment(rawDialogue: string, rawVoiceover?: string): string[] {
+  const out: string[] = []
+  const pushDialogueLine = (rawLine: string) => {
+    const line = rawLine.trim()
+    if (!line) return
+    if (/^【(?:台词|旁白|画外音|内心独白|花字)】/.test(line)) {
+      out.push(line)
+      return
+    }
+    const cleaned = line.replace(/^(?:对白|台词)[：:]\s*/, '').trim()
+    const match = cleaned.match(/^([^：:「“"\n]{1,24}?)[：:]\s*(.+)$/)
+    if (match) {
+      const speaker = match[1].trim()
+      const spokenRaw = match[2].trim().replace(/^[“"「『]+|[”"」』]+$/g, '').trim()
+      if (!spokenRaw) return
+      if (/^(?:旁白|解说)$/.test(speaker)) {
+        out.push(`【旁白】：“${spokenRaw}”`)
+      } else if (/^(?:画外音|画外)$/.test(speaker)) {
+        out.push(`【画外音】：“${spokenRaw}”`)
+      } else if (/^(?:内心独白|独白)$/.test(speaker)) {
+        out.push(`【内心独白】：“${spokenRaw}”`)
+      } else {
+        out.push(`【台词】：${speaker}：“${spokenRaw}”`)
+      }
+      return
+    }
+    const stripped = cleaned.replace(/^[“"「『]+|[”"」』]+$/g, '').trim()
+    if (stripped) out.push(`【台词】：“${stripped}”`)
+  }
+
+  for (const line of (rawDialogue || '').split(/\r?\n/)) {
+    pushDialogueLine(line)
+  }
+  if (rawVoiceover && rawVoiceover.trim()) {
+    for (const line of rawVoiceover.split(/\r?\n/)) {
+      const trimmed = line.trim().replace(/^【?旁白】?[：:]?\s*/, '').replace(/^[“"「『]+|[”"」』]+$/g, '').trim()
+      if (trimmed) out.push(`【旁白】：“${trimmed}”`)
+    }
+  }
+  return out
+}
+
+function mergeLocationAndVisual(location: string | undefined, visualAction: string | undefined): string {
+  const loc = (location || '').trim()
+  const vis = (visualAction || '').trim()
+  if (!loc) return vis
+  if (!vis) return loc
+  const normLoc = loc.replace(/[\s，,。：:；;]+$/g, '')
+  if (normLoc && vis.startsWith(normLoc)) return vis
+  return `${normLoc}，${vis}`
+}
+
+/**
+ * Formats S1 original script into standard segmented screenplay text:
+ *   ### **第1段 [00:00-00:10]**
+ *   【场景】：...
+ *   【台词】：角色：“...”
+ */
+export function formatOriginalScriptSegments(
+  original: OriginalScriptArtifact | null | undefined,
+  fallbackPasted?: string | null,
+): string {
+  if (!original) return (fallbackPasted || '').trim()
+  const rawPreferred = (original.editedScriptText || original.fullScriptText || '').trim()
+  if (rawPreferred && (/###\s*\*{0,2}第\s*\d+\s*段/.test(rawPreferred) || /【场景】\s*[：:]/.test(rawPreferred))) {
+    return rawPreferred
+  }
+  const beats = Array.isArray(original.beats) ? original.beats : []
+  if (beats.length === 0) return rawPreferred || (fallbackPasted || '').trim()
+
+  const fallbackPerBeatSec = original.estimatedDurationSec > 0
+    ? Math.max(4, Math.round(original.estimatedDurationSec / beats.length))
+    : 10
+  let cursorSec = 0
+  const blocks: string[] = []
+  beats.forEach((beat, idx) => {
+    const tc = normalizeScriptSegmentTimecode(
+      beat.timecode,
+      beat.startSec,
+      beat.endSec,
+      cursorSec,
+      fallbackPerBeatSec,
+    )
+    cursorSec = tc.nextCursorSec
+    const lines: string[] = [`### **第${idx + 1}段 [${tc.label}]**`]
+    const sceneLine = mergeLocationAndVisual(beat.sceneHeading, beat.visualAction)
+    if (sceneLine) lines.push(`【场景】：${sceneLine}`)
+    const structured = getBeatDialogueLines(beat)
+    if (structured.length > 0) {
+      for (const dl of structured) {
+        const text = dl.text.trim().replace(/^[“"「『]+|[”"」』]+$/g, '').trim()
+        if (!text) continue
+        const speaker = dl.speaker.trim()
+        if (dl.delivery === 'voiceover') {
+          lines.push(`【旁白】：“${text}”`)
+        } else if (dl.delivery === 'inner_monologue') {
+          lines.push(`【内心独白】：${speaker ? `${speaker}：` : ''}“${text}”`)
+        } else if (dl.delivery === 'offscreen') {
+          lines.push(`【画外音】：${speaker ? `${speaker}：` : ''}“${text}”`)
+        } else if (speaker) {
+          lines.push(`【台词】：${speaker}：“${text}”`)
+        } else {
+          lines.push(`【台词】：“${text}”`)
+        }
+      }
+    } else {
+      lines.push(...formatDialogueSpokenLinesForSegment(beat.dialogue, beat.voiceover))
+    }
+    blocks.push(lines.join('\n'))
+  })
+  return blocks.join('\n\n').trim()
+}
+
+/**
+ * Formats S2 rewritten script into standard segmented screenplay text matching the
+ * side-by-side script adaptation layout (`### **第N段 [MM:SS-MM:SS]**`, `【场景】：...`, `【台词】：...`).
+ */
+export function formatRewrittenScriptSegments(
+  artifact: Pick<RewrittenScriptArtifact, 'scenes' | 'fullScriptText'>,
+  originalBeats?: readonly OriginalScriptBeat[],
+): string {
+  const scenes = Array.isArray(artifact.scenes) ? artifact.scenes : []
+  if (scenes.length === 0) return (artifact.fullScriptText || '').trim()
+
+  const origByBeatId = new Map<string, OriginalScriptBeat>()
+  if (Array.isArray(originalBeats)) {
+    for (const beat of originalBeats) {
+      origByBeatId.set(String(beat.beatIndex), beat)
+    }
+  }
+
+  let cursorSec = 0
+  const blocks: string[] = []
+  scenes.forEach((sc, idx) => {
+    const dur = Math.max(2, Math.round(Number(sc.durationSec) || 10))
+    const alignedBeat = sc.sourceBeatId ? origByBeatId.get(String(sc.sourceBeatId).trim()) : undefined
+    let startSec = cursorSec
+    let endSec = cursorSec + dur
+    if (alignedBeat) {
+      const parsed = alignedBeat.timecode ? parseExplicitTimecodeRange(alignedBeat.timecode) : null
+      if (parsed && parsed.endSec > parsed.startSec && Math.abs((parsed.endSec - parsed.startSec) - dur) <= 2 && parsed.startSec >= cursorSec - 1) {
+        startSec = parsed.startSec
+        endSec = parsed.endSec
+      }
+    }
+    cursorSec = endSec
+
+    const lines: string[] = [
+      `### **第${idx + 1}段 [${formatPastedScriptTimecode(startSec)}-${formatPastedScriptTimecode(endSec)}]**`,
+    ]
+    const sceneLine = mergeLocationAndVisual(sc.location, sc.visualAction)
+    if (sceneLine) lines.push(`【场景】：${sceneLine}`)
+    lines.push(...formatDialogueSpokenLinesForSegment(sc.dialogue, sc.voiceover))
+    if (sc.onscreenText && sc.onscreenText.trim()) {
+      lines.push(`【花字】：${sc.onscreenText.trim()}`)
+    }
+    blocks.push(lines.join('\n'))
+  })
+  return blocks.join('\n\n').trim()
+}
+
+/**
+ * Parses an edited segmented screenplay (`### **第N段 [MM:SS-MM:SS]**` / `【场景】：...` / `【台词】：...`)
+ * back into `RewrittenScriptScene[]` while preserving alignment metadata from `existingScenes`.
+ */
+export function parseSegmentedRewrittenScript(
+  scriptText: string,
+  existingScenes: readonly RewrittenScriptScene[] = [],
+): RewrittenScriptScene[] {
+  const trimmed = (scriptText || '').trim()
+  if (!trimmed) return [...existingScenes]
+
+  const segmentHeaderRe = /^(?:#{1,4}\s*\*{0,2}\s*第\s*\d+\s*[段场幕节].*|【(?:场|段|拍)\s*\d+[^】]*】|场景\s*\d+\s*[·:：].*)$/
+  const rawLines = trimmed.split(/\r?\n/)
+  const hasExplicitHeaders = rawLines.some((line) => segmentHeaderRe.test(line.trim()))
+
+  const chunks: Array<{ header: string; bodyLines: string[] }> = []
+  if (hasExplicitHeaders) {
+    let current: { header: string; bodyLines: string[] } | null = null
+    for (const rawLine of rawLines) {
+      const line = rawLine.trim()
+      if (!line) continue
+      if (segmentHeaderRe.test(line)) {
+        if (current) chunks.push(current)
+        current = { header: line, bodyLines: [] }
+      } else {
+        if (!current) current = { header: '', bodyLines: [] }
+        current.bodyLines.push(line)
+      }
+    }
+    if (current) chunks.push(current)
+  } else {
+    const paragraphs = trimmed.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean)
+    for (const para of paragraphs) {
+      const pLines = para.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+      if (pLines.length > 0) chunks.push({ header: '', bodyLines: pLines })
+    }
+  }
+
+  const parsedScenes: RewrittenScriptScene[] = []
+  chunks.forEach((chunk, idx) => {
+    const prev = existingScenes[idx]
+    const tcRange = parseExplicitTimecodeRange(chunk.header)
+    let durationSec = prev?.durationSec || 10
+    if (tcRange && tcRange.endSec > tcRange.startSec) {
+      durationSec = Math.max(2, Math.min(180, Math.round(tcRange.endSec - tcRange.startSec)))
+    } else {
+      const secMatch = chunk.header.match(/(\d+)\s*[s秒]/)
+      if (secMatch) {
+        const parsedSec = Number.parseInt(secMatch[1], 10)
+        if (Number.isFinite(parsedSec) && parsedSec >= 2 && parsedSec <= 180) durationSec = parsedSec
+      }
+    }
+
+    const visualParts: string[] = []
+    const dialogueParts: string[] = []
+    const voiceoverParts: string[] = []
+    const onscreenParts: string[] = []
+
+    for (const line of chunk.bodyLines) {
+      const sceneMatch = line.match(/^【?(?:场景|画面)】?[：:]\s*(.+)$/)
+      if (sceneMatch) {
+        visualParts.push(sceneMatch[1].trim())
+        continue
+      }
+      const dialogueMatch = line.match(/^【?(?:台词|对白)】?[：:]\s*(.+)$/)
+      if (dialogueMatch) {
+        dialogueParts.push(dialogueMatch[1].trim())
+        continue
+      }
+      const offscreenMatch = line.match(/^【?(?:画外音|画外)】?[：:]\s*(.+)$/)
+      if (offscreenMatch) {
+        const body = offscreenMatch[1].trim()
+        dialogueParts.push(body.includes('：') || body.includes(':') ? body.replace(/([：:])/, '（画外音）$1') : `画外音：${body}`)
+        continue
+      }
+      const voMatch = line.match(/^【?(?:旁白|内心独白|独白)】?[：:]\s*(.+)$/)
+      if (voMatch) {
+        voiceoverParts.push(voMatch[1].trim().replace(/^[“"「『]+|[”"」』]+$/g, '').trim())
+        continue
+      }
+      const textMatch = line.match(/^【?(?:花字|字幕)】?[：:]\s*(.+)$/)
+      if (textMatch) {
+        onscreenParts.push(textMatch[1].trim())
+        continue
+      }
+      // Heuristic: speaker：“line” -> dialogue, otherwise visual action
+      if (/^[^：:，,。；;\n]{1,18}[：:]\s*[“"「『]/.test(line)) {
+        dialogueParts.push(line)
+      } else {
+        visualParts.push(line)
+      }
+    }
+
+    const fullVisual = visualParts.join('；').trim()
+    let location = prev?.location || ''
+    if (fullVisual) {
+      const firstSeg = fullVisual.split(/[，,；;。：:]/)[0]?.trim() || ''
+      if (firstSeg && firstSeg.length >= 2 && firstSeg.length <= 28) {
+        location = firstSeg
+      } else if (!location) {
+        location = `场景 ${idx + 1}`
+      }
+    } else if (!location) {
+      location = `场景 ${idx + 1}`
+    }
+
+    const dialogue = dialogueParts.join('\n').trim()
+    const voiceover = voiceoverParts.join('\n').trim()
+    const onscreenText = onscreenParts.join('\n').trim()
+
+    parsedScenes.push({
+      sceneIndex: idx + 1,
+      ...(prev?.sourceBeatId ? { sourceBeatId: prev.sourceBeatId } : {}),
+      location,
+      beat: prev?.beat || `第${idx + 1}段`,
+      visualAction: fullVisual || prev?.visualAction || '',
+      dialogue,
+      ...(voiceover ? { voiceover } : {}),
+      ...(onscreenText ? { onscreenText } : {}),
+      ...(prev?.highlightNote ? { highlightNote: prev.highlightNote } : {}),
+      durationSec,
+    })
+  })
+
+  return parsedScenes.length > 0 ? parsedScenes : [...existingScenes]
+}
+
+function formatPastedScriptTimecode(sec: number): string {
+  const safe = Math.max(0, Math.round(sec))
+  const hours = Math.floor(safe / 3600)
+  const mins = Math.floor((safe % 3600) / 60)
+  const secs = safe % 60
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+}
+
+function parseExplicitTimecodeRange(text: string): { startSec: number; endSec: number } | null {
+  const match = text.match(/(\d{1,2}:\d{2}(?::\d{2})?)(?:[.,]\d{1,3})?\s*(?:-->|[-–—~至])\s*(\d{1,2}:\d{2}(?::\d{2})?)/)
+  if (!match) return null
+  const startSec = parseTimecodeTokenToSec(match[1])
+  const endSec = parseTimecodeTokenToSec(match[2])
+  if (startSec === null || endSec === null || endSec < startSec) return null
+  return { startSec, endSec }
+}
+
+function estimatePastedBeatDurationSec(
+  visualAction: string,
+  structuredLines: readonly ScriptDialogueLine[],
+): number {
+  const dialogueChars = structuredLines.reduce(
+    (sum, line) => sum + line.text.replace(/[\s“”"'‘’《》【】()（）]/g, '').length,
+    0,
+  )
+  const actionChars = visualAction.replace(/\s+/g, '').length
+  if (dialogueChars > 0) {
+    const speechSec = dialogueChars / 5.5
+    const actionSec = actionChars > 0 ? Math.min(8, Math.max(1.8, actionChars / 24)) : 1.2
+    return Math.max(3, Math.round(speechSec + actionSec))
+  }
+  if (actionChars > 0) {
+    return Math.max(3, Math.min(20, Math.round(actionChars / 18) + 2))
+  }
+  return 4
+}
+
+function parseSceneHeadingMeta(rawHeading: string): {
+  sceneHeading: string
+  locationName: string | null
+  castNames: string[]
+} {
+  const cleanedHeading = rawHeading.replace(/^#+\s*/, '').trim()
+  const pipeParts = cleanedHeading.split(/[｜|]/).map((p) => p.trim()).filter(Boolean)
+  const leftPart = pipeParts[0] || cleanedHeading
+  const castPart = pipeParts.length > 1 ? pipeParts.slice(1).join('、') : ''
+
+  // Extract location name from patterns like "场景1：海上（小木船与游轮）" or "【场1 · 写字楼茶水间】"
+  let locationCandidate = leftPart
+    .replace(/^[【[]\s*/, '')
+    .replace(/\s*[】\]]$/, '')
+    .replace(/^(?:第\s*\d+\s*[场幕镜集]|场景\s*\d+|场次\s*\d+|场\s*\d+|幕\s*\d+|镜\s*\d+|Scene\s*\d+|Shot\s*\d+|S\d+)\s*[:：·•\-—\s]*/i, '')
+    .trim()
+  // Strip optional leading timecode inside heading
+  locationCandidate = locationCandidate
+    .replace(/^\d{1,2}:\d{2}(?::\d{2})?\s*[-–—~至]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[·•\-—\s]*/, '')
+    .trim()
+  const locationName =
+    locationCandidate.length >= 2 && locationCandidate.length <= 40 && !/^段落\s*\d+$/.test(locationCandidate)
+      ? locationCandidate
+      : null
+
+  const castNames: string[] = []
+  if (castPart) {
+    for (const token of castPart.split(/[、,，/]+/)) {
+      const normalized = token.replace(/[（(][^）)]{0,16}[）)]/g, '').trim()
+      if (
+        normalized.length >= 1
+        && normalized.length <= 12
+        && !/(?:们|群众|众人|群杂|路人|围观)$/.test(normalized)
+        && isNamedCharacterSpeaker(normalized)
+      ) {
+        castNames.push(normalized)
+      }
+    }
+  }
+
+  return {
+    sceneHeading: cleanedHeading,
+    locationName,
+    castNames,
+  }
+}
+
 /**
  * Deterministically converts a user-pasted script into a clean `OriginalScriptArtifact`
  * so users can skip Stage 1 video analysis completely and jump straight to Stage 2 or Stage 3.
@@ -1187,48 +2698,346 @@ export function buildOriginalScriptFromPastedText(params: {
   durationTargetSec?: number
 }): OriginalScriptArtifact {
   const fullScriptText = params.pastedScript.replace(/\r\n?/g, '\n').trim()
-  const blocks = fullScriptText
+  const rawBlocks = fullScriptText
     .split(/\n{2,}/)
     .map((block) => block.trim())
     .filter(Boolean)
 
-  const characterNames = new Set<string>()
-  const dialogueSpeakerPattern = /^([^\s:：，。！？、()（）「」"“]{1,10})\s*[:：]\s*(.+)$/
+  const headingPattern = /^(?:场次|场景|场\s*\d+|幕\s*\d+|镜\s*\d+|第\s*[0-9一二三四五六七八九十百]+\s*[场幕镜集段拍]|Scene|Shot|S\d+|【|\[|#)/i
+  const explicitSceneHeadingPattern =
+    /^(?:#{1,6}\s*\*{0,2}\s*|【\s*|\[)?(?:(?:场次|场景|场|幕|镜)\s*[0-9一二三四五六七八九十百]+|第\s*[0-9一二三四五六七八九十百]+\s*[场幕镜段拍]|(?:Scene|Shot)\s*\d+|S\d+(?=[\s:：·•\]】]|$))(?:[\s:：·•\-—.\[\]()（）【】\*\uff5c|]|$)/i
+  const actionMarkerPattern = /^(?:【(?:场景与动作|场景动作|画面与动作|画面|动作|镜头|演出|场景描述|旁白画面)】|\[(?:场景与动作|画面|动作|镜头)\]|(?:画面|动作|场景与动作|镜头)\s*[:：])\s*(.*)$/
+  const metadataLabelPattern = /^(?:画面|动作|场景|场次|场\d+|镜\d+|地点|音效|配乐|声音|音效\/配乐|字幕|镜头|时间|时间码|花字|亮点|钩子|备注|情绪|景别|运镜)$/
+  const taggedOrSpeakerLinePattern = /^(?:(?:\[[^\]]{1,24}\]|【[^】]{1,24}】|\([^)]{1,24}\)|（[^）]{1,24}）)\s*)*([^\s:：，。！？、()（）[\]【】「」"“]{1,16})(?:\s*(?:\([^)]{1,32}\)|（[^）]{1,32}）))?\s*[:：]\s*(.+)$/
+  const preambleHeaderPattern =
+    /^(?:#{1,6}\s*\*{0,2}\s*|【\s*|\[)?(?:人物|角色|主角|配角|演员|卡司|道具|物品|产品|商品|故事|剧情|背景|梗概|简介|大纲|提要|卖点|亮点|风格|说明|备注|前言|导语|目录|总览|设定|片名|剧名|标题|创作|基础信息|剧本信息)/i
+  const preambleMetaKeyPattern =
+    /^(?:\*{0,2}(?:片名|剧名|标题|题材|类型|风格|画风|时长|集数|字数|人物|角色|主角|配角|演员|道具|产品|商品|卖点|核心卖点|背景|故事背景|梗概|剧情梗概|简介|故事简介|大纲|提要|亮点|核心冲突|主题|受众|平台|备注|说明)\*{0,2})\s*[:：]/i
+  const dividerOnlyPattern = /^[-*_=\s]+$/
+  const quotedDialogueLinePattern =
+    /^[^\s:：，。！？、()（）[\]【】「」"“]{1,16}(?:\s*(?:\([^)]{1,32}\)|（[^）]{1,32}）))?\s*[:：]\s*[“"「『]/m
 
-  const beats: OriginalScriptBeat[] = (blocks.length > 0 ? blocks : [fullScriptText]).slice(0, 30).map((block, idx) => {
-    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean)
-    const firstLine = lines[0] || ''
-    const looksLikeHeading = /^(?:场次|场景|场\s*\d+|幕\s*\d+|镜\s*\d+|第\s*\d+\s*[场幕镜集]|Scene|Shot|S\d+|【|\[|#)/i.test(firstLine)
-    const sceneHeading = looksLikeHeading ? firstLine.replace(/^#+\s*/, '') : `段落 ${idx + 1}`
-    const bodyLines = looksLikeHeading ? lines.slice(1) : lines
-
-    const dialogueLines: string[] = []
-    const actionLines: string[] = []
-    for (const line of bodyLines) {
-      const m = line.match(dialogueSpeakerPattern)
-      if (m && !/^(画面|动作|场景|场次|场\d+|镜\d+|地点|旁白|音效|字幕|镜头|时间|花字|亮点|备注)/.test(m[1])) {
-        characterNames.add(m[1])
-        dialogueLines.push(line)
+  // Split blocks on blank lines AND right before single-newline explicit scene headings so
+  // preamble text above "## 场景1..." never gets merged into Beat #1.
+  const splitBlocks: string[] = []
+  for (const rawParagraph of rawBlocks) {
+    const paraLines = rawParagraph.split('\n').map((l) => l.trim()).filter(Boolean)
+    if (paraLines.length === 0) continue
+    let current: string[] = []
+    for (const line of paraLines) {
+      if (
+        current.length > 0
+        && explicitSceneHeadingPattern.test(line)
+        && !actionMarkerPattern.test(line)
+      ) {
+        splitBlocks.push(current.join('\n'))
+        current = [line]
       } else {
-        actionLines.push(line)
+        current.push(line)
       }
     }
+    if (current.length > 0) splitBlocks.push(current.join('\n'))
+  }
 
-    return {
-      beatIndex: idx + 1,
-      sceneHeading,
-      visualAction: actionLines.join(' ').trim() || bodyLines.join(' ').trim() || block,
-      dialogue: dialogueLines.join('\n').trim(),
-      hookNote: idx === 0 ? '跳过视频解析，直接导入原剧本开场段落' : undefined,
+  // Merge standalone explicit scene-heading lines ("## 场景1：...\n\n【场景与动作】...") with their body block
+  // so Markdown blank lines after headings don't spawn empty 4s heading-only beats.
+  const mergedBlocks: string[] = []
+  for (let i = 0; i < splitBlocks.length; i += 1) {
+    const cur = splitBlocks[i]
+    const curLines = cur.split('\n').map((l) => l.trim()).filter(Boolean)
+    if (
+      curLines.length === 1
+      && explicitSceneHeadingPattern.test(curLines[0])
+      && !actionMarkerPattern.test(curLines[0])
+      && i + 1 < splitBlocks.length
+    ) {
+      const nextFirstLine = splitBlocks[i + 1].split('\n').map((l) => l.trim()).find(Boolean) || ''
+      if (
+        !explicitSceneHeadingPattern.test(nextFirstLine)
+        && !preambleHeaderPattern.test(nextFirstLine)
+        && !dividerOnlyPattern.test(nextFirstLine)
+      ) {
+        mergedBlocks.push(`${cur}\n${splitBlocks[i + 1]}`)
+        i += 1
+        continue
+      }
     }
-  })
+    mergedBlocks.push(cur)
+  }
 
-  const charCount = fullScriptText.length
-  const inferredDuration = params.durationTargetSec
-    || Math.max(15, Math.min(180, Math.round(charCount / 7)))
+  // Strip pure setup/preamble blocks (title, metadata, cast bios, synopsis, dividers) before the first
+  // explicit scene heading so they never become junk beats or inflate estimatedDurationSec.
+  let inferredBlockTitle = ''
+  let effectiveBlocks = mergedBlocks.length > 0 ? mergedBlocks : [fullScriptText]
+  const firstSceneBlockIdx = effectiveBlocks.findIndex((block) => {
+    const firstLine = block.split('\n').map((l) => l.trim()).find(Boolean) || ''
+    return explicitSceneHeadingPattern.test(firstLine) && !actionMarkerPattern.test(firstLine)
+  })
+  if (firstSceneBlockIdx > 0) {
+    const firstBlockFirstLine = effectiveBlocks[0].split('\n').map((l) => l.trim()).find(Boolean) || ''
+    if (
+      firstBlockFirstLine.length > 0
+      && firstBlockFirstLine.length <= 40
+      && !dividerOnlyPattern.test(firstBlockFirstLine)
+      && !preambleHeaderPattern.test(firstBlockFirstLine)
+      && !preambleMetaKeyPattern.test(firstBlockFirstLine)
+      && !taggedOrSpeakerLinePattern.test(firstBlockFirstLine)
+      && !actionMarkerPattern.test(firstBlockFirstLine)
+    ) {
+      inferredBlockTitle = firstBlockFirstLine.replace(/^#+\s*/, '').trim()
+    }
+    const keptBeforeScene = effectiveBlocks.slice(0, firstSceneBlockIdx).filter((block) => {
+      if (dividerOnlyPattern.test(block)) return false
+      const lines = block.split('\n').map((l) => l.trim()).filter(Boolean)
+      if (lines.length === 0) return false
+      if (preambleHeaderPattern.test(lines[0])) return false
+      const looksLikeRealSceneContent =
+        lines.some((l) => actionMarkerPattern.test(l))
+        || parseExplicitTimecodeRange(block) !== null
+        || quotedDialogueLinePattern.test(block)
+      return looksLikeRealSceneContent
+    })
+    effectiveBlocks = [...keptBeforeScene, ...effectiveBlocks.slice(firstSceneBlockIdx)]
+  } else if (firstSceneBlockIdx === -1 && effectiveBlocks.length >= 2) {
+    const firstLines = effectiveBlocks[0].split('\n').map((l) => l.trim()).filter(Boolean)
+    const secondFirstLine = effectiveBlocks[1].split('\n').map((l) => l.trim()).find(Boolean) || ''
+    if (
+      firstLines.length === 1
+      && firstLines[0].length <= 40
+      && !taggedOrSpeakerLinePattern.test(firstLines[0])
+      && !actionMarkerPattern.test(firstLines[0])
+      && headingPattern.test(secondFirstLine)
+    ) {
+      inferredBlockTitle = firstLines[0].replace(/^#+\s*/, '').trim()
+      effectiveBlocks = effectiveBlocks.slice(1)
+    }
+  }
+
+  const characterNames = new Set<string>()
+  const locationMap = new Map<string, string>()
+  const beats: OriginalScriptBeat[] = []
+  const sceneGroups: Array<{
+    heading: string
+    locationName: string | null
+    beatStartIndex: number
+    beatEndIndex: number
+    summary: string
+  }> = []
+
+  const appendSubBeat = (sub: {
+    sceneHeading: string
+    actionLines: string[]
+    structuredLines: ScriptDialogueLine[]
+    explicitRange: { startSec: number; endSec: number } | null
+    rawFallback: string
+  }) => {
+    const visualAction = sub.actionLines.join(' ').trim() || sub.rawFallback.trim()
+    if (!visualAction && sub.structuredLines.length === 0) return
+    const beatIndex = beats.length + 1
+    const baseBeat: OriginalScriptBeat = {
+      beatIndex,
+      ...(sub.explicitRange
+        ? {
+            startSec: sub.explicitRange.startSec,
+            endSec: sub.explicitRange.endSec,
+            timecode: `${formatPastedScriptTimecode(sub.explicitRange.startSec)} - ${formatPastedScriptTimecode(sub.explicitRange.endSec)}`,
+          }
+        : {}),
+      sceneHeading: sub.sceneHeading,
+      visualAction,
+      dialogue: '',
+      ...(beatIndex === 1 ? { hookNote: '跳过视频解析，直接导入原剧本开场段落' } : {}),
+    }
+    beats.push(
+      sub.structuredLines.length > 0
+        ? syncBeatDialogueFields(baseBeat, sub.structuredLines)
+        : baseBeat,
+    )
+  }
+
+  for (let blockIdx = 0; blockIdx < effectiveBlocks.length && beats.length < 2000; blockIdx += 1) {
+    const block = effectiveBlocks[blockIdx]
+    if (dividerOnlyPattern.test(block)) continue
+    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean)
+    if (lines.length === 0) continue
+
+    const firstLine = lines[0] || ''
+    const looksLikeHeading = headingPattern.test(firstLine) && !actionMarkerPattern.test(firstLine)
+    const headingMeta = looksLikeHeading
+      ? parseSceneHeadingMeta(firstLine)
+      : { sceneHeading: `段落 ${blockIdx + 1}`, locationName: null, castNames: [] }
+    const bodyLines = looksLikeHeading ? lines.slice(1) : lines
+
+    if (headingMeta.locationName && !locationMap.has(headingMeta.locationName)) {
+      locationMap.set(headingMeta.locationName, `来自剧本场景「${headingMeta.sceneHeading}」`)
+    }
+    for (const cast of headingMeta.castNames) {
+      characterNames.add(cast)
+    }
+
+    const blockStartBeatIndex = beats.length + 1
+    const blockHeadingTimeRange = looksLikeHeading ? parseExplicitTimecodeRange(firstLine) : null
+
+    // Check if this scene block contains multiple explicit action markers interleaved with dialogue
+    // (e.g. multiple "【场景与动作】..." sections inside "## 场景1：...").
+    const actionMarkerCount = bodyLines.filter((l) => actionMarkerPattern.test(l)).length
+    if (actionMarkerCount >= 2) {
+      let curActionLines: string[] = []
+      let curDialogueLines: ScriptDialogueLine[] = []
+      let curTimeRange: { startSec: number; endSec: number } | null = null
+
+      const flushCurrentSubBeat = () => {
+        if (curActionLines.length === 0 && curDialogueLines.length === 0) return
+        appendSubBeat({
+          sceneHeading: headingMeta.sceneHeading,
+          actionLines: curActionLines,
+          structuredLines: curDialogueLines,
+          explicitRange: curTimeRange,
+          rawFallback: curDialogueLines[0]?.text || '',
+        })
+        curActionLines = []
+        curDialogueLines = []
+        curTimeRange = null
+      }
+
+      for (const line of bodyLines) {
+        if (beats.length >= 2000) break
+        const actionMatch = line.match(actionMarkerPattern)
+        if (actionMatch) {
+          // Starting a new action block after dialogue (or after an existing action block) begins a new shot beat.
+          if (curActionLines.length > 0 || curDialogueLines.length > 0) {
+            flushCurrentSubBeat()
+          }
+          const actionText = (actionMatch[1] || '').trim()
+          const lineRange = parseExplicitTimecodeRange(line)
+          if (lineRange && !curTimeRange) curTimeRange = lineRange
+          if (actionText) curActionLines.push(actionText)
+          continue
+        }
+
+        const m = line.match(taggedOrSpeakerLinePattern)
+        if (m && !metadataLabelPattern.test(m[1])) {
+          const parsed = parseSingleDialogueLineText(line, 'dialogue')
+          if (parsed) {
+            if (isNamedCharacterSpeaker(parsed.speaker)) {
+              characterNames.add(parsed.speaker)
+            }
+            curDialogueLines.push(parsed)
+            continue
+          }
+        }
+
+        const lineRange = parseExplicitTimecodeRange(line)
+        if (lineRange && !curTimeRange) curTimeRange = lineRange
+        curActionLines.push(line)
+      }
+      flushCurrentSubBeat()
+    } else {
+      const structuredLines: ScriptDialogueLine[] = []
+      const actionLines: string[] = []
+      let explicitRange = blockHeadingTimeRange
+      for (const line of bodyLines) {
+        const actionMatch = line.match(actionMarkerPattern)
+        if (actionMatch) {
+          const actionText = (actionMatch[1] || '').trim()
+          if (actionText) actionLines.push(actionText)
+          continue
+        }
+        const m = line.match(taggedOrSpeakerLinePattern)
+        if (m && !metadataLabelPattern.test(m[1])) {
+          const parsed = parseSingleDialogueLineText(line, 'dialogue')
+          if (parsed) {
+            if (isNamedCharacterSpeaker(parsed.speaker)) {
+              characterNames.add(parsed.speaker)
+            }
+            structuredLines.push(parsed)
+            continue
+          }
+        }
+        const lineRange = parseExplicitTimecodeRange(line)
+        if (lineRange && !explicitRange) explicitRange = lineRange
+        actionLines.push(line)
+      }
+
+      appendSubBeat({
+        sceneHeading: headingMeta.sceneHeading,
+        actionLines,
+        structuredLines,
+        explicitRange,
+        rawFallback: bodyLines.join(' ').trim() || block,
+      })
+    }
+
+    if (looksLikeHeading && beats.length >= blockStartBeatIndex) {
+      const firstBeatOfGroup = beats[blockStartBeatIndex - 1]
+      sceneGroups.push({
+        heading: headingMeta.locationName || headingMeta.sceneHeading,
+        locationName: headingMeta.locationName,
+        beatStartIndex: blockStartBeatIndex,
+        beatEndIndex: beats.length,
+        summary: (firstBeatOfGroup?.visualAction || '').slice(0, 72),
+      })
+    }
+  }
+
+  // Ensure at least 1 beat
+  if (beats.length === 0) {
+    beats.push({
+      beatIndex: 1,
+      sceneHeading: '段落 1',
+      visualAction: fullScriptText,
+      dialogue: '',
+      hookNote: '跳过视频解析，直接导入原剧本开场段落',
+    })
+  }
+
+  // Backfill cumulative startSec / endSec / timecode when explicit timecodes were not supplied
+  const hasExplicitTimecodes = beats.some((b) => typeof b.endSec === 'number' && b.endSec > 0)
+  let cursorSec = 0
+  for (const beat of beats) {
+    if (typeof beat.startSec === 'number' && typeof beat.endSec === 'number' && beat.endSec >= beat.startSec) {
+      cursorSec = Math.max(cursorSec, beat.endSec)
+      continue
+    }
+    const dur = estimatePastedBeatDurationSec(beat.visualAction, beat.dialogueLines || [])
+    const startSec = cursorSec
+    const endSec = cursorSec + dur
+    beat.startSec = startSec
+    beat.endSec = endSec
+    beat.timecode = `${formatPastedScriptTimecode(startSec)} - ${formatPastedScriptTimecode(endSec)}`
+    cursorSec = endSec
+  }
+
+  const maxExplicitEnd = hasExplicitTimecodes
+    ? Math.max(...beats.map((b) => (typeof b.endSec === 'number' ? b.endSec : 0)))
+    : 0
+  const naturalDurationSec = Math.max(maxExplicitEnd, cursorSec)
+  const inferredDuration = sanitizeTargetDurationSec(params.durationTargetSec)
+    ?? Math.max(15, Math.min(WORKFLOW_TARGET_DURATION_MAX_SEC, Math.round(naturalDurationSec)))
+
+  // Auto-generate logical chapters for multi-scene long pasted scripts (>= 300s and >= 3 scene headings)
+  const chapters: OriginalScriptChapter[] | undefined =
+    inferredDuration >= 300 && sceneGroups.length >= 3
+      ? sceneGroups.map((group, idx) => {
+          const firstBeat = beats[group.beatStartIndex - 1]
+          const lastBeat = beats[group.beatEndIndex - 1]
+          const startSec = typeof firstBeat?.startSec === 'number' ? firstBeat.startSec : 0
+          const endSec = typeof lastBeat?.endSec === 'number' ? lastBeat.endSec : startSec
+          return {
+            chapterIndex: idx + 1,
+            title: group.heading,
+            startSec,
+            endSec: Math.max(startSec, endSec),
+            timecode: `${formatPastedScriptTimecode(startSec)} - ${formatPastedScriptTimecode(Math.max(startSec, endSec))}`,
+            summary: group.summary,
+            beatStartIndex: group.beatStartIndex,
+            beatEndIndex: group.beatEndIndex,
+          }
+        })
+      : undefined
 
   const firstMeaningfulLine = fullScriptText.split('\n').map((l) => l.trim()).find(Boolean) || ''
-  const title = cleanStr(params.title) || firstMeaningfulLine.replace(/^#+\s*/, '').slice(0, 32) || '粘贴导入剧本'
+  const title = cleanStr(params.title) || inferredBlockTitle || firstMeaningfulLine.replace(/^#+\s*/, '').slice(0, 32) || '粘贴导入剧本'
 
   return {
     sourceMode: 'pasted_script',
@@ -1236,14 +3045,18 @@ export function buildOriginalScriptFromPastedText(params: {
     summary: fullScriptText.slice(0, 140) + (fullScriptText.length > 140 ? '…' : ''),
     estimatedDurationSec: inferredDuration,
     hookAnalysis: '直接导入的文字剧本（已跳过视频解析阶段，可直接进入 S2 洗稿或 S3 资产提取）',
-    characters: Array.from(characterNames).slice(0, 12).map((name, idx) => ({
+    characters: Array.from(characterNames).map((name, idx) => ({
       name,
       role: idx === 0 ? '主角' : '角色',
       traits: '来自粘贴剧本对话角色',
     })),
-    locations: [],
+    locations: Array.from(locationMap.entries()).map(([name, description]) => ({
+      name,
+      description,
+    })),
     props: [],
     beats,
+    ...(chapters && chapters.length > 0 ? { chapters } : {}),
     fullScriptText,
     cutHints: [],
     arkFileId: null,
@@ -1253,11 +3066,20 @@ export function buildOriginalScriptFromPastedText(params: {
 }
 
 export function hasItemPendingAsyncTasks(
-  item: Pick<BatchItemDTO, 'stageOutputs' | 'stageStates'>,
+  item: Pick<BatchItemDTO, 'stageOutputs' | 'stageStates'> & { hasPendingAsyncTasks?: boolean },
 ): boolean {
+  if (item.hasPendingAsyncTasks === true) return true
+
+  for (const stage of WORKFLOW_STAGES) {
+    const st = item.stageStates?.[stage]
+    if (st?.status === 'running' && Array.isArray(st.taskIds) && st.taskIds.length > 0) {
+      return true
+    }
+  }
+
   const s3Items = item.stageOutputs?.asset_extraction?.items || []
   for (const asset of s3Items) {
-    if (asset.status === 'queued' || asset.status === 'processing') return true
+    if (asset.status === 'queued' || asset.status === 'processing' || asset.awaitingSourceAsset === true) return true
     if (asset.versions?.some((v) => v.status === 'queued' || v.status === 'processing')) return true
   }
 
@@ -1276,29 +3098,19 @@ export function hasBatchRunPendingAsyncTasks(
   return items.some((item) => hasItemPendingAsyncTasks(item))
 }
 
-/**
- * Reconciles `@AssetName` and `@Alias` mentions inside a shot's `videoPrompt` against
- * S3 assets. Matches case-insensitively with longest-match-first precedence, preserving
- * first-appearance order in `videoPrompt` and deduplicating by asset ID.
- */
-export function reconcileShotAssetMentions(
-  videoPrompt: string,
+interface ShotMentionCandidate {
+  lower: string
+  length: number
+  endsWithAsciiWord: boolean
+  assetId: string
+  assetName: string
+  order: number
+}
+
+function buildShotMentionCandidates(
   assets: readonly Pick<WorkflowAssetItem, 'id' | 'name' | 'aliases'>[],
-): { referencedAssetIds: string[]; referencedAssetNames: string[] } {
-  if (typeof videoPrompt !== 'string' || !videoPrompt || !Array.isArray(assets) || assets.length === 0) {
-    return { referencedAssetIds: [], referencedAssetNames: [] }
-  }
-
-  interface MentionCandidate {
-    lower: string
-    length: number
-    endsWithAsciiWord: boolean
-    assetId: string
-    assetName: string
-    order: number
-  }
-
-  const candidates: MentionCandidate[] = []
+): ShotMentionCandidate[] {
+  const candidates: ShotMentionCandidate[] = []
   let order = 0
   for (const asset of assets) {
     const id = cleanStr(asset.id)
@@ -1325,13 +3137,111 @@ export function reconcileShotAssetMentions(
     }
   }
 
+  // Longest match first so `@林晚妈妈` beats `@林晚`, tie-break by original asset/name order.
+  candidates.sort((a, b) => b.length - a.length || a.order - b.order)
+  return candidates
+}
+
+function matchShotMentionCandidate(
+  promptLower: string,
+  afterAt: number,
+  candidates: readonly ShotMentionCandidate[],
+): ShotMentionCandidate | null {
+  for (const cand of candidates) {
+    if (!promptLower.startsWith(cand.lower, afterAt)) continue
+    if (cand.endsWithAsciiWord) {
+      const nextChar = promptLower[afterAt + cand.length]
+      if (nextChar && /[a-z0-9_]/i.test(nextChar)) {
+        continue
+      }
+    }
+    return cand
+  }
+  return null
+}
+
+/**
+ * Strips `@` before known S3 asset names/aliases inside spoken dialogue spans
+ * (`{...}`, `“...”`, `‘...’`, `「...」`, `『...』`, `"..."`, `'...'`) so spoken
+ * lines never contain `@资产名` tokens or bind dialogue-only characters to visual refs.
+ */
+export function stripAssetMentionsInDialogue(
+  videoPrompt: string,
+  assets: readonly Pick<WorkflowAssetItem, 'id' | 'name' | 'aliases'>[],
+): { videoPrompt: string; strippedAssetIds: string[] } {
+  if (typeof videoPrompt !== 'string' || !videoPrompt || !videoPrompt.includes('@') || !Array.isArray(assets) || assets.length === 0) {
+    return { videoPrompt: typeof videoPrompt === 'string' ? videoPrompt : '', strippedAssetIds: [] }
+  }
+
+  const dialogueRanges = findQuotedDialogueRanges(videoPrompt)
+  if (dialogueRanges.length === 0) {
+    return { videoPrompt, strippedAssetIds: [] }
+  }
+
+  const candidates = buildShotMentionCandidates(assets)
+  if (candidates.length === 0) {
+    return { videoPrompt, strippedAssetIds: [] }
+  }
+
+  const promptLower = videoPrompt.toLowerCase()
+  const strippedAssetIds: string[] = []
+  const seenIds = new Set<string>()
+  let result = ''
+  let writeCursor = 0
+  let cursor = 0
+
+  while (cursor < promptLower.length) {
+    const atIndex = promptLower.indexOf('@', cursor)
+    if (atIndex === -1) break
+
+    const afterAt = atIndex + 1
+    if (!isInsideQuotedDialogue(dialogueRanges, atIndex)) {
+      cursor = afterAt
+      continue
+    }
+
+    const matched = matchShotMentionCandidate(promptLower, afterAt, candidates)
+    if (matched) {
+      result += videoPrompt.slice(writeCursor, atIndex)
+      writeCursor = afterAt
+      if (!seenIds.has(matched.assetId)) {
+        seenIds.add(matched.assetId)
+        strippedAssetIds.push(matched.assetId)
+      }
+      cursor = afterAt + matched.length
+    } else {
+      cursor = afterAt
+    }
+  }
+
+  if (strippedAssetIds.length === 0) {
+    return { videoPrompt, strippedAssetIds: [] }
+  }
+
+  result += videoPrompt.slice(writeCursor)
+  return { videoPrompt: result, strippedAssetIds }
+}
+
+/**
+ * Reconciles `@AssetName` and `@Alias` mentions inside a shot's `videoPrompt` against
+ * S3 assets. Matches case-insensitively with longest-match-first precedence, preserving
+ * first-appearance order in `videoPrompt` and deduplicating by asset ID.
+ * Mentions inside spoken dialogue spans (`{...}`, `“...”`, `「...」`, etc.) are ignored.
+ */
+export function reconcileShotAssetMentions(
+  videoPrompt: string,
+  assets: readonly Pick<WorkflowAssetItem, 'id' | 'name' | 'aliases'>[],
+): { referencedAssetIds: string[]; referencedAssetNames: string[] } {
+  if (typeof videoPrompt !== 'string' || !videoPrompt || !Array.isArray(assets) || assets.length === 0) {
+    return { referencedAssetIds: [], referencedAssetNames: [] }
+  }
+
+  const candidates = buildShotMentionCandidates(assets)
   if (candidates.length === 0) {
     return { referencedAssetIds: [], referencedAssetNames: [] }
   }
 
-  // Longest match first so `@林晚妈妈` beats `@林晚`, tie-break by original asset/name order.
-  candidates.sort((a, b) => b.length - a.length || a.order - b.order)
-
+  const dialogueRanges = findQuotedDialogueRanges(videoPrompt)
   const promptLower = videoPrompt.toLowerCase()
   const referencedAssetIds: string[] = []
   const referencedAssetNames: string[] = []
@@ -1343,19 +3253,12 @@ export function reconcileShotAssetMentions(
     if (atIndex === -1) break
 
     const afterAt = atIndex + 1
-    let matched: MentionCandidate | null = null
-    for (const cand of candidates) {
-      if (!promptLower.startsWith(cand.lower, afterAt)) continue
-      if (cand.endsWithAsciiWord) {
-        const nextChar = promptLower[afterAt + cand.length]
-        if (nextChar && /[a-z0-9_]/i.test(nextChar)) {
-          continue
-        }
-      }
-      matched = cand
-      break
+    if (isInsideQuotedDialogue(dialogueRanges, atIndex)) {
+      cursor = afterAt
+      continue
     }
 
+    const matched = matchShotMentionCandidate(promptLower, afterAt, candidates)
     if (matched) {
       if (!seenIds.has(matched.assetId)) {
         seenIds.add(matched.assetId)

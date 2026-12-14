@@ -24,21 +24,31 @@ export async function* withStreamChunkTimeout<T>(
 ): AsyncGenerator<T> {
     const iterator = source[Symbol.asyncIterator]()
     while (true) {
-        const result = await Promise.race([
-            iterator.next(),
-            new Promise<never>((_, reject) => {
-                const timer = setTimeout(
-                    () => reject(new StreamChunkTimeoutError(timeoutMs)),
-                    timeoutMs,
-                )
-                // Prevent the timer from keeping Node alive if the iterator
-                // completes before the timeout fires.
-                if (typeof timer === 'object' && 'unref' in timer) {
-                    timer.unref()
-                }
-            }),
-        ])
-        if (result.done) return
-        yield result.value
+        let timer: ReturnType<typeof setTimeout> | null = null
+        try {
+            const result = await Promise.race([
+                iterator.next(),
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(
+                        () => reject(new StreamChunkTimeoutError(timeoutMs)),
+                        timeoutMs,
+                    )
+                    if (typeof timer === 'object' && 'unref' in timer) {
+                        timer.unref()
+                    }
+                }),
+            ])
+            if (result.done) return
+            yield result.value
+        } catch (error) {
+            if (error instanceof StreamChunkTimeoutError) {
+                void iterator.return?.().catch(() => {})
+            }
+            throw error
+        } finally {
+            if (timer !== null) {
+                clearTimeout(timer)
+            }
+        }
     }
 }

@@ -59,7 +59,7 @@ describe('loginDyUser（N6）', () => {
     expect(res.isNew).toBe(true)
     expect(res.merged).toBe(false)
     expect(prismaMock.dyUser.create).toHaveBeenCalledTimes(1)
-    expect(prismaMock.dyShare.updateMany).toHaveBeenCalledWith({ where: { id: ATTR.shareId }, data: { newUsers: { increment: 1 } } })
+    expect(prismaMock.dyShare.updateMany).toHaveBeenCalledWith({ where: { id: ATTR.shareId, appId: APP.appId }, data: { newUsers: { increment: 1 } } })
   })
 
   it('只有匿名行且带了 openid：升级', async () => {

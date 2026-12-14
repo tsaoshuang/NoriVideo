@@ -162,4 +162,38 @@ describe('billing internal record visibility', () => {
     ])
     expect(details.recentRecords.map((record) => record.id)).toEqual(['visible-video', 'visible-video-2'])
   })
+
+  it('pushes internal exclusion and pagination down to SQL when prisma.usageCost.count is available', async () => {
+    const countMock = vi.fn(async () => 25)
+    ;(prismaMock.usageCost as typeof prismaMock.usageCost & { count?: typeof countMock }).count = countMock
+    prismaMock.usageCost.findMany
+      .mockResolvedValueOnce([{ projectId: 'project-visible' }, { projectId: 'project-hidden' }] as never)
+      .mockResolvedValueOnce([
+        usageCost({ id: 'page-2-row', projectId: 'project-visible', cost: 4 }),
+      ] as never)
+
+    try {
+      const result = await getUserCostDetails(
+        'user-1',
+        2,
+        10,
+        { userId: 'user-1' },
+        async () => new Set(['project-hidden']),
+      )
+      expect(countMock).toHaveBeenCalledTimes(1)
+      expect(prismaMock.usageCost.findMany).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ distinct: ['projectId'], select: { projectId: true } }),
+      )
+      expect(prismaMock.usageCost.findMany).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ skip: 10, take: 10 }),
+      )
+      expect(result.total).toBe(25)
+      expect(result.totalPages).toBe(3)
+      expect(result.records.map((r) => r.id)).toEqual(['page-2-row'])
+    } finally {
+      delete (prismaMock.usageCost as typeof prismaMock.usageCost & { count?: typeof countMock }).count
+    }
+  })
 })

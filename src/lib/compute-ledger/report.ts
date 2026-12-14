@@ -83,11 +83,13 @@ export async function getReportFull(ownerId: string, query: ReportQuery): Promis
     ? { actorUserId: null, actorLabel: query.actorKey.slice(2) }
     : {}
 
-  const facts = await prisma.ledgerDailyFact.groupBy({
-    by: ['ledgerProjectId', 'dateKey', 'actorUserId'],
-    where: { workspaceOwnerId: ownerId, dateKey, ...projectFilter, ...actorUserIdFilter },
-    _sum: { costCny: true },
-  })
+  const facts = query.actorKey?.startsWith('l:')
+    ? []
+    : await prisma.ledgerDailyFact.groupBy({
+        by: ['ledgerProjectId', 'dateKey', 'actorUserId'],
+        where: { workspaceOwnerId: ownerId, dateKey, ...projectFilter, ...actorUserIdFilter },
+        _sum: { costCny: true },
+      })
   const entries = await prisma.ledgerEntry.findMany({
     where: { workspaceOwnerId: ownerId, voidedAt: null, dateKey, ...projectFilter, ...labelActorFilter, ...actorUserIdFilter },
     select: {

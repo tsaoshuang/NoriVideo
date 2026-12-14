@@ -117,17 +117,29 @@ export async function createRelease(params: {
       createdById: session.user.id,
     },
   })
-  const submitted = await submitTask({
-    userId: session.user.id,
-    locale,
-    requestId,
-    projectId: firstProject.id,
-    type: TASK_TYPE.STORY_RELEASE_BUILD,
-    targetType: 'work',
-    targetId: workId,
-    payload: { releaseId: release.id },
-    dedupeKey,
-  })
+  let submitted: Awaited<ReturnType<typeof submitTask>>
+  try {
+    submitted = await submitTask({
+      userId: session.user.id,
+      locale,
+      requestId,
+      projectId: firstProject.id,
+      type: TASK_TYPE.STORY_RELEASE_BUILD,
+      targetType: 'work',
+      targetId: workId,
+      payload: { releaseId: release.id },
+      dedupeKey,
+    })
+  } catch (error) {
+    await prisma.storyRelease.update({
+      where: { id: release.id },
+      data: {
+        status: 'build_failed',
+        failure: (error instanceof Error ? error.message : '发布任务提交失败').slice(0, 500),
+      },
+    }).catch(() => undefined)
+    throw error
+  }
   if (submitted.deduped) {
     // A concurrent request with the same key won the race; this row has no artifacts yet (R2).
     await prisma.storyRelease.deleteMany({ where: { id: release.id, status: 'building', taskId: null } })

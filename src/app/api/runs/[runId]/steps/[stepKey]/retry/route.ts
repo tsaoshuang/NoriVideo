@@ -5,6 +5,8 @@ import { retryFailedStep, getRunById } from '@/lib/run-runtime/service'
 import { resolveRequiredTaskLocale } from '@/lib/task/resolve-locale'
 import { submitTask } from '@/lib/task/submitter'
 import { TASK_TYPE, type TaskType } from '@/lib/task/types'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveModelKeyForViewer, viewerContextFromSession } from '@/lib/platform-services/model-selection'
 import { isPublicRunApiVisible } from '@/lib/super-agent/internal-run-visibility'
 
 const RETRY_SUPPORTED_TASK_TYPES: ReadonlySet<string> = new Set<string>([
@@ -52,11 +54,33 @@ export const POST = apiHandler(async (
   if (!run || run.userId !== session.user.id || !isPublicRunApiVisible(run)) {
     throw new ApiError('NOT_FOUND')
   }
+  const { getWorkspaceActor, isProjectHiddenFromActor } = await import('@/lib/collaboration/access')
+  if (await isProjectHiddenFromActor(getWorkspaceActor(session), run.projectId)) {
+    throw new ApiError('NOT_FOUND')
+  }
 
   const body = await request.json().catch(() => null)
   const payload = toObject(body)
-  const modelOverride = readString(payload.modelOverride)
+  const rawModelOverride = readString(payload.modelOverride)
+  let modelOverride = ''
+  if (rawModelOverride) {
+    // BILL-036: Validate modelOverride against viewer-authorized catalog so raw upstream keys cannot bypass retail markup
+    const platformConfig = getPlatformServiceConfigResponse()
+    const viewer = viewerContextFromSession(session)
+    const allowedMatch = (['llm', 'image', 'video', 'audio'] as const)
+      .map((type) => resolveModelKeyForViewer(platformConfig, rawModelOverride, type, viewer))
+      .find((res) => res.allowed)
+    if (!allowedMatch || !allowedMatch.allowed) {
+      throw new ApiError('INVALID_PARAMS', { message: '指定的重试模型不可用或无权访问。' })
+    }
+    modelOverride = allowedMatch.modelKey
+  }
   const reason = readString(payload.reason)
+
+  // Validate taskType and locale BEFORE mutating DB run/step state so invalid
+  // retry requests never reopen a failed run without enqueuing a replacement task.
+  const taskType = resolveTaskType(run)
+  const locale = resolveRequiredTaskLocale(request, payload)
 
   let prepared: Awaited<ReturnType<typeof retryFailedStep>> = null
   try {
@@ -82,8 +106,6 @@ export const POST = apiHandler(async (
     throw new ApiError('NOT_FOUND')
   }
 
-  const taskType = resolveTaskType(run)
-  const locale = resolveRequiredTaskLocale(request, payload)
   const runInput = toObject(run.input)
   const taskPayload: Record<string, unknown> = {
     ...runInput,

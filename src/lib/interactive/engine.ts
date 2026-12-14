@@ -345,7 +345,15 @@ export function resolveBeat(program: StoryProgram, run: StoryRun, beatId: string
   if (stop.kind !== 'scene') return { kind: 'continue', run }
   const beat = stop.node.beats.find((item) => item.id === beatId)
   if (!beat || !interactionHandles(beat.spec).includes(handle) || !handleIsOpen(beat.spec, handle, run.vars, program.variables)) return { kind: 'continue', run }
-  const previous = run.trail.filter((step) => step.nodeId === beatId && step.handle)
+  let currentVisitStart = 0
+  for (let index = run.trail.length - 1; index >= 0; index -= 1) {
+    const step = run.trail[index]
+    if (step.kind === 'scene' && step.projectId === stop.projectId && step.nodeId === stop.node.id) {
+      currentVisitStart = index + 1
+      break
+    }
+  }
+  const previous = run.trail.slice(currentVisitStart).filter((step) => step.nodeId === beatId && step.handle)
   if (previous.some((step) => !beatResult(beat, step.handle!).retry)) return { kind: 'continue', run }
   const attempt = previous.length + 1
   const result = beatResult(beat, handle)

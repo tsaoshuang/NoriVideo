@@ -120,3 +120,19 @@ export function sanitizePublicLifecycleEvent<T extends { payload?: unknown }>(ev
     ...(event.payload !== undefined ? { payload: sanitizePayload(event.payload) } : {}),
   }
 }
+
+export function sanitizePublicRun<T extends {
+  errorCode?: string | null
+  errorMessage?: string | null
+  input?: unknown
+  output?: unknown
+}>(run: T): T {
+  const err = publicTaskError(run.errorCode ?? null, run.errorMessage ?? null)
+  return {
+    ...run,
+    ...(run.errorCode !== undefined ? { errorCode: err?.code ?? null } : {}),
+    ...(run.errorMessage !== undefined ? { errorMessage: err?.message ?? null } : {}),
+    ...(run.input !== undefined ? { input: sanitizePayload(run.input) } : {}),
+    ...(run.output !== undefined ? { output: sanitizePayload(run.output) } : {}),
+  }
+}

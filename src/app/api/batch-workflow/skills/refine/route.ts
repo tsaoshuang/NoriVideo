@@ -65,6 +65,7 @@ export const POST = apiHandler(async (request: NextRequest) => {
   const proposal = await refineWorkflowSkillWithAi({
     workspaceOwnerId: actor.workspaceOwnerId,
     actorId: actor.actorId,
+    allowSkipBilling: normalizeAccountRole(authResult.session.user.role) === 'super_admin',
     skillId,
     feedback,
     ...(body.sampleOutput !== undefined ? { sampleOutput: body.sampleOutput } : {}),

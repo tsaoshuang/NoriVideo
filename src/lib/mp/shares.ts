@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { mpMediaUrl } from '@/lib/storage/cdn'
-import { getObjectBuffer, uploadObject } from '@/lib/storage'
+import { objectExists, uploadObject } from '@/lib/storage'
 import { workBySlug } from './catalog'
 import { MpApiError } from './errors'
 import { getUnlimitedWxacode } from './wx'
@@ -49,16 +49,15 @@ export async function shareWxacode(consumerId: string, shareId: unknown): Promis
   const id = readShareId(shareId)
   const share = await prisma.mpShare.findUnique({ where: { id }, select: { consumerId: true, mpWorkId: true } })
   if (!share || share.consumerId !== consumerId) throw new MpApiError('MP_VALIDATION', { message: '分享不存在' })
+  // ADM-048: Verify work visibility (live/scheduled & not soft-deleted) BEFORE returning or generating wxacode.
+  const work = await prisma.mpWork.findFirst({
+    where: { id: share.mpWorkId, status: { in: ['live', 'scheduled'] }, work: { deletedAt: null } },
+    select: { slug: true },
+  })
+  if (!work) throw new MpApiError('MP_WORK_NOT_FOUND')
   const key = `mp/wxacode/s/${id}.png`
-  let exists = true
-  try {
-    await getObjectBuffer(key)
-  } catch {
-    exists = false
-  }
+  const exists = await objectExists(key).catch(() => false)
   if (!exists) {
-    const work = await prisma.mpWork.findUnique({ where: { id: share.mpWorkId }, select: { slug: true } })
-    if (!work) throw new MpApiError('MP_WORK_NOT_FOUND')
     // scene 带上 w，落地页无需额外接口即可定位作品（E.3 没有 share 反查路由）。
     const buffer = await getUnlimitedWxacode(`s=${id}&w=${work.slug}`, 'pages/work/index')
     await uploadObject(buffer, key, undefined, 'image/png')

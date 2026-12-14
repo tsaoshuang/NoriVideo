@@ -151,3 +151,14 @@ html[data-nori-theme="dark"], html[data-nori-theme="light"] .nori-force-dark {
   --glass-shadow-nav: 0 6px 14px rgb(var(--nori-s-0f2042) / 0.08);
   --glass-blur-nav: 12px;
 }
+
+/* Paper v2 light surface overrides: near-solid white cards & reduced blur */
+html[data-nori-theme="light"] {
+  --glass-bg-canvas: rgb(246 246 243);
+  --glass-bg-base: var(--glass-bg-canvas);
+  --glass-bg-surface: rgb(255 255 255 / 0.96);
+  --glass-bg-surface-strong: rgb(255 255 255 / 0.98);
+  --glass-bg-surface-modal: rgb(255 255 255 / 1);
+  --glass-bg-nav: rgb(255 255 255 / 0.98);
+  --glass-blur-md: 4px;
+}

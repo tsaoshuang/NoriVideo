@@ -13,8 +13,17 @@ const EVENT_NAMES = new Set([
 ])
 const TS_PAST_MS = 7 * 24 * 3600 * 1000
 const TS_FUTURE_MS = 5 * 60 * 1000
-const INT32_MAX = 2147483647
-const INT32_MIN = -2147483648
+const MAX_PLAY_EXIT_WATCH_SEC = 7200
+
+function clampDyEventValue(name: string, raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null
+  const n = Math.trunc(raw)
+  if (name === 'play_exit') return Math.max(0, Math.min(MAX_PLAY_EXIT_WATCH_SEC, n))
+  if (name === 'ad_reward' || name === 'video_error' || name === 'storage_error') {
+    return Math.max(0, Math.min(10_000, n))
+  }
+  return null
+}
 
 function clip(value: unknown, max: number): string | null {
   if (typeof value !== 'string' || !value) return null
@@ -57,7 +66,7 @@ export async function ingestDyEvents(appId: string, body: unknown, userId: strin
       releaseId: clip(event.r, 191),
       nodeId: clip(event.n, 64),
       optionId: clip(event.o, 64),
-      value: typeof event.v === 'number' && Number.isFinite(event.v) ? Math.max(INT32_MIN, Math.min(INT32_MAX, Math.trunc(event.v))) : null,
+      value: clampDyEventValue(name, event.v),
       flag: typeof event.f === 'boolean' ? event.f : null,
       source,
       shareId,

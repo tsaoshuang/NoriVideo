@@ -2,14 +2,14 @@
 
 .nori-ix-gameplay,
 .nori-ix-unlock {
-  --gp-line: var(--ix-line, rgb(var(--nori-s-2f2f3a)));
-  --gp-line-strong: var(--ix-line-strong, rgb(var(--nori-s-4a4a58)));
-  --gp-text: var(--ix-text, rgb(var(--nori-text-1)));
-  --gp-muted: var(--ix-muted, rgb(var(--nori-text-1) / 0.72));
-  --gp-dim: var(--ix-dim, rgb(var(--nori-text-3)));
-  --gp-field: var(--ix-field, rgb(var(--nori-bg-0) / 0.55));
-  --gp-cta: var(--ix-cta, rgb(var(--nori-s-5b6cff)));
-  --gp-cta-hover: var(--ix-cta-hover, rgb(var(--nori-primary-)));
+  --gp-line: var(--workspace-border);
+  --gp-line-strong: var(--workspace-focus);
+  --gp-text: var(--workspace-text);
+  --gp-muted: var(--workspace-muted);
+  --gp-dim: var(--workspace-muted);
+  --gp-field: var(--workspace-inset);
+  --gp-cta: var(--workspace-accent);
+  --gp-cta-hover: color-mix(in srgb, var(--workspace-accent) 89%, var(--workspace-text));
 }
 
 /* --- panel shell ------------------------------------------------------- */
@@ -35,7 +35,7 @@
   cursor: pointer;
 }
 .nori-ix-gameplay-segments button:hover { color: var(--gp-text); background: rgb(var(--nori-ink) / calc(0.05 * var(--nori-a))); }
-.nori-ix-gameplay-segments button.is-on { border-color: var(--gp-line-strong); color: rgb(var(--nori-text-1)); background: rgb(var(--nori-s-2b2b39)); }
+.nori-ix-gameplay-segments button.is-on { border-color: var(--gp-line-strong); color: var(--workspace-text); background: var(--workspace-selected); }
 .nori-ix-gameplay-count {
   border-radius: 999px;
   padding: 0 5px;

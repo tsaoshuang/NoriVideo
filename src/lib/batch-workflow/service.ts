@@ -8,19 +8,44 @@
  * - Workspace custom skills (highest immutable version) override built-ins with the same slug.
  */
 
-import type { Prisma } from '@prisma/client'
+import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { ApiError } from '@/lib/api-errors'
+import { assertWorkspaceBatchSizeAllowed } from '@/lib/payments/entitlements'
+import { calcRetailImage } from '@/lib/billing/cost'
+import { clampVideoResolutionForModel } from './cost-estimate'
 import { workspaceUserWhere } from '@/lib/collaboration/access'
 import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
 import {
+  getCapabilityOptionFields,
+  resolveBuiltinCapabilitiesByModelKey,
+} from '@/lib/model-capabilities/lookup'
+import {
+  parseModelKeyStrict,
+  type ModelCapabilities,
+} from '@/lib/model-config-contract'
+import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
+import { isTeamModelKey } from '@/lib/platform-services/team-model-mappings-contract'
+import {
+  canvasImageAspectRatioOptions,
+  isBopbopGptImageModelKey,
+  isBopbopModelKey,
+  isBopbopSeedanceVideoModelKey,
+  isSeedance25VideoModelKey,
+  resolveVideoModelSurfaceFlags,
+} from '@/lib/canvas/generator-options'
+import {
+  listSelectableModelsForViewer,
   resolveModelKeyForViewer,
   resolveSelectableModelKeyForViewer,
   type ModelViewerContext,
 } from '@/lib/platform-services/model-selection'
 import {
+  BUILTIN_SKILL_ID_PREFIX,
   BUILTIN_WORKFLOW_SKILLS,
   BUILTIN_WORKFLOW_TEMPLATES,
+  UNIFIED_CROSS_TRACK_STAGES,
+  canonicalBuiltinSkillSlug,
   getBuiltinWorkflowSkillById,
   getBuiltinWorkflowSkillBySlug,
   getBuiltinWorkflowSkills,
@@ -28,10 +53,18 @@ import {
   getBuiltinWorkflowTemplates,
   isBuiltinSkillId,
   isBuiltinTemplateId,
+  isStaticBuiltinSkillSlug,
 } from './builtin-presets'
+import {
+  normalizeWorkflowQcReport,
+  WORKFLOW_LONG_VIDEO_STAGE_TIMEOUT_MS,
+  WORKFLOW_STAGE_TIMEOUT_MS,
+} from './quality'
+import { resolveBatchRunModelDisplayNames } from './model-display-names'
 import {
   BATCH_RUN_MODE_VALUES,
   DEFAULT_WORKFLOW_MODEL_CONFIG,
+  WORKFLOW_SKILL_STAGES,
   WORKFLOW_STAGES,
   WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE,
   buildOriginalScriptFromPastedText,
@@ -39,10 +72,19 @@ import {
   getFirstEnabledStage,
   hasBatchRunPendingAsyncTasks,
   hasItemPendingAsyncTasks,
+  isValidImageAspectRatioInput,
+  isValidVideoAspectRatioInput,
   isWorkflowStage,
   normalizeBatchItemInputPayload,
+  normalizeImageAspectRatio,
+  normalizeVideoAspectRatio,
+  normalizeVideoInputMode,
   normalizeVideoUnderstandingModel,
   normalizeWorkflowModelConfig,
+  pickCreateWorkflowDefaultImageModelKey,
+  pickCreateWorkflowDefaultTextModelKey,
+  pickCreateWorkflowDefaultVideoModelKey,
+  stageUsesWorkflowSkill,
   type BatchItemDTO,
   type BatchItemInputPayload,
   type BatchItemStageOutputs,
@@ -52,6 +94,11 @@ import {
   type BatchRunMode,
   type BatchRunStatus,
   type BatchStageState,
+  type ImageAspectRatio,
+  type ImageQualityLevel,
+  type VideoAspectRatio,
+  type VideoInputMode,
+  type WorkflowStageUsage,
   type CreateBatchRunInput,
   type CreateInitialBatchRunForProjectInput,
   type CreateWorkflowSkillInput,
@@ -78,6 +125,16 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {}
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+function parseStageUsage(value: unknown): WorkflowStageUsage | undefined {
+  const rec = asRecord(value)
+  if (!isFiniteNumber(rec.inputTokens) || !isFiniteNumber(rec.outputTokens)) return undefined
+  return { inputTokens: rec.inputTokens, outputTokens: rec.outputTokens, calls: isFiniteNumber(rec.calls) ? rec.calls : 1 }
 }
 
 function cleanText(value: unknown, maxLen = 191): string {
@@ -279,6 +336,29 @@ export function mapWorkflowTemplateRow(row: {
   }
 }
 
+function parseLongVideoProgress(value: unknown): BatchStageState['longVideoProgress'] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const rec = value as Record<string, unknown>
+  if (rec.mode !== 'segmented') return undefined
+  const phase = rec.currentPhase
+  if (phase !== 'downloading' && phase !== 'slicing' && phase !== 'analyzing' && phase !== 'merging' && phase !== 'completed') {
+    return undefined
+  }
+  const totalSegments = typeof rec.totalSegments === 'number' && Number.isFinite(rec.totalSegments) ? Math.max(1, Math.floor(rec.totalSegments)) : 1
+  const completedSegments = typeof rec.completedSegments === 'number' && Number.isFinite(rec.completedSegments) ? Math.max(0, Math.floor(rec.completedSegments)) : 0
+  const failedSegments = typeof rec.failedSegments === 'number' && Number.isFinite(rec.failedSegments) ? Math.max(0, Math.floor(rec.failedSegments)) : 0
+  const durationSec = typeof rec.durationSec === 'number' && Number.isFinite(rec.durationSec) ? Math.max(0, rec.durationSec) : 0
+  return {
+    mode: 'segmented',
+    totalSegments,
+    completedSegments,
+    failedSegments,
+    currentPhase: phase,
+    durationSec,
+    updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : '',
+  }
+}
+
 export function mapBatchItemRow(row: {
   id: string
   batchRunId: string
@@ -299,6 +379,7 @@ export function mapBatchItemRow(row: {
   const stageStates = {} as Record<WorkflowStage, BatchStageState>
   for (const stage of WORKFLOW_STAGES) {
     const entry = asRecord(rawStates[stage])
+    const normalizedQcReport = normalizeWorkflowQcReport(entry.qcReport)
     stageStates[stage] = {
       status: (typeof entry.status === 'string' ? entry.status : 'pending') as BatchStageState['status'],
       skillSlug: typeof entry.skillSlug === 'string' ? entry.skillSlug : '',
@@ -306,6 +387,7 @@ export function mapBatchItemRow(row: {
       skillName: typeof entry.skillName === 'string' ? entry.skillName : null,
       skillVersion: typeof entry.skillVersion === 'number' && Number.isFinite(entry.skillVersion) ? entry.skillVersion : 1,
       ...(entry.qcStatus === 'passed' || entry.qcStatus === 'warning' || entry.qcStatus === 'failed' ? { qcStatus: entry.qcStatus } : {}),
+      ...(normalizedQcReport ? { qcReport: normalizedQcReport } : {}),
       ...(typeof entry.attempt === 'number' && Number.isFinite(entry.attempt) ? { attempt: entry.attempt } : {}),
       ...(typeof entry.modelKey === 'string' ? { modelKey: entry.modelKey } : {}),
       startedAt: typeof entry.startedAt === 'string' ? entry.startedAt : null,
@@ -313,10 +395,18 @@ export function mapBatchItemRow(row: {
       durationMs: typeof entry.durationMs === 'number' ? entry.durationMs : null,
       error: typeof entry.error === 'string' ? entry.error : null,
       reviewNote: typeof entry.reviewNote === 'string' ? entry.reviewNote : null,
+      ...(typeof entry.executionKey === 'string' && entry.executionKey ? { executionKey: entry.executionKey } : {}),
       taskIds: Array.isArray(entry.taskIds) ? entry.taskIds.filter((id): id is string => typeof id === 'string') : [],
+      ...(Array.isArray(entry.historicalTaskIds)
+        ? { historicalTaskIds: entry.historicalTaskIds.filter((id): id is string => typeof id === 'string') }
+        : {}),
       stale: entry.stale === true,
       staleReason: typeof entry.staleReason === 'string' ? entry.staleReason : null,
       trialPending: entry.trialPending === true,
+      ...(parseStageUsage(entry.usage) ? { usage: parseStageUsage(entry.usage) } : {}),
+      ...(isFiniteNumber(entry.costCny) ? { costCny: entry.costCny } : {}),
+      ...(isFiniteNumber(entry.costCnyTotal) ? { costCnyTotal: entry.costCnyTotal } : {}),
+      ...(parseLongVideoProgress(entry.longVideoProgress) ? { longVideoProgress: parseLongVideoProgress(entry.longVideoProgress) } : {}),
     }
   }
 
@@ -424,11 +514,14 @@ export function mapBatchRunRow(row: {
     stageParams,
   }
 
-  const mappedItems = row.items
-    ? (options?.summaryItems
-        ? row.items.map((item) => toBatchItemSummary(mapBatchItemRow(item)))
-        : row.items.map(mapBatchItemRow))
+  const fullMappedItems = row.items ? row.items.map(mapBatchItemRow) : undefined
+  const mappedItems = fullMappedItems
+    ? (options?.summaryItems ? fullMappedItems.map(toBatchItemSummary) : fullMappedItems)
     : undefined
+  const modelDisplayNames = resolveBatchRunModelDisplayNames(
+    { modelConfig, items: fullMappedItems },
+    { runWorkspaceOwnerId: row.userId, runCreatedById: row.createdById },
+  )
 
   return {
     id: row.id,
@@ -439,6 +532,7 @@ export function mapBatchRunRow(row: {
     templateId: row.templateId,
     templateSnapshot,
     modelConfig,
+    ...(Object.keys(modelDisplayNames).length > 0 ? { modelDisplayNames } : {}),
     title: row.title,
     track: row.track,
     runMode: row.runMode === 'auto' ? 'auto' : 'gated',
@@ -446,7 +540,9 @@ export function mapBatchRunRow(row: {
     totalItems: row.totalItems,
     completedItems: row.completedItems,
     failedItems: row.failedItems,
-    hasPendingAsyncTasks: hasBatchRunPendingAsyncTasks(mappedItems),
+    hasPendingAsyncTasks: hasBatchRunPendingAsyncTasks(
+      options?.summaryItems ? mappedItems : fullMappedItems,
+    ),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     ...(mappedItems ? { items: mappedItems } : {}),
@@ -456,6 +552,118 @@ export function mapBatchRunRow(row: {
 // ============================================================
 // Pure Skill Resolution Precedence Helper (exported for tests)
 // ============================================================
+
+export function isCaoshuangSkillPublisher(
+  user: {
+    name?: string | null
+    role?: string | null
+    id?: string | null
+    actorId?: string | null
+    workspaceOwnerId?: string | null
+  } | null | undefined,
+): boolean {
+  if (!user) return false
+  const role = typeof user.role === 'string' ? user.role.trim().toLowerCase() : ''
+  if (role !== 'admin') return false
+  const actorId = (user.actorId || user.id || '').trim()
+  const ownerId = (user.workspaceOwnerId || '').trim()
+  if (ownerId && actorId && ownerId !== actorId) return false
+  return typeof user.name === 'string' && user.name.trim().toLowerCase() === 'caoshuang'
+}
+
+/**
+ * Verifies the live DB user matches the exclusive caoshuang admin workspace owner.
+ */
+export async function requireCaoshuangSkillPublisher(actorId: string): Promise<{ publisherName: string }> {
+  const dbUser = await prisma.user.findUnique({
+    where: { id: actorId },
+    select: { id: true, name: true, role: true, workspaceOwnerId: true },
+  })
+  if (!dbUser || !isCaoshuangSkillPublisher({
+    id: dbUser.id,
+    actorId,
+    workspaceOwnerId: dbUser.workspaceOwnerId,
+    name: dbUser.name,
+    role: dbUser.role,
+  })) {
+    throw new ApiError('FORBIDDEN', {
+      message: '仅 caoshuang 主账号可将 S1–S4 Skill 同步发布到全平台。',
+    })
+  }
+  return { publisherName: dbUser.name || 'caoshuang' }
+}
+
+/**
+ * Merges DB-persisted platform default skills (`userId: null`) on top of static `BUILTIN_WORKFLOW_SKILLS`.
+ * Preserves canonical `builtin-skill:<slug>` IDs so every existing BatchRun across all workspaces
+ * immediately resolves to the latest promoted platform default prompt without redeployment.
+ */
+export function mergeBuiltinWithPlatformOverrides(
+  dbPlatformSkills: readonly WorkflowSkillDTO[],
+  staticBuiltins: readonly WorkflowSkillDTO[] = BUILTIN_WORKFLOW_SKILLS,
+): WorkflowSkillDTO[] {
+  const latestDbBySlug = new Map<string, WorkflowSkillDTO>()
+  for (const skill of dbPlatformSkills) {
+    if (!skill.isBuiltin) continue
+    const existing = latestDbBySlug.get(skill.slug)
+    if (
+      !existing
+      || skill.version > existing.version
+      || (skill.version === existing.version && skill.updatedAt > existing.updatedAt)
+    ) {
+      latestDbBySlug.set(skill.slug, skill)
+    }
+  }
+
+  // If any promoted DB platform skill in (track, stage) is marked isDefault,
+  // untouched static skills in the same (track, stage) must yield their default flag.
+  const dbDefaultTrackStages = new Set<string>()
+  for (const skill of latestDbBySlug.values()) {
+    if (!skill.isDefault) continue
+    dbDefaultTrackStages.add(`${skill.track}::${skill.stage}`)
+    if (UNIFIED_CROSS_TRACK_STAGES.includes(skill.stage)) {
+      dbDefaultTrackStages.add(`*::${skill.stage}`)
+    }
+  }
+
+  const matchedSlugs = new Set<string>()
+  const merged = staticBuiltins.map((staticSkill) => {
+    const override = latestDbBySlug.get(staticSkill.slug)
+    if (!override) {
+      const hasOtherDbDefault =
+        dbDefaultTrackStages.has(`${staticSkill.track}::${staticSkill.stage}`)
+        || dbDefaultTrackStages.has(`*::${staticSkill.stage}`)
+      return hasOtherDbDefault ? { ...staticSkill, isDefault: false } : staticSkill
+    }
+    matchedSlugs.add(staticSkill.slug)
+    return {
+      ...staticSkill,
+      name: override.name,
+      description: override.description,
+      systemPrompt: override.systemPrompt,
+      fewShotExamples: override.fewShotExamples,
+      outputSchema: override.outputSchema,
+      modelPreferences: override.modelPreferences,
+      qcRules: override.qcRules,
+      changeNote: override.changeNote,
+      version: Math.max(override.version, staticSkill.version),
+      isDefault: override.isDefault,
+      createdAt: override.createdAt,
+      updatedAt: override.updatedAt,
+    }
+  })
+
+  for (const [slug, extra] of latestDbBySlug.entries()) {
+    if (!matchedSlugs.has(slug)) {
+      merged.push({
+        ...extra,
+        id: `${BUILTIN_SKILL_ID_PREFIX}${extra.slug}`,
+      })
+    }
+  }
+
+  return merged
+}
 
 /**
  * Resolves the active Skill with strict precedence:
@@ -479,25 +687,53 @@ export function selectResolvedWorkflowSkill(params: {
     const wsMatch = params.workspaceSkills.find((s) => s.id === params.skillId && s.stage === params.stage)
     if (wsMatch) return wsMatch
     const biMatch = builtins.find((s) => s.id === params.skillId && s.stage === params.stage)
-    if (biMatch) return biMatch
+      || (!params.builtinSkills ? getBuiltinWorkflowSkillById(params.skillId) : null)
+    if (biMatch && biMatch.stage === params.stage) {
+      // If the workspace has a renamed/customized override under the same slug, prefer the latest override.
+      const wsOverride = params.workspaceSkills
+        .filter((s) => s.slug === biMatch.slug && s.stage === params.stage)
+        .sort((a, b) => b.version - a.version)
+      if (wsOverride[0]) return wsOverride[0]
+      return biMatch
+    }
   }
 
   if (params.skillSlug) {
+    const canonicalSlug = canonicalBuiltinSkillSlug(params.skillSlug)
     const wsBySlug = params.workspaceSkills
-      .filter((s) => s.slug === params.skillSlug && s.stage === params.stage)
+      .filter((s) => (s.slug === params.skillSlug || s.slug === canonicalSlug) && s.stage === params.stage)
       .sort((a, b) => b.version - a.version)
     if (wsBySlug[0]) return wsBySlug[0]
-    const biBySlug = builtins.find((s) => s.slug === params.skillSlug && s.stage === params.stage)
+    const biBySlug = builtins.find((s) => (s.slug === params.skillSlug || s.slug === canonicalSlug) && s.stage === params.stage)
+      || (!params.builtinSkills ? getBuiltinWorkflowSkillBySlug(params.skillSlug, params.stage) : null)
     if (biBySlug) return biBySlug
   }
 
-  const wsDefault = params.workspaceSkills
+  const isCrossTrackStage = UNIFIED_CROSS_TRACK_STAGES.includes(params.stage)
+
+  const wsTrackDefault = params.workspaceSkills
     .filter((s) => s.track === track && s.stage === params.stage && s.isDefault)
     .sort((a, b) => b.version - a.version)
-  if (wsDefault[0]) return wsDefault[0]
+  if (wsTrackDefault[0]) return wsTrackDefault[0]
 
-  const biDefault = builtins.find((s) => s.track === track && s.stage === params.stage && s.isDefault)
-  if (biDefault) return biDefault
+  if (isCrossTrackStage) {
+    const wsCrossDefault = params.workspaceSkills
+      .filter((s) => s.stage === params.stage && s.isDefault)
+      .sort((a, b) => b.version - a.version)
+    if (wsCrossDefault[0]) return wsCrossDefault[0]
+  }
+
+  const biTrackDefault = builtins.find(
+    (s) => s.stage === params.stage && s.isDefault && s.track === track,
+  )
+  if (biTrackDefault) return biTrackDefault
+
+  if (isCrossTrackStage) {
+    const biCrossDefault = builtins.find(
+      (s) => s.stage === params.stage && s.isDefault,
+    )
+    if (biCrossDefault) return biCrossDefault
+  }
 
   const wsTrackAny = params.workspaceSkills
     .filter((s) => s.track === track && s.stage === params.stage)
@@ -525,17 +761,25 @@ export async function listWorkflowSkills(params: {
   stage?: WorkflowStage
   includeAllVersions?: boolean
 }): Promise<WorkflowSkillDTO[]> {
+  if (params.stage && !stageUsesWorkflowSkill(params.stage)) {
+    return []
+  }
+
   const dbRows = await prisma.workflowSkill.findMany({
     where: {
-      OR: [{ userId: null }, { userId: params.workspaceOwnerId }],
-      ...(params.track ? { track: params.track } : {}),
-      ...(params.stage ? { stage: params.stage } : {}),
+      AND: [
+        { OR: [{ userId: null }, { userId: params.workspaceOwnerId }] },
+        ...(params.track
+          ? [{ OR: [{ track: params.track }, { stage: { in: [...UNIFIED_CROSS_TRACK_STAGES] } }] }]
+          : []),
+        ...(params.stage ? [{ stage: params.stage }] : []),
+      ],
     },
     orderBy: [{ stage: 'asc' }, { version: 'desc' }, { updatedAt: 'desc' }],
   })
 
   const dbSkills = dbRows
-    .filter((row) => isWorkflowStage(row.stage))
+    .filter((row) => isWorkflowStage(row.stage) && stageUsesWorkflowSkill(row.stage))
     .map(mapWorkflowSkillRow)
 
   const builtins = getBuiltinWorkflowSkills({ track: params.track, stage: params.stage })
@@ -554,13 +798,21 @@ export async function listWorkflowSkills(params: {
   }
 
   const dbBuiltinSkills = dbSkills.filter((s) => s.isBuiltin)
-  const dbIds = new Set(dbSkills.map((s) => s.id))
   const overriddenSlugs = new Set(customSkills.map((s) => s.slug))
+  const customDefaultTrackStages = new Set(
+    customSkills
+      .filter((s) => s.isDefault)
+      .map((s) => `${s.track}::${s.stage}`),
+  )
 
-  const visibleBuiltins = [
-    ...dbBuiltinSkills,
-    ...builtins.filter((s) => !dbIds.has(s.id)),
-  ].filter((s) => params.includeAllVersions || !overriddenSlugs.has(s.slug))
+  const effectiveBuiltins = mergeBuiltinWithPlatformOverrides(dbBuiltinSkills, builtins)
+  const visibleBuiltins = effectiveBuiltins
+    .filter((s) => params.includeAllVersions || !overriddenSlugs.has(s.slug))
+    .map((s) => (
+      !params.includeAllVersions && s.isDefault && customDefaultTrackStages.has(`${s.track}::${s.stage}`)
+        ? { ...s, isDefault: false }
+        : s
+    ))
 
   const merged = [...customSkills, ...visibleBuiltins]
 
@@ -610,7 +862,45 @@ export async function getWorkflowSkillById(params: {
   skillId: string
 }): Promise<WorkflowSkillDTO | null> {
   if (isBuiltinSkillId(params.skillId)) {
-    return getBuiltinWorkflowSkillById(params.skillId)
+    const rawSlug = params.skillId.slice(BUILTIN_SKILL_ID_PREFIX.length).trim()
+    const isDirectStatic = BUILTIN_WORKFLOW_SKILLS.some((b) => b.id === params.skillId)
+    const staticBuiltin = isDirectStatic ? getBuiltinWorkflowSkillById(params.skillId) : null
+    if (!isDirectStatic && rawSlug && typeof prisma.workflowSkill?.findMany === 'function') {
+      const directDbRows = await prisma.workflowSkill.findMany({
+        where: { userId: null, slug: rawSlug },
+        orderBy: [{ version: 'desc' }, { updatedAt: 'desc' }],
+        take: 1,
+      })
+      const directMapped = Array.isArray(directDbRows)
+        ? directDbRows.filter((r) => isWorkflowStage(r.stage)).map(mapWorkflowSkillRow)
+        : []
+      if (directMapped.length > 0) {
+        return mergeBuiltinWithPlatformOverrides(directMapped, [])[0] || directMapped[0] || null
+      }
+    }
+    const resolvedStatic = staticBuiltin || getBuiltinWorkflowSkillById(params.skillId)
+    const lookupSlug = resolvedStatic?.slug || rawSlug
+    if (!lookupSlug) return null
+    if (typeof prisma.workflowSkill?.findMany === 'function') {
+      const dbOverrides = await prisma.workflowSkill.findMany({
+        where: {
+          userId: null,
+          slug: lookupSlug,
+          ...(resolvedStatic ? { stage: resolvedStatic.stage } : {}),
+        },
+        orderBy: [{ version: 'desc' }, { updatedAt: 'desc' }],
+        take: 1,
+      })
+      const mapped = Array.isArray(dbOverrides)
+        ? dbOverrides.filter((r) => isWorkflowStage(r.stage)).map(mapWorkflowSkillRow)
+        : []
+      if (mapped.length > 0) {
+        return mergeBuiltinWithPlatformOverrides(mapped, resolvedStatic ? [resolvedStatic] : [])[0]
+          || resolvedStatic
+          || null
+      }
+    }
+    return resolvedStatic || null
   }
   const row = await prisma.workflowSkill.findFirst({
     where: {
@@ -632,17 +922,35 @@ export async function resolveWorkflowSkill(params: {
   const track = params.track || WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE
   const rows = await prisma.workflowSkill.findMany({
     where: {
-      userId: params.workspaceOwnerId,
+      OR: [{ userId: null }, { userId: params.workspaceOwnerId }],
       stage: params.stage,
     },
     orderBy: [{ version: 'desc' }, { updatedAt: 'desc' }],
   })
-  const workspaceSkills = rows
-    .filter((row) => isWorkflowStage(row.stage))
-    .map(mapWorkflowSkillRow)
+  const mappedRows = Array.isArray(rows)
+    ? rows.filter((row) => isWorkflowStage(row.stage)).map(mapWorkflowSkillRow)
+    : []
+  const workspaceSkills = mappedRows.filter((s) => !s.isBuiltin)
+  const dbPlatformSkills = mappedRows.filter((s) => s.isBuiltin)
+
+  // Preserve exact resolution when a caller explicitly passes a real DB UUID for a platform
+  // (`userId: null`) skill row (e.g. template stage bindings, SkillRefinementDock trial, or pinned
+  // version overrides), before `mergeBuiltinWithPlatformOverrides` canonicalizes IDs to `builtin-skill:*`.
+  const dbPlatformById = params.skillId && !isBuiltinSkillId(params.skillId)
+    ? dbPlatformSkills.find((s) => s.id === params.skillId && s.stage === params.stage)
+    : undefined
+  if (dbPlatformById) {
+    return dbPlatformById
+  }
+
+  const effectiveBuiltins = mergeBuiltinWithPlatformOverrides(
+    dbPlatformSkills,
+    getBuiltinWorkflowSkills({ stage: params.stage }),
+  )
 
   const resolved = selectResolvedWorkflowSkill({
     workspaceSkills,
+    builtinSkills: effectiveBuiltins,
     skillId: params.skillId,
     skillSlug: params.skillSlug,
     track,
@@ -654,17 +962,334 @@ export async function resolveWorkflowSkill(params: {
   return resolved
 }
 
+export interface PromotedPlatformSkillStageResult {
+  stage: WorkflowStage
+  status: 'updated' | 'unchanged'
+  slug: string
+  name: string
+  version: number
+  isDefault?: boolean
+  sourceSkillId: string
+  sourceSkillName: string
+  sourceSkillVersion: number
+}
+
+function isSameSkillSpec(a: WorkflowSkillDTO, b: WorkflowSkillDTO): boolean {
+  return (
+    a.name === b.name
+    && (a.description || '') === (b.description || '')
+    && a.systemPrompt === b.systemPrompt
+    && stableSkillContentJson(normalizeFewShotExamples(a.fewShotExamples))
+      === stableSkillContentJson(normalizeFewShotExamples(b.fewShotExamples))
+    && stableSkillContentJson(a.outputSchema ?? null) === stableSkillContentJson(b.outputSchema ?? null)
+    && stableSkillContentJson(a.modelPreferences ?? null) === stableSkillContentJson(b.modelPreferences ?? null)
+    && stableSkillContentJson(a.qcRules ?? null) === stableSkillContentJson(b.qcRules ?? null)
+  )
+}
+
+function resolveCaoshuangTargetDefaults(
+  stageSkills: readonly WorkflowSkillDTO[],
+  defaultBuiltinSlug: string,
+): Set<string> {
+  const defaultSlugs = new Set<string>()
+  const byTrack = new Map<string, WorkflowSkillDTO[]>()
+  for (const skill of stageSkills) {
+    const bucket = byTrack.get(skill.track) || []
+    bucket.push(skill)
+    byTrack.set(skill.track, bucket)
+  }
+  for (const group of byTrack.values()) {
+    const explicitDefaults = group
+      .filter((s) => s.isDefault)
+      .sort((a, b) => b.version - a.version || b.updatedAt.localeCompare(a.updatedAt))
+    if (explicitDefaults[0]) {
+      defaultSlugs.add(`${group[0]!.track}::${explicitDefaults[0].slug}`)
+      continue
+    }
+    const baseOverride = group.find((s) => s.slug === defaultBuiltinSlug)
+    if (baseOverride) {
+      defaultSlugs.add(`${group[0]!.track}::${baseOverride.slug}`)
+    }
+  }
+  return defaultSlugs
+}
+
+/**
+ * Exclusive caoshuang publisher operation:
+ * Atomically promotes ALL S1–S4 workspace Skills owned by caoshuang (`latest` per slug + stage)
+ * and her per-stage default selections into DB-persisted platform Skills (`userId: null`),
+ * regardless of which BatchRun or active view triggered the sync.
+ */
+export async function promoteCaoshuangSkillsToPlatformDefaults(params: {
+  workspaceOwnerId: string
+  publisherName: string
+  runTitle?: string
+}): Promise<{
+  updatedCount: number
+  unchangedCount: number
+  totalCount: number
+  skills: PromotedPlatformSkillStageResult[]
+  stages: PromotedPlatformSkillStageResult[]
+}> {
+  const allRows = await prisma.workflowSkill.findMany({
+    where: {
+      OR: [{ userId: null }, { userId: params.workspaceOwnerId }],
+    },
+    orderBy: [{ stage: 'asc' }, { version: 'desc' }, { updatedAt: 'desc' }],
+  })
+
+  const mappedRows = (Array.isArray(allRows) ? allRows : [])
+    .filter((row) => isWorkflowStage(row.stage) && stageUsesWorkflowSkill(row.stage))
+    .map(mapWorkflowSkillRow)
+
+  const latestPlatformByKey = new Map<string, WorkflowSkillDTO>()
+  const latestCustomByKey = new Map<string, WorkflowSkillDTO>()
+
+  for (const skill of mappedRows) {
+    const key = `${skill.stage}::${skill.slug}`
+    const targetMap = skill.isBuiltin ? latestPlatformByKey : latestCustomByKey
+    const existing = targetMap.get(key)
+    if (
+      !existing
+      || skill.version > existing.version
+      || (skill.version === existing.version && skill.updatedAt > existing.updatedAt)
+    ) {
+      targetMap.set(key, skill)
+    }
+  }
+
+  const allSkillsResults: PromotedPlatformSkillStageResult[] = []
+  const stageSummaries: PromotedPlatformSkillStageResult[] = []
+
+  for (const stage of WORKFLOW_SKILL_STAGES) {
+    const platformBase =
+      BUILTIN_WORKFLOW_SKILLS.find((entry) => entry.stage === stage && entry.isDefault)
+      || BUILTIN_WORKFLOW_SKILLS.find((entry) => entry.stage === stage)
+    if (!platformBase) {
+      throw new ApiError('INTERNAL_ERROR', { message: `未找到阶段 ${stage} 的平台默认 Skill 基线。` })
+    }
+
+    const stageCustomSkills = Array.from(latestCustomByKey.values())
+      .filter((s) => s.stage === stage)
+
+    if (stageCustomSkills.length === 0) {
+      const stagePlatformRows = Array.from(latestPlatformByKey.values()).filter((s) => s.stage === stage)
+      const effectiveBuiltins = mergeBuiltinWithPlatformOverrides(
+        stagePlatformRows,
+        BUILTIN_WORKFLOW_SKILLS.filter((entry) => entry.stage === stage),
+      )
+      const currentDefault =
+        effectiveBuiltins.find((s) => s.isDefault)
+        || effectiveBuiltins.find((s) => s.slug === platformBase.slug)
+        || platformBase
+
+      const unchangedEntry: PromotedPlatformSkillStageResult = {
+        stage,
+        status: 'unchanged',
+        slug: currentDefault.slug,
+        name: currentDefault.name,
+        version: currentDefault.version,
+        isDefault: Boolean(currentDefault.isDefault),
+        sourceSkillId: currentDefault.id,
+        sourceSkillName: currentDefault.name,
+        sourceSkillVersion: currentDefault.version,
+      }
+      allSkillsResults.push(unchangedEntry)
+      stageSummaries.push(unchangedEntry)
+      continue
+    }
+
+    const targetDefaultKeys = resolveCaoshuangTargetDefaults(stageCustomSkills, platformBase.slug)
+    // Sync non-default skills first so the default skill sets final isDefault cleanly last.
+    const orderedCustomSkills = [...stageCustomSkills].sort((a, b) => {
+      const aDefault = targetDefaultKeys.has(`${a.track}::${a.slug}`) ? 1 : 0
+      const bDefault = targetDefaultKeys.has(`${b.track}::${b.slug}`) ? 1 : 0
+      if (aDefault !== bDefault) return aDefault - bDefault
+      return a.slug.localeCompare(b.slug)
+    })
+
+    const stageResults: PromotedPlatformSkillStageResult[] = []
+    for (const sourceSkill of orderedCustomSkills) {
+      const targetIsDefault = targetDefaultKeys.has(`${sourceSkill.track}::${sourceSkill.slug}`)
+      const staticBase =
+        BUILTIN_WORKFLOW_SKILLS.find((entry) => entry.stage === stage && entry.slug === sourceSkill.slug)
+        || null
+      const latestPlatformRow = latestPlatformByKey.get(`${stage}::${sourceSkill.slug}`) || null
+      const currentEffective = latestPlatformRow
+        ? (staticBase
+            ? (mergeBuiltinWithPlatformOverrides([latestPlatformRow], [staticBase])[0] || latestPlatformRow)
+            : latestPlatformRow)
+        : staticBase
+
+      const otherDefaultPlatformSlugs = Array.from(latestPlatformByKey.values())
+        .filter(
+          (row) =>
+            row.stage === stage
+            && row.track === sourceSkill.track
+            && row.slug !== sourceSkill.slug
+            && row.isDefault,
+        )
+        .map((row) => row.slug)
+
+      const isAlreadySynced =
+        currentEffective !== null
+        && isSameSkillSpec(currentEffective, sourceSkill)
+        && Boolean(currentEffective.isDefault) === targetIsDefault
+        && (!targetIsDefault || otherDefaultPlatformSlugs.length === 0)
+
+      if (isAlreadySynced) {
+        const entry: PromotedPlatformSkillStageResult = {
+          stage,
+          status: 'unchanged',
+          slug: sourceSkill.slug,
+          name: currentEffective.name,
+          version: currentEffective.version,
+          isDefault: targetIsDefault,
+          sourceSkillId: sourceSkill.id,
+          sourceSkillName: sourceSkill.name,
+          sourceSkillVersion: sourceSkill.version,
+        }
+        stageResults.push(entry)
+        allSkillsResults.push(entry)
+        continue
+      }
+
+      const nextVersion = latestPlatformRow || staticBase
+        ? Math.max(staticBase?.version ?? 0, latestPlatformRow?.version ?? 0) + 1
+        : Math.max(1, sourceSkill.version)
+      const originLabel = params.runTitle ? `从工作流「${params.runTitle}」` : '从个人 Skill 库'
+      const changeNote = `由 ${params.publisherName} ${originLabel}全量同步到平台 Skill（来源：${sourceSkill.name} v${sourceSkill.version}${targetIsDefault ? '，设为默认' : ''}）`
+
+      const createdRow = await prisma.$transaction(async (tx) => {
+        await tx.workflowSkill.updateMany({
+          where: { userId: null, slug: sourceSkill.slug, stage, isDefault: true },
+          data: { isDefault: false },
+        })
+        if (targetIsDefault) {
+          for (const otherSlug of otherDefaultPlatformSlugs) {
+            await tx.workflowSkill.updateMany({
+              where: { userId: null, slug: otherSlug, stage, isDefault: true },
+              data: { isDefault: false },
+            })
+          }
+        }
+        return await tx.workflowSkill.create({
+          data: {
+            userId: null,
+            slug: sourceSkill.slug,
+            name: sourceSkill.name,
+            track: sourceSkill.track || platformBase.track,
+            stage,
+            version: nextVersion,
+            parentSkillId: latestPlatformRow?.id || staticBase?.id || sourceSkill.id,
+            changeNote,
+            isDefault: targetIsDefault,
+            description: sourceSkill.description || null,
+            systemPrompt: sourceSkill.systemPrompt,
+            fewShotExamples: toJsonInput(sourceSkill.fewShotExamples),
+            outputSchema: sourceSkill.outputSchema ? toJsonInput(sourceSkill.outputSchema) : undefined,
+            modelPreferences: sourceSkill.modelPreferences ? toJsonInput(sourceSkill.modelPreferences) : undefined,
+            qcRules: sourceSkill.qcRules ? toJsonInput(sourceSkill.qcRules) : undefined,
+          },
+        })
+      })
+
+      latestPlatformByKey.set(`${stage}::${sourceSkill.slug}`, mapWorkflowSkillRow(createdRow))
+      if (targetIsDefault) {
+        for (const otherSlug of otherDefaultPlatformSlugs) {
+          const prev = latestPlatformByKey.get(`${stage}::${otherSlug}`)
+          if (prev) latestPlatformByKey.set(`${stage}::${otherSlug}`, { ...prev, isDefault: false })
+        }
+      }
+
+      const updatedEntry: PromotedPlatformSkillStageResult = {
+        stage,
+        status: 'updated',
+        slug: sourceSkill.slug,
+        name: sourceSkill.name,
+        version: nextVersion,
+        isDefault: targetIsDefault,
+        sourceSkillId: sourceSkill.id,
+        sourceSkillName: sourceSkill.name,
+        sourceSkillVersion: sourceSkill.version,
+      }
+      stageResults.push(updatedEntry)
+      allSkillsResults.push(updatedEntry)
+    }
+
+    const summaryEntry =
+      stageResults.find((r) => r.status === 'updated' && r.isDefault)
+      || stageResults.find((r) => r.status === 'updated')
+      || stageResults.find((r) => r.isDefault)
+      || stageResults[0]!
+    stageSummaries.push(summaryEntry)
+  }
+
+  const updatedCount = allSkillsResults.filter((r) => r.status === 'updated').length
+  return {
+    updatedCount,
+    unchangedCount: allSkillsResults.length - updatedCount,
+    totalCount: allSkillsResults.length,
+    skills: allSkillsResults,
+    stages: stageSummaries,
+  }
+}
+
+/**
+ * Legacy run-scoped entry point kept for open client tabs:
+ * validates the referenced BatchRun belongs to caoshuang and triggers a full S1–S4 workspace sync.
+ */
+export async function promoteBatchRunSkillsToPlatformDefaults(params: {
+  workspaceOwnerId: string
+  runId: string
+  publisherName: string
+}): Promise<{
+  runId: string
+  runTitle: string
+  updatedCount: number
+  unchangedCount: number
+  totalCount: number
+  skills: PromotedPlatformSkillStageResult[]
+  stages: PromotedPlatformSkillStageResult[]
+}> {
+  const runRow = await prisma.batchRun.findFirst({
+    where: { id: params.runId, userId: params.workspaceOwnerId },
+    include: { items: { orderBy: { index: 'asc' }, take: 1 } },
+  })
+  if (!runRow) {
+    throw new ApiError('NOT_FOUND', { message: '工作流批次不存在或无权操作。' })
+  }
+  const run = mapBatchRunRow(runRow)
+  const promoted = await promoteCaoshuangSkillsToPlatformDefaults({
+    workspaceOwnerId: params.workspaceOwnerId,
+    publisherName: params.publisherName,
+    runTitle: run.title,
+  })
+  return {
+    runId: run.id,
+    runTitle: run.title,
+    ...promoted,
+  }
+}
+
 export async function createWorkflowSkill(params: {
   workspaceOwnerId: string
   input: CreateWorkflowSkillInput
 }): Promise<WorkflowSkillDTO> {
-  const sourceSkill = params.input.cloneFromSkillId
-    ? await getWorkflowSkillById({ workspaceOwnerId: params.workspaceOwnerId, skillId: params.input.cloneFromSkillId })
+  const cloneFromSkillId = cleanText(params.input.cloneFromSkillId, 191)
+  const sourceSkill = cloneFromSkillId
+    ? await getWorkflowSkillById({ workspaceOwnerId: params.workspaceOwnerId, skillId: cloneFromSkillId })
     : null
+  if (cloneFromSkillId && !sourceSkill) {
+    throw new ApiError('NOT_FOUND', { message: '要克隆的源 Skill 不存在或无权访问。' })
+  }
 
   const stage = params.input.stage || sourceSkill?.stage
   if (!isWorkflowStage(stage)) {
-    throw new ApiError('INVALID_PARAMS', { message: 'Skill 所属阶段无效，必须为 5 个标准阶段之一。' })
+    throw new ApiError('INVALID_PARAMS', { message: 'Skill 所属阶段无效，必须为 S1–S4 标准阶段之一。' })
+  }
+  if (!stageUsesWorkflowSkill(stage)) {
+    throw new ApiError('INVALID_PARAMS', { message: '第 5 步（生成视频）已由 S4 分镜提示词与全局模型参数直接驱动，不再使用 Skill 配方。' })
   }
   const name = cleanText(params.input.name) || (sourceSkill ? `${sourceSkill.name}（自定义版）` : '')
   if (!name) {
@@ -678,56 +1303,65 @@ export async function createWorkflowSkill(params: {
   }
 
   const track = cleanText(params.input.track, 64) || sourceSkill?.track || WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE
+  const rawCloneSlug = sourceSkill
+    ? `${sourceSkill.slug.slice(0, 108)}-custom-${Date.now().toString(36).slice(-4)}-${Math.random().toString(36).slice(2, 5)}`
+    : ''
   const slug = cleanText(params.input.slug, 128)
-    || (sourceSkill ? `${sourceSkill.slug}-custom-${Date.now().toString(36).slice(-4)}` : toSlug(name, 'skill'))
+    || (sourceSkill ? rawCloneSlug.slice(0, 128) : toSlug(name, 'skill'))
 
-  const latestVersion = await prisma.workflowSkill.findFirst({
-    where: { userId: params.workspaceOwnerId, slug },
-    orderBy: { version: 'desc' },
-    select: { version: true },
-  })
-  const builtinBase = getBuiltinWorkflowSkillBySlug(slug, stage)
-  const baseVersion = Math.max(latestVersion?.version || 0, builtinBase?.version || 0)
-  const version = baseVersion + 1
+  const runCreate = async (tx: Prisma.TransactionClient | typeof prisma) => {
+    const latestVersion = await tx.workflowSkill.findFirst({
+      where: { userId: params.workspaceOwnerId, slug },
+      orderBy: { version: 'desc' },
+      select: { version: true },
+    })
+    const builtinBase = getBuiltinWorkflowSkillBySlug(slug, stage)
+    const baseVersion = Math.max(latestVersion?.version || 0, builtinBase?.version || 0)
+    const version = baseVersion + 1
 
-  if (params.input.isDefault === true) {
-    await prisma.workflowSkill.updateMany({
-      where: { userId: params.workspaceOwnerId, track, stage, isDefault: true },
-      data: { isDefault: false },
+    if (params.input.isDefault === true) {
+      await tx.workflowSkill.updateMany({
+        where: { userId: params.workspaceOwnerId, track, stage, isDefault: true },
+        data: { isDefault: false },
+      })
+    }
+
+    return await tx.workflowSkill.create({
+      data: {
+        userId: params.workspaceOwnerId,
+        slug,
+        name,
+        track,
+        stage,
+        version,
+        parentSkillId: cleanText(params.input.parentSkillId, 191) || sourceSkill?.id || null,
+        changeNote: cleanText(params.input.changeNote, 2000) || (sourceSkill ? `克隆自 ${sourceSkill.name} v${sourceSkill.version}` : '初始创建'),
+        isDefault: params.input.isDefault === true,
+        description: params.input.description !== undefined
+          ? (cleanText(params.input.description, 1000) || null)
+          : (sourceSkill?.description ?? null),
+        systemPrompt,
+        fewShotExamples: toJsonInput(
+          params.input.fewShotExamples !== undefined
+            ? normalizeFewShotExamples(params.input.fewShotExamples)
+            : (sourceSkill?.fewShotExamples ?? []),
+        ),
+        outputSchema: params.input.outputSchema !== undefined
+          ? (params.input.outputSchema ? toJsonInput(params.input.outputSchema) : undefined)
+          : (sourceSkill?.outputSchema ? toJsonInput(sourceSkill.outputSchema) : undefined),
+        modelPreferences: params.input.modelPreferences !== undefined
+          ? (params.input.modelPreferences ? toJsonInput(params.input.modelPreferences) : undefined)
+          : (sourceSkill?.modelPreferences ? toJsonInput(sourceSkill.modelPreferences) : undefined),
+        qcRules: params.input.qcRules !== undefined
+          ? (params.input.qcRules ? toJsonInput(params.input.qcRules) : undefined)
+          : (sourceSkill?.qcRules ? toJsonInput(sourceSkill.qcRules) : undefined),
+      },
     })
   }
 
-  const created = await prisma.workflowSkill.create({
-    data: {
-      userId: params.workspaceOwnerId,
-      slug,
-      name,
-      track,
-      stage,
-      version,
-      parentSkillId: cleanText(params.input.parentSkillId, 191) || sourceSkill?.id || null,
-      changeNote: cleanText(params.input.changeNote, 2000) || (sourceSkill ? `克隆自 ${sourceSkill.name} v${sourceSkill.version}` : '初始创建'),
-      isDefault: params.input.isDefault === true,
-      description: params.input.description !== undefined
-        ? (cleanText(params.input.description, 1000) || null)
-        : (sourceSkill?.description ?? null),
-      systemPrompt,
-      fewShotExamples: toJsonInput(
-        params.input.fewShotExamples !== undefined
-          ? normalizeFewShotExamples(params.input.fewShotExamples)
-          : (sourceSkill?.fewShotExamples ?? []),
-      ),
-      outputSchema: params.input.outputSchema !== undefined
-        ? (params.input.outputSchema ? toJsonInput(params.input.outputSchema) : undefined)
-        : (sourceSkill?.outputSchema ? toJsonInput(sourceSkill.outputSchema) : undefined),
-      modelPreferences: params.input.modelPreferences !== undefined
-        ? (params.input.modelPreferences ? toJsonInput(params.input.modelPreferences) : undefined)
-        : (sourceSkill?.modelPreferences ? toJsonInput(sourceSkill.modelPreferences) : undefined),
-      qcRules: params.input.qcRules !== undefined
-        ? (params.input.qcRules ? toJsonInput(params.input.qcRules) : undefined)
-        : (sourceSkill?.qcRules ? toJsonInput(sourceSkill.qcRules) : undefined),
-    },
-  })
+  const created = typeof prisma.$transaction === 'function'
+    ? await prisma.$transaction((tx) => runCreate(tx))
+    : await runCreate(prisma)
 
   return mapWorkflowSkillRow(created)
 }
@@ -898,29 +1532,111 @@ function hasSkillContentChange(
   return false
 }
 
+async function applyBuiltinSkillUpdate(params: {
+  workspaceOwnerId: string
+  builtin: WorkflowSkillDTO
+  input: UpdateWorkflowSkillInput
+  saveAsNewVersion?: boolean
+}): Promise<WorkflowSkillDTO> {
+  const { workspaceOwnerId, builtin, input, saveAsNewVersion } = params
+  const contentChanged = hasSkillContentChange(builtin, input)
+  if (saveAsNewVersion && contentChanged) {
+    return await publishWorkflowSkillVersion({
+      workspaceOwnerId,
+      skillId: builtin.id,
+      input,
+    })
+  }
+  // Allow admins to rename / update metadata of a built-in Skill directly without duplicating entries:
+  // reuses the workspace override under the SAME slug (or creates one if absent), while keeping content edits immutable.
+  if (contentChanged) {
+    throw new ApiError('FORBIDDEN', { message: '系统内置 Skill 的提示词与规则不可原地修改，请通过发布新版本（saveAsNewVersion）或克隆后编辑。' })
+  }
+  const nextName = input.name !== undefined ? cleanText(input.name) : builtin.name
+  if (!nextName) throw new ApiError('INVALID_PARAMS', { message: 'Skill 名称不能为空。' })
+
+  const existingOverride = await prisma.workflowSkill.findFirst({
+    where: { userId: workspaceOwnerId, slug: builtin.slug, stage: builtin.stage },
+    orderBy: { version: 'desc' },
+  })
+  if (existingOverride) {
+    const updatedOverride = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+      if (input.isDefault === true) {
+        await tx.workflowSkill.updateMany({
+          where: {
+            userId: workspaceOwnerId,
+            track: existingOverride.track,
+            stage: existingOverride.stage,
+            id: { not: existingOverride.id },
+            isDefault: true,
+          },
+          data: { isDefault: false },
+        })
+      }
+      return await tx.workflowSkill.update({
+        where: { id: existingOverride.id },
+        data: {
+          name: nextName,
+          ...(input.description !== undefined
+            ? { description: cleanText(input.description, 1000) || null }
+            : {}),
+          ...(input.changeNote !== undefined
+            ? { changeNote: cleanText(input.changeNote, 2000) || null }
+            : {}),
+          ...(input.isDefault !== undefined ? { isDefault: input.isDefault } : {}),
+        },
+      })
+    })
+    return mapWorkflowSkillRow(updatedOverride)
+  }
+
+  return await publishWorkflowSkillVersion({
+    workspaceOwnerId,
+    skillId: builtin.id,
+    input: {
+      name: nextName,
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      isDefault: input.isDefault ?? builtin.isDefault,
+      changeNote: input.changeNote || (nextName !== builtin.name ? '管理员重命名' : '更新默认设置'),
+    },
+  })
+}
+
 export async function updateWorkflowSkill(params: {
   workspaceOwnerId: string
   skillId: string
   input: UpdateWorkflowSkillInput
-  /** When true, route to publishWorkflowSkillVersion instead of mutating in place. */
+  /** When true, route to publishWorkflowSkillVersion ONLY when content actually changed. */
   saveAsNewVersion?: boolean
 }): Promise<WorkflowSkillDTO> {
   if (isBuiltinSkillId(params.skillId)) {
-    if (params.saveAsNewVersion) {
-      return await publishWorkflowSkillVersion({
-        workspaceOwnerId: params.workspaceOwnerId,
-        skillId: params.skillId,
-        input: params.input,
-      })
+    const builtin =
+      (await getWorkflowSkillById({ workspaceOwnerId: params.workspaceOwnerId, skillId: params.skillId }))
+      || getBuiltinWorkflowSkillById(params.skillId)
+    if (!builtin) {
+      throw new ApiError('NOT_FOUND', { message: '系统内置 Skill 不存在。' })
     }
-    throw new ApiError('FORBIDDEN', { message: '系统内置 Skill 为只读，请通过发布新版本（saveAsNewVersion）或克隆后编辑。' })
+    return await applyBuiltinSkillUpdate({
+      workspaceOwnerId: params.workspaceOwnerId,
+      builtin,
+      input: params.input,
+      saveAsNewVersion: params.saveAsNewVersion,
+    })
   }
   const existing = await prisma.workflowSkill.findFirst({
     where: { id: params.skillId, userId: params.workspaceOwnerId },
   })
   if (!existing) {
-    const builtin = await prisma.workflowSkill.findFirst({ where: { id: params.skillId, userId: null } })
-    if (builtin) {
+    const builtinRow = await prisma.workflowSkill.findFirst({ where: { id: params.skillId, userId: null } })
+    if (builtinRow) {
+      if (isWorkflowStage(builtinRow.stage)) {
+        return await applyBuiltinSkillUpdate({
+          workspaceOwnerId: params.workspaceOwnerId,
+          builtin: mapWorkflowSkillRow(builtinRow),
+          input: params.input,
+          saveAsNewVersion: params.saveAsNewVersion,
+        })
+      }
       throw new ApiError('FORBIDDEN', { message: '系统内置 Skill 为只读，请先发布新版本或克隆后再编辑。' })
     }
     throw new ApiError('NOT_FOUND', { message: '自定义 Skill 不存在或无权修改。' })
@@ -929,7 +1645,10 @@ export async function updateWorkflowSkill(params: {
   const nextName = params.input.name !== undefined ? cleanText(params.input.name) : existing.name
   if (!nextName) throw new ApiError('INVALID_PARAMS', { message: 'Skill 名称不能为空。' })
 
-  if (params.saveAsNewVersion) {
+  const contentChanged = hasSkillContentChange(existing, params.input)
+  // Metadata-only edits (name / description / changeNote / isDefault) ALWAYS update in place
+  // without spawning a duplicate version row, even if a caller passes saveAsNewVersion: true.
+  if (params.saveAsNewVersion && contentChanged) {
     return await publishWorkflowSkillVersion({
       workspaceOwnerId: params.workspaceOwnerId,
       skillId: params.skillId,
@@ -938,7 +1657,7 @@ export async function updateWorkflowSkill(params: {
   }
 
   // Immutable version contract: content edits must go through publishWorkflowSkillVersion.
-  if (hasSkillContentChange(existing, params.input)) {
+  if (contentChanged) {
     throw new ApiError('INVALID_PARAMS', {
       message: '已发布版本不可原地修改，请发布为新版本。',
     })
@@ -979,35 +1698,399 @@ export async function updateWorkflowSkill(params: {
   return mapWorkflowSkillRow(updated)
 }
 
+async function canDeletePlatformCustomSkill(params: {
+  workspaceOwnerId: string
+  actorId?: string | null
+  actorName?: string | null
+  actorRole?: string | null
+  allowPlatformCustomDelete?: boolean
+}): Promise<boolean> {
+  if (params.allowPlatformCustomDelete === true) return true
+  if (!params.actorId) return false
+  if (typeof prisma.user?.findUnique === 'function') {
+    const dbUser = await prisma.user.findUnique({
+      where: { id: params.actorId },
+      select: { id: true, name: true, role: true, workspaceOwnerId: true },
+    })
+    if (!dbUser) return false
+    return isCaoshuangSkillPublisher({
+      id: dbUser.id,
+      actorId: params.actorId,
+      workspaceOwnerId: dbUser.workspaceOwnerId,
+      name: dbUser.name,
+      role: dbUser.role,
+    })
+  }
+  return isCaoshuangSkillPublisher({
+    id: params.actorId,
+    actorId: params.actorId,
+    workspaceOwnerId: params.workspaceOwnerId,
+    name: params.actorName,
+    role: params.actorRole,
+  })
+}
+
 export async function deleteWorkflowSkill(params: {
   workspaceOwnerId: string
   skillId: string
-}): Promise<{ deleted: true; id: string }> {
+  actorId?: string | null
+  actorName?: string | null
+  actorRole?: string | null
+  allowPlatformCustomDelete?: boolean
+}): Promise<{
+  deleted: true
+  id: string
+  deletedIds: string[]
+  fallbackSkill: WorkflowSkillDTO | null
+}> {
+  let isPlatformDelete = false
+  let targetSlug = ''
+  let targetStageRaw = ''
+  let targetTrack: string = WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE
+  let targetWasDefault = false
+  let targetPrimaryId = params.skillId
+  let platformRowsToDelete: Array<{ id: string; slug: string; stage: string; track: string; isDefault: boolean }> = []
+  let workspaceRowToDelete: { id: string; slug: string; stage: string; track: string; isDefault: boolean } | null = null
+
   if (isBuiltinSkillId(params.skillId)) {
-    throw new ApiError('FORBIDDEN', { message: '系统内置 Skill 不允许删除。' })
-  }
-  const existing = await prisma.workflowSkill.findFirst({
-    where: { id: params.skillId, userId: params.workspaceOwnerId },
-    select: { id: true },
-  })
-  if (!existing) {
-    const builtin = await prisma.workflowSkill.findFirst({
-      where: { id: params.skillId, userId: null },
-      select: { id: true },
-    })
-    if (builtin) {
+    const rawSlug = params.skillId.slice(BUILTIN_SKILL_ID_PREFIX.length).trim()
+    const canonicalSlug = canonicalBuiltinSkillSlug(rawSlug)
+    if (
+      !rawSlug ||
+      BUILTIN_WORKFLOW_SKILLS.some((b) => b.id === params.skillId) ||
+      isStaticBuiltinSkillSlug(rawSlug) ||
+      isStaticBuiltinSkillSlug(canonicalSlug)
+    ) {
       throw new ApiError('FORBIDDEN', { message: '系统内置 Skill 不允许删除。' })
     }
-    throw new ApiError('NOT_FOUND', { message: '自定义 Skill 不存在或无权删除。' })
+    const platformRows = typeof prisma.workflowSkill?.findMany === 'function'
+      ? await prisma.workflowSkill.findMany({
+          where: { userId: null, slug: rawSlug },
+          orderBy: [{ version: 'desc' }, { updatedAt: 'desc' }],
+          select: { id: true, slug: true, stage: true, track: true, isDefault: true },
+        })
+      : []
+    if ((!Array.isArray(platformRows) || platformRows.length === 0) && getBuiltinWorkflowSkillById(params.skillId)) {
+      throw new ApiError('FORBIDDEN', { message: '系统内置 Skill 不允许删除。' })
+    }
+    if (!(await canDeletePlatformCustomSkill(params))) {
+      throw new ApiError('FORBIDDEN', { message: '系统内置 Skill 不允许删除。' })
+    }
+    if (!Array.isArray(platformRows) || platformRows.length === 0) {
+      throw new ApiError('NOT_FOUND', { message: '自定义 Skill 不存在或无权删除。' })
+    }
+    isPlatformDelete = true
+    platformRowsToDelete = platformRows
+    targetSlug = rawSlug
+    targetStageRaw = platformRows[0].stage
+    targetTrack = platformRows[0].track || WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE
+    targetWasDefault = platformRows.some((r) => r.isDefault)
+  } else {
+    const existing = await prisma.workflowSkill.findFirst({
+      where: { id: params.skillId, userId: params.workspaceOwnerId },
+      select: { id: true, slug: true, stage: true, track: true, isDefault: true },
+    })
+    if (!existing) {
+      const builtin = await prisma.workflowSkill.findFirst({
+        where: { id: params.skillId, userId: null },
+        select: { id: true, slug: true, stage: true, track: true, isDefault: true },
+      })
+      if (builtin) {
+        const builtinStage = isWorkflowStage(builtin.stage) ? builtin.stage : undefined
+        const canonicalBuiltinSlug = canonicalBuiltinSkillSlug(builtin.slug)
+        if (
+          isStaticBuiltinSkillSlug(builtin.slug, builtinStage) ||
+          isStaticBuiltinSkillSlug(canonicalBuiltinSlug, builtinStage) ||
+          !(await canDeletePlatformCustomSkill(params))
+        ) {
+          throw new ApiError('FORBIDDEN', { message: '系统内置 Skill 不允许删除。' })
+        }
+        isPlatformDelete = true
+        platformRowsToDelete = [builtin]
+        targetPrimaryId = builtin.id
+        targetSlug = builtin.slug
+        targetStageRaw = builtin.stage
+        targetTrack = builtin.track || WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE
+        targetWasDefault = builtin.isDefault
+      } else {
+        throw new ApiError('NOT_FOUND', { message: '自定义 Skill 不存在或无权删除。' })
+      }
+    } else {
+      workspaceRowToDelete = existing
+      targetPrimaryId = existing.id
+      targetSlug = existing.slug
+      targetStageRaw = existing.stage
+      targetTrack = existing.track || WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE
+      targetWasDefault = existing.isDefault
+    }
   }
 
-  await prisma.workflowSkill.delete({ where: { id: existing.id } })
-  return { deleted: true, id: existing.id }
+  const runDelete = async (tx: Prisma.TransactionClient | typeof prisma) => {
+    const deletedIds = new Set<string>([targetPrimaryId])
+
+    if (isPlatformDelete) {
+      for (const row of platformRowsToDelete) deletedIds.add(row.id)
+      const ids = platformRowsToDelete.map((r) => r.id)
+      if (typeof tx.workflowSkill?.deleteMany === 'function' && ids.length > 1) {
+        await tx.workflowSkill.deleteMany({ where: { id: { in: ids }, userId: null } })
+      } else {
+        for (const id of ids) {
+          await tx.workflowSkill.delete({ where: { id } })
+        }
+      }
+      const remainingPlatform = typeof tx.workflowSkill?.findFirst === 'function'
+        ? await tx.workflowSkill.findFirst({
+            where: { userId: null, slug: targetSlug },
+            select: { id: true },
+          })
+        : null
+      if (!remainingPlatform) {
+        deletedIds.add(`${BUILTIN_SKILL_ID_PREFIX}${targetSlug}`)
+      }
+    } else if (workspaceRowToDelete) {
+      await tx.workflowSkill.delete({ where: { id: workspaceRowToDelete.id } })
+      if (targetWasDefault && isWorkflowStage(targetStageRaw) && typeof tx.workflowSkill?.findFirst === 'function') {
+        const hasOtherDefault = await tx.workflowSkill.findFirst({
+          where: {
+            userId: params.workspaceOwnerId,
+            track: targetTrack,
+            stage: targetStageRaw,
+            isDefault: true,
+          },
+          select: { id: true },
+        })
+        if (!hasOtherDefault && typeof tx.workflowSkill?.update === 'function') {
+          const prevSameSlug = await tx.workflowSkill.findFirst({
+            where: {
+              userId: params.workspaceOwnerId,
+              slug: targetSlug,
+              stage: targetStageRaw,
+            },
+            orderBy: [{ version: 'desc' }, { updatedAt: 'desc' }],
+            select: { id: true },
+          })
+          if (prevSameSlug) {
+            await tx.workflowSkill.update({
+              where: { id: prevSameSlug.id },
+              data: { isDefault: true },
+            })
+          }
+        }
+      }
+    }
+
+    const resolveFallbackInTx = async (ownerId: string, track: string): Promise<WorkflowSkillDTO | null> => {
+      if (!isWorkflowStage(targetStageRaw) || !stageUsesWorkflowSkill(targetStageRaw)) return null
+      const rows = typeof tx.workflowSkill?.findMany === 'function'
+        ? await tx.workflowSkill.findMany({
+            where: {
+              OR: [{ userId: null }, { userId: ownerId }],
+              stage: targetStageRaw,
+            },
+            orderBy: [{ version: 'desc' }, { updatedAt: 'desc' }],
+          })
+        : []
+      const mapped = (Array.isArray(rows) ? rows : [])
+        .filter((row) => isWorkflowStage(row.stage))
+        .map(mapWorkflowSkillRow)
+      const workspaceSkills = mapped.filter((s) => !s.isBuiltin)
+      const effectiveBuiltins = mergeBuiltinWithPlatformOverrides(
+        mapped.filter((s) => s.isBuiltin),
+        getBuiltinWorkflowSkills({ stage: targetStageRaw }),
+      )
+      return selectResolvedWorkflowSkill({
+        workspaceSkills,
+        builtinSkills: effectiveBuiltins,
+        skillSlug: targetSlug,
+        track,
+        stage: targetStageRaw,
+      })
+    }
+
+    const fallbackSkill = await resolveFallbackInTx(params.workspaceOwnerId, targetTrack)
+
+    if (isWorkflowStage(targetStageRaw) && stageUsesWorkflowSkill(targetStageRaw)) {
+      const stageMatchesDeletedRef = (
+        s: { stage: WorkflowStage; skillId?: string | null; skillSlug: string },
+        fb: WorkflowSkillDTO | null,
+      ): boolean => {
+        if (s.skillId && deletedIds.has(s.skillId)) return true
+        const slugRemoved = !fb || fb.slug !== targetSlug
+        return s.stage === targetStageRaw && slugRemoved && s.skillSlug === targetSlug
+      }
+
+      if (typeof tx.workflowTemplate?.findMany === 'function' && typeof tx.workflowTemplate?.update === 'function') {
+        const templates = await tx.workflowTemplate.findMany({
+          where: isPlatformDelete ? {} : { userId: params.workspaceOwnerId },
+        })
+        for (const tpl of Array.isArray(templates) ? templates : []) {
+          const stages = normalizeTemplateStages(tpl.stages, tpl.track)
+          const ownerId = tpl.userId || params.workspaceOwnerId
+          const fb = ownerId === params.workspaceOwnerId && tpl.track === targetTrack
+            ? fallbackSkill
+            : await resolveFallbackInTx(ownerId, tpl.track)
+          if (!stages.some((s) => stageMatchesDeletedRef(s, fb))) continue
+          const nextStages = stages.map((s) => (
+            stageMatchesDeletedRef(s, fb)
+              ? { ...s, skillId: fb?.id ?? null, skillSlug: fb?.slug ?? '' }
+              : s
+          ))
+          await tx.workflowTemplate.update({
+            where: { id: tpl.id },
+            data: { stages: toJsonInput(nextStages) },
+          })
+        }
+      }
+
+      if (typeof tx.batchRun?.findMany === 'function' && typeof tx.batchRun?.update === 'function') {
+        const runs = await tx.batchRun.findMany({
+          where: isPlatformDelete ? {} : { userId: params.workspaceOwnerId },
+          select: { id: true, userId: true, track: true, templateSnapshot: true },
+        })
+        for (const run of Array.isArray(runs) ? runs : []) {
+          const snapshotObj = asRecord(run.templateSnapshot)
+          if (!Array.isArray(snapshotObj.stages)) continue
+          const stages = normalizeTemplateStages(snapshotObj.stages, run.track)
+          const ownerId = run.userId || params.workspaceOwnerId
+          const fb = ownerId === params.workspaceOwnerId && run.track === targetTrack
+            ? fallbackSkill
+            : await resolveFallbackInTx(ownerId, run.track)
+          if (!stages.some((s) => stageMatchesDeletedRef(s, fb))) continue
+          const nextStages = stages.map((s) => (
+            stageMatchesDeletedRef(s, fb)
+              ? { ...s, skillId: fb?.id ?? null, skillSlug: fb?.slug ?? '' }
+              : s
+          ))
+          await tx.batchRun.update({
+            where: { id: run.id },
+            data: {
+              templateSnapshot: toJsonInput({
+                ...snapshotObj,
+                stages: nextStages,
+              }),
+            },
+          })
+        }
+      }
+    }
+
+    return {
+      deleted: true as const,
+      id: targetPrimaryId,
+      deletedIds: Array.from(deletedIds),
+      fallbackSkill,
+    }
+  }
+
+  return typeof prisma.$transaction === 'function'
+    ? await prisma.$transaction((tx) => runDelete(tx))
+    : await runDelete(prisma)
 }
 
 // ============================================================
 // Templates CRUD
 // ============================================================
+
+function stageSkillMatchesTemplateTrack(
+  skill: Pick<WorkflowSkillDTO, 'track' | 'stage'>,
+  templateTrack: string,
+  stage: WorkflowStage,
+): boolean {
+  return skill.stage === stage && skill.track === templateTrack
+}
+
+export function applyWorkspaceDefaultSkillsToTemplateStages(params: {
+  template: Pick<WorkflowTemplateDTO, 'isBuiltin' | 'track' | 'stages'>
+  workspaceSkills: readonly WorkflowSkillDTO[]
+  platformSkills?: readonly WorkflowSkillDTO[]
+}): WorkflowTemplateStageConfig[] {
+  if (!params.template.isBuiltin) {
+    return params.template.stages.map((stageCfg) => ({ ...stageCfg }))
+  }
+  const platformSkills = params.platformSkills || []
+  return params.template.stages.map((stageCfg) => {
+    const hasCustomExplicitBinding = Boolean(stageCfg.skillId && !isBuiltinSkillId(stageCfg.skillId))
+    if (hasCustomExplicitBinding) {
+      return { ...stageCfg }
+    }
+    const wsDefault = params.workspaceSkills
+      .filter(
+        (s) =>
+          !s.isBuiltin
+          && s.isDefault
+          && stageSkillMatchesTemplateTrack(s, params.template.track, stageCfg.stage),
+      )
+      .sort((a, b) => b.version - a.version)[0]
+    if (wsDefault) {
+      return {
+        ...stageCfg,
+        skillId: wsDefault.id,
+        skillSlug: wsDefault.slug,
+      }
+    }
+    const platformDefault = platformSkills
+      .filter(
+        (s) =>
+          s.isBuiltin
+          && s.isDefault
+          && stageSkillMatchesTemplateTrack(s, params.template.track, stageCfg.stage),
+      )
+      .sort((a, b) => b.version - a.version)[0]
+    if (platformDefault) {
+      return {
+        ...stageCfg,
+        skillId: isBuiltinSkillId(platformDefault.id)
+          ? platformDefault.id
+          : `${BUILTIN_SKILL_ID_PREFIX}${platformDefault.slug}`,
+        skillSlug: platformDefault.slug,
+      }
+    }
+    return { ...stageCfg }
+  })
+}
+
+async function loadEffectiveDefaultSkills(
+  workspaceOwnerId: string,
+  track?: string,
+): Promise<{ workspaceSkills: WorkflowSkillDTO[]; platformSkills: WorkflowSkillDTO[] }> {
+  const model = (prisma as unknown as {
+    workflowSkill?: { findMany?: typeof prisma.workflowSkill.findMany }
+  }).workflowSkill
+  if (typeof model?.findMany !== 'function') {
+    return { workspaceSkills: [], platformSkills: [] }
+  }
+  const rows = await model.findMany({
+    where: {
+      AND: [
+        { OR: [{ userId: null }, { userId: workspaceOwnerId }] },
+        ...(track
+          ? [{ OR: [{ track }, { stage: { in: [...UNIFIED_CROSS_TRACK_STAGES] } }] }]
+          : []),
+      ],
+    },
+    orderBy: [{ version: 'desc' }, { updatedAt: 'desc' }],
+  })
+  const mapped = (Array.isArray(rows) ? rows : [])
+    .filter((row) => isWorkflowStage(row.stage) && stageUsesWorkflowSkill(row.stage))
+    .map(mapWorkflowSkillRow)
+
+  const latestWorkspaceByKey = new Map<string, WorkflowSkillDTO>()
+  for (const skill of mapped) {
+    if (skill.isBuiltin) continue
+    const key = `${skill.stage}::${skill.slug}`
+    const existing = latestWorkspaceByKey.get(key)
+    if (!existing || skill.version > existing.version) {
+      latestWorkspaceByKey.set(key, skill)
+    }
+  }
+  const workspaceSkills = Array.from(latestWorkspaceByKey.values()).filter((s) => s.isDefault)
+  const platformSkills = mergeBuiltinWithPlatformOverrides(
+    mapped.filter((s) => s.isBuiltin),
+    getBuiltinWorkflowSkills({ track }),
+  ).filter((s) => s.isDefault)
+
+  return { workspaceSkills, platformSkills }
+}
 
 export async function listWorkflowTemplates(params: {
   workspaceOwnerId: string
@@ -1023,11 +2106,26 @@ export async function listWorkflowTemplates(params: {
   const dbTemplates = dbRows.map(mapWorkflowTemplateRow)
   const builtins = getBuiltinWorkflowTemplates(params.track)
   const dbIds = new Set(dbTemplates.map((t) => t.id))
+  const defaultSkills = await loadEffectiveDefaultSkills(params.workspaceOwnerId, params.track)
+
+  const overlayDefaults = (tpl: WorkflowTemplateDTO): WorkflowTemplateDTO => {
+    if (!tpl.isBuiltin || (defaultSkills.workspaceSkills.length === 0 && defaultSkills.platformSkills.length === 0)) {
+      return tpl
+    }
+    return {
+      ...tpl,
+      stages: applyWorkspaceDefaultSkillsToTemplateStages({
+        template: tpl,
+        workspaceSkills: defaultSkills.workspaceSkills,
+        platformSkills: defaultSkills.platformSkills,
+      }),
+    }
+  }
 
   return [
     ...dbTemplates.filter((t) => !t.isBuiltin),
-    ...dbTemplates.filter((t) => t.isBuiltin),
-    ...builtins.filter((t) => !dbIds.has(t.id)),
+    ...dbTemplates.filter((t) => t.isBuiltin).map(overlayDefaults),
+    ...builtins.filter((t) => !dbIds.has(t.id)).map(overlayDefaults),
   ]
 }
 
@@ -1035,8 +2133,21 @@ export async function getWorkflowTemplateById(params: {
   workspaceOwnerId: string
   templateId: string
 }): Promise<WorkflowTemplateDTO | null> {
+  const overlayBuiltin = async (tpl: WorkflowTemplateDTO | null): Promise<WorkflowTemplateDTO | null> => {
+    if (!tpl || !tpl.isBuiltin) return tpl
+    const defaultSkills = await loadEffectiveDefaultSkills(params.workspaceOwnerId, tpl.track)
+    if (defaultSkills.workspaceSkills.length === 0 && defaultSkills.platformSkills.length === 0) return tpl
+    return {
+      ...tpl,
+      stages: applyWorkspaceDefaultSkillsToTemplateStages({
+        template: tpl,
+        workspaceSkills: defaultSkills.workspaceSkills,
+        platformSkills: defaultSkills.platformSkills,
+      }),
+    }
+  }
   if (isBuiltinTemplateId(params.templateId)) {
-    return getBuiltinWorkflowTemplateById(params.templateId)
+    return await overlayBuiltin(getBuiltinWorkflowTemplateById(params.templateId))
   }
   const row = await prisma.workflowTemplate.findFirst({
     where: {
@@ -1044,8 +2155,8 @@ export async function getWorkflowTemplateById(params: {
       OR: [{ userId: null }, { userId: params.workspaceOwnerId }],
     },
   })
-  if (row) return mapWorkflowTemplateRow(row)
-  return getBuiltinWorkflowTemplateById(params.templateId)
+  if (row) return await overlayBuiltin(mapWorkflowTemplateRow(row))
+  return await overlayBuiltin(getBuiltinWorkflowTemplateById(params.templateId))
 }
 
 export async function createWorkflowTemplate(params: {
@@ -1069,6 +2180,10 @@ export async function createWorkflowTemplate(params: {
       : source?.stages,
     track,
   )
+  await assertTemplateSkillBindingsInWorkspace({
+    workspaceOwnerId: params.workspaceOwnerId,
+    stages,
+  })
   const slug = cleanText(params.input.slug, 128) || toSlug(name, 'tpl')
 
   if (params.input.isDefault === true) {
@@ -1210,6 +2325,202 @@ export async function deleteWorkflowTemplate(params: {
 // Model Config Resolution & NovelPromotionProject Default Sync
 // ============================================================
 
+/**
+ * Clamps a concrete image aspect ratio against a model's declared capability ratios
+ * (for example, `bopbop::gpt-image-2.5*` supports `1:1/3:2/2:3/16:9/9:16/4:3/3:4` and not `21:9`).
+ */
+export function clampImageAspectRatioForCapabilities(params: {
+  modelKey?: string
+  capabilities?: ModelCapabilities
+  aspectRatio: Exclude<ImageAspectRatio, 'auto'> | VideoAspectRatio
+}): Exclude<ImageAspectRatio, 'auto'> {
+  const fields = getCapabilityOptionFields('image', params.capabilities)
+  const allowedAspectRatios = Array.isArray(fields.aspectRatio) && fields.aspectRatio.length > 0
+    ? fields.aspectRatio.filter((v): v is string => typeof v === 'string')
+    : params.modelKey && isBopbopGptImageModelKey(params.modelKey)
+      ? [...canvasImageAspectRatioOptions(params.modelKey)]
+      : []
+  let resolvedAspectRatio: Exclude<ImageAspectRatio, 'auto'> =
+    params.aspectRatio === 'adaptive' ? '16:9' : params.aspectRatio
+  if (allowedAspectRatios.length > 0 && !allowedAspectRatios.includes(resolvedAspectRatio)) {
+    if (allowedAspectRatios.includes('16:9')) {
+      resolvedAspectRatio = '16:9'
+    } else {
+      const firstAllowed = normalizeImageAspectRatio(allowedAspectRatios[0], '16:9')
+      resolvedAspectRatio = firstAllowed === 'auto' ? '16:9' : firstAllowed
+    }
+  }
+  return resolvedAspectRatio
+}
+
+function clampImageAspectRatioForModel(
+  actualImageModelKey: string,
+  aspectRatio: ImageAspectRatio,
+): ImageAspectRatio {
+  if (aspectRatio === 'auto') return 'auto'
+  const capabilities = resolveBuiltinCapabilitiesByModelKey('image', actualImageModelKey)
+  return clampImageAspectRatioForCapabilities({
+    modelKey: actualImageModelKey,
+    capabilities,
+    aspectRatio,
+  })
+}
+
+function clampVideoAspectRatioForModel(
+  actualVideoModelKey: string,
+  aspectRatio: VideoAspectRatio,
+  capabilities: ModelCapabilities | undefined = resolveBuiltinCapabilitiesByModelKey('video', actualVideoModelKey),
+  surfaceFlags: ReturnType<typeof resolveVideoModelSurfaceFlags> = resolveVideoModelSurfaceFlags(actualVideoModelKey),
+): VideoAspectRatio {
+  const fields = getCapabilityOptionFields('video', capabilities)
+  const allowedFromCaps = Array.isArray(fields.aspectRatio) && fields.aspectRatio.length > 0
+    ? fields.aspectRatio.filter((v): v is string => typeof v === 'string')
+    : []
+  const isKnownVideoModel = Boolean(
+    capabilities
+    || isBopbopModelKey(actualVideoModelKey)
+    || isBopbopSeedanceVideoModelKey(actualVideoModelKey)
+    || isSeedance25VideoModelKey(actualVideoModelKey),
+  )
+  const allowedAspectRatios = allowedFromCaps.length > 0
+    ? (surfaceFlags.supportsAdaptiveAspectRatio ? allowedFromCaps : allowedFromCaps.filter((v) => v !== 'adaptive'))
+    : []
+
+  if (allowedAspectRatios.length > 0) {
+    if (allowedAspectRatios.includes(aspectRatio)) return aspectRatio
+    if (allowedAspectRatios.includes('9:16')) return '9:16'
+    return normalizeVideoAspectRatio(allowedAspectRatios[0], DEFAULT_WORKFLOW_MODEL_CONFIG.videoAspectRatio)
+  }
+
+  if (aspectRatio === 'adaptive' && isKnownVideoModel && !surfaceFlags.supportsAdaptiveAspectRatio) {
+    return DEFAULT_WORKFLOW_MODEL_CONFIG.videoAspectRatio
+  }
+  return aspectRatio
+}
+
+function clampVideoDurationForCapabilities(
+  capabilities: ModelCapabilities | undefined,
+  durationSeconds: number,
+): number {
+  const target = Number.isFinite(durationSeconds)
+    ? durationSeconds
+    : DEFAULT_WORKFLOW_MODEL_CONFIG.videoDurationSeconds
+  const fields = getCapabilityOptionFields('video', capabilities)
+  const allowed = Array.isArray(fields.duration)
+    ? fields.duration
+        .map((v) => Number(v))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .sort((a, b) => a - b)
+    : []
+  if (allowed.length > 0) {
+    let best = allowed[0]
+    let bestDiff = Math.abs(best - target)
+    for (const val of allowed) {
+      const diff = Math.abs(val - target)
+      if (diff < bestDiff) {
+        best = val
+        bestDiff = diff
+      }
+    }
+    return best
+  }
+  const rawVideo = capabilities?.video as Record<string, unknown> | undefined
+  const minRaw = Number(rawVideo?.minDurationSeconds ?? rawVideo?.minDurationSec)
+  const maxRaw = Number(rawVideo?.maxDurationSeconds ?? rawVideo?.maxDurationSec)
+  const hasMin = Number.isFinite(minRaw) && minRaw > 0
+  const hasMax = Number.isFinite(maxRaw) && maxRaw > 0
+  if (hasMin || hasMax) {
+    const minBound = hasMin ? Math.ceil(minRaw) : 1
+    const maxBound = hasMax ? Math.floor(maxRaw) : 120
+    return Math.max(minBound, Math.min(Math.max(minBound, maxBound), Math.round(target)))
+  }
+  return Math.max(2, Math.min(120, Math.round(target)))
+}
+
+function clampVideoGenerateAudioForCapabilities(
+  capabilities: ModelCapabilities | undefined,
+  generateAudio: boolean,
+): boolean {
+  const videoCaps = capabilities?.video
+  if (!videoCaps) return generateAudio
+  if (videoCaps.supportGenerateAudio === false) return false
+  if (
+    Array.isArray(videoCaps.generateAudioOptions)
+    && videoCaps.generateAudioOptions.length > 0
+    && !videoCaps.generateAudioOptions.includes(true)
+  ) {
+    return false
+  }
+  return generateAudio
+}
+
+function clampVideoInputModeForCapabilities(
+  capabilities: ModelCapabilities | undefined,
+  surfaceFlags: ReturnType<typeof resolveVideoModelSurfaceFlags>,
+  inputMode: VideoInputMode,
+): VideoInputMode {
+  const fields = getCapabilityOptionFields('video', capabilities)
+  const generationModes = Array.isArray(fields.generationMode)
+    ? fields.generationMode.filter((v): v is string => typeof v === 'string')
+    : null
+  const supportsFirstLastFrame =
+    capabilities?.video?.firstlastframe === true
+    && (!generationModes || generationModes.includes('firstlastframe'))
+  let next = inputMode
+  if (next === 'firstlastframe' && !supportsFirstLastFrame) {
+    next = 'image'
+  }
+  if (next === 'image' && !surfaceFlags.supportsFirstFrame) {
+    next = 'text'
+  }
+  return next
+}
+
+function resolveRuntimeModelKeyForViewer(
+  platformConfig: ReturnType<typeof getPlatformServiceConfigResponse>,
+  modelKey: string,
+  type: 'image' | 'video',
+  viewer: ModelViewerContext,
+): string {
+  const cleaned = cleanText(modelKey)
+  if (!cleaned) return cleaned
+  const access = resolveModelKeyForViewer(platformConfig, cleaned, type, viewer)
+  const candidate = access?.allowed && access.runtimeModelKey ? access.runtimeModelKey : cleaned
+  return resolveRuntimeModelKey(candidate, viewer) || candidate
+}
+
+function resolveVideoModelSupportsAudio(
+  platformConfig: ReturnType<typeof getPlatformServiceConfigResponse>,
+  modelKey: string,
+  viewer: ModelViewerContext,
+): boolean {
+  const cleaned = cleanText(modelKey)
+  if (!cleaned) return true
+  const runtimeKey = resolveRuntimeModelKeyForViewer(platformConfig, cleaned, 'video', viewer)
+  const caps = resolveBuiltinCapabilitiesByModelKey('video', runtimeKey)
+  return clampVideoGenerateAudioForCapabilities(caps, true) === true
+}
+
+function clampModelConfigForViewerCapabilities(
+  config: WorkflowModelConfig,
+  platformConfig: ReturnType<typeof getPlatformServiceConfigResponse>,
+  viewer: ModelViewerContext,
+): WorkflowModelConfig {
+  const runtimeImageKey = resolveRuntimeModelKeyForViewer(platformConfig, config.imageModelKey, 'image', viewer)
+  const runtimeVideoKey = resolveRuntimeModelKeyForViewer(platformConfig, config.videoModelKey, 'video', viewer)
+  const videoCaps = resolveBuiltinCapabilitiesByModelKey('video', runtimeVideoKey)
+  const videoSurfaceFlags = resolveVideoModelSurfaceFlags(runtimeVideoKey)
+  return {
+    ...config,
+    imageAspectRatio: clampImageAspectRatioForModel(runtimeImageKey, config.imageAspectRatio),
+    videoAspectRatio: clampVideoAspectRatioForModel(runtimeVideoKey, config.videoAspectRatio, videoCaps, videoSurfaceFlags),
+    videoResolution: clampVideoResolutionForModel(runtimeVideoKey, config.videoResolution),
+    videoDurationSeconds: clampVideoDurationForCapabilities(videoCaps, config.videoDurationSeconds),
+    videoGenerateAudio: clampVideoGenerateAudioForCapabilities(videoCaps, config.videoGenerateAudio),
+    videoInputMode: clampVideoInputModeForCapabilities(videoCaps, videoSurfaceFlags, config.videoInputMode),
+  }
+}
+
 async function resolveProjectDefaultModelConfig(params: {
   projectId: string
   workspaceOwnerId: string
@@ -1239,76 +2550,453 @@ async function resolveProjectDefaultModelConfig(params: {
   }
 
   const pickViewerDefault = (candidate: string | null | undefined, type: 'llm' | 'image' | 'video', fallback: string): string => {
-    const resolved = resolveSelectableModelKeyForViewer(platformConfig, cleanText(candidate) || fallback, type, viewer)
-    return resolved || cleanText(candidate) || fallback
+    const explicit = cleanText(candidate)
+    if (explicit) {
+      const resolved = resolveSelectableModelKeyForViewer(platformConfig, explicit, type, viewer)
+      return resolved || explicit
+    }
+    const selectable = listSelectableModelsForViewer(platformConfig, type, viewer)
+    if (type === 'llm') {
+      return pickCreateWorkflowDefaultTextModelKey(selectable, fallback)
+    }
+    if (type === 'image') {
+      const priced = selectable.map((model) => {
+        let unitPriceCny: number | null = null
+        try {
+          const val = calcRetailImage(model.modelKey, 1)
+          if (Number.isFinite(val) && val > 0) unitPriceCny = val
+        } catch {
+          unitPriceCny = null
+        }
+        return { ...model, unitPriceCny }
+      })
+      return pickCreateWorkflowDefaultImageModelKey(priced, fallback)
+    }
+    return pickCreateWorkflowDefaultVideoModelKey(selectable, fallback)
   }
 
-  const baseConfig = normalizeWorkflowModelConfig({
-    videoUnderstandingModel: DEFAULT_WORKFLOW_MODEL_CONFIG.videoUnderstandingModel,
-    textModelKey: pickViewerDefault(novelProj?.analysisModel, 'llm', DEFAULT_WORKFLOW_MODEL_CONFIG.textModelKey),
-    imageModelKey: pickViewerDefault(novelProj?.imageModel || novelProj?.characterModel, 'image', DEFAULT_WORKFLOW_MODEL_CONFIG.imageModelKey),
-    videoModelKey: pickViewerDefault(novelProj?.videoModel, 'video', DEFAULT_WORKFLOW_MODEL_CONFIG.videoModelKey),
-    imageResolution: cleanText(novelProj?.imageResolution) || DEFAULT_WORKFLOW_MODEL_CONFIG.imageResolution,
-    videoAspectRatio: cleanText(s5Opts.aspectRatio) || cleanText(novelProj?.videoRatio) || DEFAULT_WORKFLOW_MODEL_CONFIG.videoAspectRatio,
-    videoResolution: cleanText(s5Opts.resolution) || cleanText(novelProj?.videoResolution) || DEFAULT_WORKFLOW_MODEL_CONFIG.videoResolution,
-    videoDurationSeconds: typeof s5Opts.durationSeconds === 'number' ? s5Opts.durationSeconds : DEFAULT_WORKFLOW_MODEL_CONFIG.videoDurationSeconds,
-    videoGenerateAudio: typeof s5Opts.generateAudio === 'boolean' ? s5Opts.generateAudio : DEFAULT_WORKFLOW_MODEL_CONFIG.videoGenerateAudio,
-    videoInputMode: cleanText(s5Opts.inputMode) || DEFAULT_WORKFLOW_MODEL_CONFIG.videoInputMode,
-  })
+  const resolvedVideoModelKey = pickViewerDefault(novelProj?.videoModel, 'video', DEFAULT_WORKFLOW_MODEL_CONFIG.videoModelKey)
+  const runtimeDefaultVideoKey = resolveRuntimeModelKeyForViewer(platformConfig, resolvedVideoModelKey, 'video', viewer)
+  const rawVideoResolution = cleanText(novelProj?.videoResolution) || cleanText(s5Opts.resolution) || DEFAULT_WORKFLOW_MODEL_CONFIG.videoResolution
+  const baseConfig = clampModelConfigForViewerCapabilities(
+    normalizeWorkflowModelConfig({
+      videoUnderstandingModel: DEFAULT_WORKFLOW_MODEL_CONFIG.videoUnderstandingModel,
+      textModelKey: pickViewerDefault(novelProj?.analysisModel, 'llm', DEFAULT_WORKFLOW_MODEL_CONFIG.textModelKey),
+      imageModelKey: pickViewerDefault(novelProj?.imageModel || novelProj?.characterModel, 'image', DEFAULT_WORKFLOW_MODEL_CONFIG.imageModelKey),
+      videoModelKey: resolvedVideoModelKey,
+      // Keep imageAspectRatio strictly independent from novelProj.videoRatio and S5 video options.
+      imageAspectRatio: DEFAULT_WORKFLOW_MODEL_CONFIG.imageAspectRatio,
+      imageResolution: cleanText(novelProj?.imageResolution) || DEFAULT_WORKFLOW_MODEL_CONFIG.imageResolution,
+      videoAspectRatio: cleanText(s5Opts.aspectRatio) || cleanText(novelProj?.videoRatio) || DEFAULT_WORKFLOW_MODEL_CONFIG.videoAspectRatio,
+      // BILL-040: Clamp default 480p resolution to a resolution supported by runtimeDefaultVideoKey
+      videoResolution: clampVideoResolutionForModel(runtimeDefaultVideoKey, rawVideoResolution),
+      videoDurationSeconds: typeof s5Opts.durationSeconds === 'number' ? s5Opts.durationSeconds : DEFAULT_WORKFLOW_MODEL_CONFIG.videoDurationSeconds,
+      videoGenerateAudio: typeof s5Opts.generateAudio === 'boolean' ? s5Opts.generateAudio : DEFAULT_WORKFLOW_MODEL_CONFIG.videoGenerateAudio,
+      videoInputMode: cleanText(s5Opts.inputMode) || DEFAULT_WORKFLOW_MODEL_CONFIG.videoInputMode,
+    }),
+    platformConfig,
+    viewer,
+  )
 
   if (!params.overrides) return baseConfig
-  return normalizeWorkflowModelConfig({ ...baseConfig, ...params.overrides }, baseConfig)
+  const effectiveOverrides: Partial<WorkflowModelConfig> = { ...params.overrides }
+  if (
+    effectiveOverrides.videoModelKey
+    && cleanText(effectiveOverrides.videoModelKey) !== cleanText(baseConfig.videoModelKey)
+    && effectiveOverrides.videoGenerateAudio === undefined
+  ) {
+    if (resolveVideoModelSupportsAudio(platformConfig, effectiveOverrides.videoModelKey, viewer)) {
+      effectiveOverrides.videoGenerateAudio = true
+    }
+  }
+  const merged = normalizeWorkflowModelConfig({ ...baseConfig, ...effectiveOverrides }, baseConfig)
+  return clampModelConfigForViewerCapabilities(merged, platformConfig, viewer)
 }
 
 function validateModelConfigForViewer(
   modelConfig: Partial<WorkflowModelConfig>,
   viewer: ModelViewerContext,
+  existingModelConfig?: WorkflowModelConfig | null,
 ): Partial<WorkflowModelConfig> {
   const platformConfig = getPlatformServiceConfigResponse()
   const validated: Partial<WorkflowModelConfig> = { ...modelConfig }
 
   if (modelConfig.videoUnderstandingModel !== undefined) {
+    if (typeof modelConfig.videoUnderstandingModel !== 'string' || !modelConfig.videoUnderstandingModel.trim()) {
+      throw new ApiError('INVALID_PARAMS', { message: 'videoUnderstandingModel 必须为非空字符串。' })
+    }
     validated.videoUnderstandingModel = normalizeVideoUnderstandingModel(modelConfig.videoUnderstandingModel)
   }
 
-  if (typeof modelConfig.textModelKey === 'string' && modelConfig.textModelKey.trim()) {
-    const access = resolveModelKeyForViewer(platformConfig, modelConfig.textModelKey, 'llm', viewer)
-    if (!access.allowed) {
-      throw new ApiError('FORBIDDEN', { message: `文本模型不可用：${access.reason}` })
+  if (modelConfig.textCreativity !== undefined) {
+    if (
+      typeof modelConfig.textCreativity !== 'number'
+      || !Number.isFinite(modelConfig.textCreativity)
+      || modelConfig.textCreativity < 0
+      || modelConfig.textCreativity > 1.2
+    ) {
+      throw new ApiError('INVALID_PARAMS', { message: 'textCreativity 必须为 0–1.2 之间的数字。' })
     }
-    validated.textModelKey = access.modelKey
   }
-  if (typeof modelConfig.imageModelKey === 'string' && modelConfig.imageModelKey.trim()) {
-    const access = resolveModelKeyForViewer(platformConfig, modelConfig.imageModelKey, 'image', viewer)
-    if (!access.allowed) {
-      throw new ApiError('FORBIDDEN', { message: `图片模型不可用：${access.reason}` })
+
+  if (modelConfig.imageAspectRatio !== undefined) {
+    if (!isValidImageAspectRatioInput(modelConfig.imageAspectRatio)) {
+      throw new ApiError('INVALID_PARAMS', {
+        message: '图片画幅比例无效，支持 16:9、9:16、1:1、4:3、3:4、21:9、3:2、2:3 或 auto。',
+      })
     }
-    validated.imageModelKey = access.modelKey
+    validated.imageAspectRatio = modelConfig.imageAspectRatio.trim() as ImageAspectRatio
   }
-  if (typeof modelConfig.videoModelKey === 'string' && modelConfig.videoModelKey.trim()) {
-    const access = resolveModelKeyForViewer(platformConfig, modelConfig.videoModelKey, 'video', viewer)
-    if (!access.allowed) {
-      throw new ApiError('FORBIDDEN', { message: `视频模型不可用：${access.reason}` })
+
+  if (modelConfig.imageResolution !== undefined) {
+    if (typeof modelConfig.imageResolution !== 'string' || !modelConfig.imageResolution.trim() || modelConfig.imageResolution.trim().length > 32) {
+      throw new ApiError('INVALID_PARAMS', { message: 'imageResolution 必须为有效的分辨率字符串。' })
     }
-    validated.videoModelKey = access.modelKey
+    validated.imageResolution = modelConfig.imageResolution.trim()
+  }
+
+  if (modelConfig.imageQuality !== undefined) {
+    if (modelConfig.imageQuality !== 'low' && modelConfig.imageQuality !== 'medium' && modelConfig.imageQuality !== 'high') {
+      throw new ApiError('INVALID_PARAMS', { message: 'imageQuality 必须为 low、medium 或 high。' })
+    }
+    validated.imageQuality = modelConfig.imageQuality as ImageQualityLevel
+  }
+
+  if (modelConfig.videoAspectRatio !== undefined) {
+    if (!isValidVideoAspectRatioInput(modelConfig.videoAspectRatio)) {
+      throw new ApiError('INVALID_PARAMS', {
+        message: '视频画幅比例无效，支持 9:16、16:9、3:4、4:3、1:1、21:9 或 adaptive。',
+      })
+    }
+    validated.videoAspectRatio = modelConfig.videoAspectRatio.trim() as VideoAspectRatio
+  }
+
+  if (modelConfig.videoResolution !== undefined) {
+    if (typeof modelConfig.videoResolution !== 'string' || !modelConfig.videoResolution.trim() || modelConfig.videoResolution.trim().length > 32) {
+      throw new ApiError('INVALID_PARAMS', { message: 'videoResolution 必须为有效的分辨率字符串。' })
+    }
+    validated.videoResolution = modelConfig.videoResolution.trim()
+  }
+
+  if (modelConfig.videoDurationSeconds !== undefined) {
+    if (
+      typeof modelConfig.videoDurationSeconds !== 'number'
+      || !Number.isFinite(modelConfig.videoDurationSeconds)
+      || modelConfig.videoDurationSeconds <= 0
+      || modelConfig.videoDurationSeconds > 120
+    ) {
+      throw new ApiError('INVALID_PARAMS', { message: 'videoDurationSeconds 必须为 1–120 之间的正数。' })
+    }
+  }
+
+  if (modelConfig.videoGenerateAudio !== undefined) {
+    if (typeof modelConfig.videoGenerateAudio !== 'boolean') {
+      throw new ApiError('INVALID_PARAMS', { message: 'videoGenerateAudio 必须为布尔值。' })
+    }
+  }
+
+  if (modelConfig.videoInputMode !== undefined) {
+    if (modelConfig.videoInputMode !== 'text' && modelConfig.videoInputMode !== 'image' && modelConfig.videoInputMode !== 'firstlastframe') {
+      throw new ApiError('INVALID_PARAMS', { message: 'videoInputMode 必须为 text、image 或 firstlastframe。' })
+    }
+    validated.videoInputMode = normalizeVideoInputMode(modelConfig.videoInputMode)
+  }
+
+  const keyEntries: Array<{
+    field: 'textModelKey' | 'imageModelKey' | 'videoModelKey'
+    type: 'llm' | 'image' | 'video'
+    label: string
+  }> = [
+    { field: 'textModelKey', type: 'llm', label: '文本模型' },
+    { field: 'imageModelKey', type: 'image', label: '图片模型' },
+    { field: 'videoModelKey', type: 'video', label: '视频模型' },
+  ]
+
+  for (const { field, type, label } of keyEntries) {
+    const rawIncoming = modelConfig[field]
+    if (rawIncoming === undefined) continue
+    if (typeof rawIncoming !== 'string') {
+      throw new ApiError('INVALID_PARAMS', { message: `${field} 必须为字符串。` })
+    }
+    const trimmed = rawIncoming.trim()
+    if (!trimmed) {
+      if (existingModelConfig) {
+        delete validated[field]
+      }
+      continue
+    }
+    const existingVal = existingModelConfig ? cleanText(existingModelConfig[field]) : ''
+    if (existingModelConfig && trimmed === existingVal) {
+      // Unchanged relative to the existing run config: preserve without re-validating or rewriting cross-role/legacy keys.
+      validated[field] = existingModelConfig[field]
+      continue
+    }
+    const access = resolveModelKeyForViewer(platformConfig, trimmed, type, viewer)
+    if (!access.allowed) {
+      throw new ApiError('FORBIDDEN', { message: `${label}不可用：${access.reason}` })
+    }
+    validated[field] = access.modelKey
+  }
+
+  if (existingModelConfig && validated.videoModelKey !== undefined) {
+    const prevKey = cleanText(existingModelConfig.videoModelKey)
+    const nextKey = cleanText(validated.videoModelKey)
+    if (nextKey && nextKey !== prevKey) {
+      const nextSupportsAudio = resolveVideoModelSupportsAudio(platformConfig, nextKey, viewer)
+      if (nextSupportsAudio) {
+        const prevSupportsAudio = resolveVideoModelSupportsAudio(platformConfig, prevKey, viewer)
+        if (validated.videoGenerateAudio === undefined || !prevSupportsAudio) {
+          validated.videoGenerateAudio = true
+        }
+      } else {
+        validated.videoGenerateAudio = false
+      }
+    }
   }
 
   return validated
 }
 
-async function syncProjectModelDefaults(projectId: string, modelConfig: WorkflowModelConfig): Promise<void> {
+export function validateBatchRunModelConfigPatchInput(raw: Record<string, unknown>): void {
+  const stringKeyFields = ['textModelKey', 'imageModelKey', 'videoModelKey'] as const
+  for (const field of stringKeyFields) {
+    if (raw[field] === undefined) continue
+    if (typeof raw[field] !== 'string' || !raw[field].trim()) {
+      throw new ApiError('INVALID_PARAMS', { message: `${field} 必须为非空字符串。` })
+    }
+  }
+  if (raw.videoUnderstandingModel !== undefined) {
+    if (typeof raw.videoUnderstandingModel !== 'string' || !raw.videoUnderstandingModel.trim()) {
+      throw new ApiError('INVALID_PARAMS', { message: 'videoUnderstandingModel 必须为非空字符串。' })
+    }
+  }
+  if (raw.textCreativity !== undefined) {
+    if (
+      typeof raw.textCreativity !== 'number'
+      || !Number.isFinite(raw.textCreativity)
+      || raw.textCreativity < 0
+      || raw.textCreativity > 1.2
+    ) {
+      throw new ApiError('INVALID_PARAMS', { message: 'textCreativity 必须为 0–1.2 之间的数字。' })
+    }
+  }
+  if (raw.imageAspectRatio !== undefined && !isValidImageAspectRatioInput(raw.imageAspectRatio)) {
+    throw new ApiError('INVALID_PARAMS', {
+      message: '图片画幅比例无效，支持 16:9、9:16、1:1、4:3、3:4、21:9、3:2、2:3 或 auto。',
+    })
+  }
+  if (raw.imageResolution !== undefined) {
+    if (typeof raw.imageResolution !== 'string' || !raw.imageResolution.trim() || raw.imageResolution.trim().length > 32) {
+      throw new ApiError('INVALID_PARAMS', { message: 'imageResolution 必须为有效的分辨率字符串。' })
+    }
+  }
+  if (raw.imageQuality !== undefined) {
+    if (raw.imageQuality !== 'low' && raw.imageQuality !== 'medium' && raw.imageQuality !== 'high') {
+      throw new ApiError('INVALID_PARAMS', { message: 'imageQuality 必须为 low、medium 或 high。' })
+    }
+  }
+  if (raw.videoAspectRatio !== undefined && !isValidVideoAspectRatioInput(raw.videoAspectRatio)) {
+    throw new ApiError('INVALID_PARAMS', {
+      message: '视频画幅比例无效，支持 9:16、16:9、3:4、4:3、1:1、21:9 或 adaptive。',
+    })
+  }
+  if (raw.videoResolution !== undefined) {
+    if (typeof raw.videoResolution !== 'string' || !raw.videoResolution.trim() || raw.videoResolution.trim().length > 32) {
+      throw new ApiError('INVALID_PARAMS', { message: 'videoResolution 必须为有效的分辨率字符串。' })
+    }
+  }
+  if (raw.videoDurationSeconds !== undefined) {
+    if (
+      typeof raw.videoDurationSeconds !== 'number'
+      || !Number.isFinite(raw.videoDurationSeconds)
+      || raw.videoDurationSeconds <= 0
+      || raw.videoDurationSeconds > 120
+    ) {
+      throw new ApiError('INVALID_PARAMS', { message: 'videoDurationSeconds 必须为 1–120 之间的正数。' })
+    }
+  }
+  if (raw.videoGenerateAudio !== undefined && typeof raw.videoGenerateAudio !== 'boolean') {
+    throw new ApiError('INVALID_PARAMS', { message: 'videoGenerateAudio 必须为布尔值。' })
+  }
+  if (
+    raw.videoInputMode !== undefined
+    && raw.videoInputMode !== 'text'
+    && raw.videoInputMode !== 'image'
+    && raw.videoInputMode !== 'firstlastframe'
+  ) {
+    throw new ApiError('INVALID_PARAMS', { message: 'videoInputMode 必须为 text、image 或 firstlastframe。' })
+  }
+}
+
+function isBatchItemStageActivelyBlockingModelPatch(
+  item: BatchItemDTO,
+  stage: WorkflowStage,
+  nowMs = Date.now(),
+): boolean {
+  const state = item.stageStates?.[stage]
+  if (!state || state.status !== 'running') return false
+  const isLongVideoS1 = stage === 'script_analysis' && (
+    Boolean(state.longVideoProgress)
+    || (typeof item.inputPayload.sourceVideoDurationSec === 'number' && item.inputPayload.sourceVideoDurationSec > 300)
+  )
+  const timeoutMs = isLongVideoS1 ? WORKFLOW_LONG_VIDEO_STAGE_TIMEOUT_MS : WORKFLOW_STAGE_TIMEOUT_MS
+  const heartbeatMs = state.longVideoProgress?.updatedAt ? Date.parse(state.longVideoProgress.updatedAt) : Number.NaN
+  const startedAtMs = state.startedAt ? Date.parse(state.startedAt) : Number.NaN
+  const referenceMs = Number.isFinite(heartbeatMs) ? heartbeatMs : startedAtMs
+  if (!Number.isFinite(referenceMs) || nowMs - referenceMs > timeoutMs) return false
+
+  if (stage === 'video_gen') {
+    const hasActiveTasks = (state.taskIds || []).length > 0
+    const hasActiveTakes = Boolean(
+      item.stageOutputs?.video_gen?.shots?.some((shot) =>
+        shot.takes?.some((take) => take.status === 'queued' || take.status === 'processing'),
+      ),
+    )
+    return !hasActiveTasks && !hasActiveTakes
+  }
+  if (stage === 'asset_extraction') {
+    const hasActiveTasks = (state.taskIds || []).length > 0
+    const hasActiveAssets = Boolean(
+      item.stageOutputs?.asset_extraction?.items?.some((asset) =>
+        asset.status === 'queued'
+        || asset.status === 'processing'
+        || asset.versions?.some((ver) => ver.status === 'queued' || ver.status === 'processing'),
+      ),
+    )
+    return !hasActiveTasks && !hasActiveAssets
+  }
+  return true
+}
+
+export function assertBatchRunPatchRevisionAndConcurrency(params: {
+  run: BatchRunDTO
+  expectedRevision?: number
+  itemId?: string
+  modelConfigPatch?: Partial<WorkflowModelConfig> | null
+}): void {
+  const items = params.run.items || []
+  let targetItem: BatchItemDTO | undefined
+  if (params.itemId) {
+    targetItem = items.find((item) => item.id === params.itemId)
+    if (!targetItem) {
+      throw new ApiError('NOT_FOUND', { message: '目标工作流条目不存在。' })
+    }
+  }
+
+  if (typeof params.expectedRevision === 'number' && items.length > 0) {
+    if (targetItem) {
+      if ((targetItem.revision ?? 0) !== params.expectedRevision) {
+        throw new ApiError('STALE_REVISION', {
+          message: '工作流条目已被更新，请刷新后重试。',
+          itemId: targetItem.id,
+          expectedRevision: params.expectedRevision,
+        })
+      }
+    } else if (!items.some((item) => (item.revision ?? 0) === params.expectedRevision)) {
+      throw new ApiError('STALE_REVISION', {
+        message: '工作流条目已被更新，请刷新后重试。',
+        expectedRevision: params.expectedRevision,
+      })
+    }
+  }
+
+  const patch = params.modelConfigPatch
+  if (!patch || items.length === 0) return
+
+  const current = params.run.modelConfig || DEFAULT_WORKFLOW_MODEL_CONFIG
+  const textChanged =
+    (typeof patch.textModelKey === 'string' && patch.textModelKey.trim() !== '' && patch.textModelKey.trim() !== current.textModelKey)
+    || (typeof patch.textCreativity === 'number' && patch.textCreativity !== current.textCreativity)
+  const imageChanged =
+    (typeof patch.imageModelKey === 'string' && patch.imageModelKey.trim() !== '' && patch.imageModelKey.trim() !== current.imageModelKey)
+    || (patch.imageAspectRatio !== undefined && patch.imageAspectRatio !== current.imageAspectRatio)
+    || (typeof patch.imageResolution === 'string' && patch.imageResolution.trim() !== '' && patch.imageResolution.trim() !== current.imageResolution)
+    || (patch.imageQuality !== undefined && patch.imageQuality !== current.imageQuality)
+  const videoChanged =
+    (typeof patch.videoModelKey === 'string' && patch.videoModelKey.trim() !== '' && patch.videoModelKey.trim() !== current.videoModelKey)
+    || (patch.videoAspectRatio !== undefined && patch.videoAspectRatio !== current.videoAspectRatio)
+    || (typeof patch.videoResolution === 'string' && patch.videoResolution.trim() !== '' && patch.videoResolution.trim() !== current.videoResolution)
+    || (typeof patch.videoDurationSeconds === 'number' && patch.videoDurationSeconds !== current.videoDurationSeconds)
+    || (typeof patch.videoGenerateAudio === 'boolean' && patch.videoGenerateAudio !== current.videoGenerateAudio)
+    || (patch.videoInputMode !== undefined && patch.videoInputMode !== current.videoInputMode)
+
+  const itemsToCheck = targetItem ? [targetItem] : items
+  if (
+    videoChanged
+    && itemsToCheck.some(
+      (item) =>
+        isBatchItemStageActivelyBlockingModelPatch(item, 'storyboard')
+        || isBatchItemStageActivelyBlockingModelPatch(item, 'video_gen'),
+    )
+  ) {
+    throw new ApiError('STAGE_ALREADY_RUNNING', {
+      message: '分镜或视频提交正在执行中，请稍后再修改视频模型配置。',
+    })
+  }
+  if (imageChanged && itemsToCheck.some((item) => isBatchItemStageActivelyBlockingModelPatch(item, 'asset_extraction'))) {
+    throw new ApiError('STAGE_ALREADY_RUNNING', {
+      message: '资产出图正在提交中，请稍后再修改图片模型配置。',
+    })
+  }
+  if (
+    textChanged
+    && itemsToCheck.some((item) =>
+      (['script_rewrite', 'asset_extraction', 'storyboard'] as const).some((stage) =>
+        isBatchItemStageActivelyBlockingModelPatch(item, stage),
+      ),
+    )
+  ) {
+    throw new ApiError('STAGE_ALREADY_RUNNING', {
+      message: '文本生成环节正在执行中，请稍后再修改文本模型配置。',
+    })
+  }
+}
+
+function isPersistableProjectModelKey(key: string | null | undefined): key is string {
+  if (typeof key !== 'string') return false
+  const trimmed = key.trim()
+  if (!trimmed || isTeamModelKey(trimmed)) return false
+  return parseModelKeyStrict(trimmed) !== null
+}
+
+async function syncProjectModelDefaults(
+  projectId: string,
+  modelConfig: WorkflowModelConfig,
+  options?: {
+    changedKeys?: ReadonlySet<keyof WorkflowModelConfig>
+  },
+): Promise<void> {
+  if (typeof prisma.novelPromotionProject?.updateMany !== 'function') return
+  const shouldSyncField = (field: keyof WorkflowModelConfig) =>
+    !options?.changedKeys || options.changedKeys.has(field)
+
+  const data: Record<string, unknown> = {}
+  if (shouldSyncField('textModelKey') && isPersistableProjectModelKey(modelConfig.textModelKey)) {
+    data.analysisModel = modelConfig.textModelKey.trim()
+  }
+  if (shouldSyncField('imageModelKey') && isPersistableProjectModelKey(modelConfig.imageModelKey)) {
+    const imageKey = modelConfig.imageModelKey.trim()
+    data.imageModel = imageKey
+    data.characterModel = imageKey
+    data.locationModel = imageKey
+  }
+  if (shouldSyncField('videoModelKey') && isPersistableProjectModelKey(modelConfig.videoModelKey)) {
+    data.videoModel = modelConfig.videoModelKey.trim()
+  }
+  if (shouldSyncField('videoAspectRatio') || shouldSyncField('videoModelKey')) {
+    data.videoRatio = modelConfig.videoAspectRatio
+  }
+  if (shouldSyncField('videoResolution') || shouldSyncField('videoModelKey')) {
+    data.videoResolution = modelConfig.videoResolution
+  }
+  if (shouldSyncField('imageResolution') || shouldSyncField('imageModelKey')) {
+    data.imageResolution = modelConfig.imageResolution
+  }
+
+  if (Object.keys(data).length === 0) return
   await prisma.novelPromotionProject.updateMany({
     where: { projectId },
-    data: {
-      analysisModel: modelConfig.textModelKey,
-      imageModel: modelConfig.imageModelKey,
-      characterModel: modelConfig.imageModelKey,
-      locationModel: modelConfig.imageModelKey,
-      videoModel: modelConfig.videoModelKey,
-      videoRatio: modelConfig.videoAspectRatio,
-      videoResolution: modelConfig.videoResolution,
-      imageResolution: modelConfig.imageResolution,
-    },
+    data,
   }).catch(() => undefined)
 }
 
@@ -1331,27 +3019,77 @@ async function hydrateBatchItemSeeds(
       .map((entry) => cleanText(entry.input?.sourceVideoMaterialId))
       .filter(Boolean),
   ))
+  const rawStorageKeys = Array.from(new Set(
+    rawItems
+      .filter((entry) => !cleanText(entry.input?.sourceVideoMaterialId))
+      .map((entry) => cleanText(entry.input?.sourceVideoStorageKey))
+      .filter(Boolean),
+  ))
 
-  let matById = new Map<string, { id: string; title: string | null; storageKey: string | null; resultUrl: string | null; metadata: unknown }>()
-  if (materialIds.length > 0) {
-    const workspaceUsers = await prisma.user.findMany({
-      where: workspaceUserWhere(workspaceOwnerId),
-      select: { id: true },
-    })
-    const rows = await prisma.frameosMaterial.findMany({
-      where: {
-        id: { in: materialIds },
-        userId: { in: workspaceUsers.map((u) => u.id) },
-        deletedAt: null,
-      },
-      select: { id: true, title: true, storageKey: true, resultUrl: true, metadata: true },
-    })
-    matById = new Map(rows.map((r) => [r.id, r]))
+  type HydratedMatRow = { id: string; title: string | null; storageKey: string | null; resultUrl: string | null; metadata: unknown }
+  let matById = new Map<string, HydratedMatRow>()
+  let matByKey = new Map<string, HydratedMatRow>()
+  if (materialIds.length > 0 || rawStorageKeys.length > 0) {
+    const workspaceUsers = typeof prisma.user?.findMany === 'function'
+      ? await prisma.user.findMany({
+          where: workspaceUserWhere(workspaceOwnerId),
+          select: { id: true },
+        })
+      : []
+    const workspaceUserIds = Array.from(new Set([workspaceOwnerId, ...workspaceUsers.map((u) => u.id)]))
+    const [rowsById, rowsByKey] = await Promise.all([
+      materialIds.length > 0
+        ? prisma.frameosMaterial.findMany({
+            where: {
+              id: { in: materialIds },
+              userId: { in: workspaceUserIds },
+              deletedAt: null,
+            },
+            select: { id: true, title: true, storageKey: true, resultUrl: true, metadata: true },
+          })
+        : Promise.resolve([]),
+      rawStorageKeys.length > 0
+        ? prisma.frameosMaterial.findMany({
+            where: {
+              storageKey: { in: rawStorageKeys },
+              userId: { in: workspaceUserIds },
+              deletedAt: null,
+            },
+            select: { id: true, title: true, storageKey: true, resultUrl: true, metadata: true },
+          })
+        : Promise.resolve([]),
+    ])
+    matById = new Map(rowsById.map((r) => [r.id, r]))
+    const keyEntries: Array<[string, HydratedMatRow]> = []
+    for (const r of rowsByKey) {
+      if (typeof r.storageKey === 'string' && r.storageKey.length > 0) {
+        keyEntries.push([r.storageKey, r])
+      }
+    }
+    matByKey = new Map(keyEntries)
   }
 
   return rawItems.map((entry, idx) => {
     const rawInput = entry.input || {}
-    const mat = rawInput.sourceVideoMaterialId ? matById.get(rawInput.sourceVideoMaterialId) : null
+    const reqMatId = cleanText(rawInput.sourceVideoMaterialId)
+    const reqKey = cleanText(rawInput.sourceVideoStorageKey)
+    const reqUrl = cleanText(rawInput.sourceVideoUrl)
+
+    let mat: HydratedMatRow | null = null
+    if (reqMatId) {
+      mat = matById.get(reqMatId) || null
+      if (!mat) {
+        throw new ApiError('NOT_FOUND', { message: '源视频素材不存在或不属于当前工作区。' })
+      }
+    } else if (reqKey) {
+      mat = matByKey.get(reqKey) || null
+      if (!mat) {
+        throw new ApiError('FORBIDDEN', { message: '源视频存储路径不属于当前工作区，请从素材库选择。' })
+      }
+    } else if (reqUrl) {
+      throw new ApiError('INVALID_PARAMS', { message: '源视频必须先上传至素材库并绑定素材 ID。' })
+    }
+
     const matMeta = asRecord(mat?.metadata)
     const durationFromMeta = Number(matMeta.durationSeconds ?? matMeta.duration)
 
@@ -1359,13 +3097,18 @@ async function hydrateBatchItemSeeds(
       ...rawInput,
       ...(mat
         ? {
-            sourceVideoStorageKey: rawInput.sourceVideoStorageKey || mat.storageKey || null,
-            sourceVideoUrl: rawInput.sourceVideoUrl || mat.resultUrl || null,
+            sourceVideoMaterialId: mat.id,
+            sourceVideoStorageKey: mat.storageKey || null,
+            sourceVideoUrl: mat.resultUrl || null,
             sourceVideoFileName: rawInput.sourceVideoFileName || mat.title || null,
             sourceVideoDurationSec: rawInput.sourceVideoDurationSec
               ?? (Number.isFinite(durationFromMeta) && durationFromMeta > 0 ? durationFromMeta : null),
           }
-        : {}),
+        : {
+            sourceVideoMaterialId: null,
+            sourceVideoStorageKey: null,
+            sourceVideoUrl: null,
+          }),
     })
 
     const explicitTitle = cleanText(entry.title, 191)
@@ -1413,7 +3156,19 @@ function buildInitialBatchItemRecord(params: {
       stale: false,
       staleReason: null,
     }
-    currentStage = 'script_rewrite'
+    if (params.inputPayload.skipScriptRewrite === true) {
+      stageStates.script_rewrite = {
+        ...stageStates.script_rewrite,
+        status: 'skipped',
+        finishedAt: nowIso,
+        reviewNote: '直接导入剧本，跳过改编阶段',
+        stale: false,
+        staleReason: null,
+      }
+      currentStage = 'asset_extraction'
+    } else {
+      currentStage = 'script_rewrite'
+    }
   }
 
   return {
@@ -1558,10 +3313,30 @@ async function applyStageSkillOverridesToTemplate(params: {
   workspaceOwnerId: string
   template: WorkflowTemplateDTO
   overrides?: Record<string, string> | null
+  applyWorkspaceDefaults?: boolean
 }): Promise<WorkflowTemplateStageConfig[]> {
   const overrides = params.overrides && typeof params.overrides === 'object' ? params.overrides : {}
+  const baseStages =
+    params.applyWorkspaceDefaults && params.template.isBuiltin
+      ? await (async () => {
+          const defaultSkills = await loadEffectiveDefaultSkills(params.workspaceOwnerId, params.template.track)
+          return applyWorkspaceDefaultSkillsToTemplateStages({
+            template: params.template,
+            workspaceSkills: defaultSkills.workspaceSkills,
+            platformSkills: defaultSkills.platformSkills,
+          })
+        })()
+      : params.template.stages
   const resolvedStages: WorkflowTemplateStageConfig[] = []
-  for (const stageCfg of params.template.stages) {
+  for (const stageCfg of baseStages) {
+    if (!stageUsesWorkflowSkill(stageCfg.stage)) {
+      resolvedStages.push({
+        ...stageCfg,
+        skillId: null,
+        skillSlug: '',
+      })
+      continue
+    }
     const overrideRaw = cleanText(overrides[stageCfg.stage], 191)
     if (!overrideRaw) {
       resolvedStages.push({ ...stageCfg })
@@ -1631,6 +3406,7 @@ export async function createBatchRun(params: {
     workspaceOwnerId: params.workspaceOwnerId,
     template,
     overrides: params.input.stageSkillOverrides,
+    applyWorkspaceDefaults: true,
   })
 
   const defaultStageParams = extractDefaultStageParamsFromTemplate(template)
@@ -1650,6 +3426,8 @@ export async function createBatchRun(params: {
   if (rawItems.length > 50) {
     throw new ApiError('INVALID_PARAMS', { message: '单次工作流批次最多支持 50 条条目，请分批创建。' })
   }
+  // BILL-049: Enforce membership maxBatchSize on ALL batch creation entry points (including POST /api/projects)
+  await assertWorkspaceBatchSizeAllowed(params.workspaceOwnerId, rawItems.length)
   const hydratedSeeds = await hydrateBatchItemSeeds(params.workspaceOwnerId, rawItems)
 
   const title = cleanText(params.input.title)
@@ -1714,6 +3492,10 @@ export async function createInitialBatchRunForProject(params: {
 }): Promise<BatchRunDTO> {
   const config = params.config || {}
   const items: BatchRunItemSeedInput[] = []
+  const configuredVideoAspectRatio =
+    config.modelConfig?.videoAspectRatio && isValidVideoAspectRatioInput(config.modelConfig.videoAspectRatio)
+      ? config.modelConfig.videoAspectRatio
+      : undefined
 
   if (Array.isArray(config.items) && config.items.length > 0) {
     items.push(...config.items.slice(0, 50))
@@ -1732,6 +3514,8 @@ export async function createInitialBatchRunForProject(params: {
         sourceVideoFileName: config.sourceVideoFileName ?? null,
         pastedScript: config.pastedScript ?? null,
         skipVideoAnalysis: Boolean(config.pastedScript && !config.sourceVideoStorageKey && !config.sourceVideoMaterialId),
+        ...(config.skipScriptRewrite === true ? { skipScriptRewrite: true } : {}),
+        ...(configuredVideoAspectRatio ? { aspectRatio: configuredVideoAspectRatio } : {}),
       }),
     })
   } else if (config.initialProduct && typeof config.initialProduct === 'object') {
@@ -1761,7 +3545,7 @@ export async function createInitialBatchRunForProject(params: {
             sellingPoints,
             hookAngle: angle,
             ctaText: cleanText(prod.ctaText) || undefined,
-            aspectRatio: (cleanText(prod.aspectRatio) || '9:16') as BatchItemInputPayload['aspectRatio'],
+            aspectRatio: (cleanText(prod.aspectRatio) || configuredVideoAspectRatio || '9:16') as BatchItemInputPayload['aspectRatio'],
           }),
         })
       }
@@ -1772,7 +3556,10 @@ export async function createInitialBatchRunForProject(params: {
   if (items.length === 0) {
     items.push({
       title: cleanText(params.projectName, 120) || '视频 1',
-      input: { sourceType: 'video' },
+      input: {
+        sourceType: 'video',
+        ...(configuredVideoAspectRatio ? { aspectRatio: configuredVideoAspectRatio } : {}),
+      },
     })
   }
 
@@ -1809,15 +3596,25 @@ export async function updateBatchRunModelConfig(params: {
   }
 
   const mapped = mapBatchRunRow(existing)
+  const platformConfig = getPlatformServiceConfigResponse()
   const viewer: ModelViewerContext = {
     userId: params.actorId,
     actorId: params.actorId,
     workspaceOwnerId: params.workspaceOwnerId,
   }
-  const validatedPatch = validateModelConfigForViewer(params.modelConfig, viewer)
-  const nextModelConfig = normalizeWorkflowModelConfig(
-    { ...mapped.modelConfig, ...validatedPatch },
-    mapped.modelConfig,
+  const validatedPatch = validateModelConfigForViewer(params.modelConfig, viewer, mapped.modelConfig)
+  const nextModelConfig = clampModelConfigForViewerCapabilities(
+    normalizeWorkflowModelConfig(
+      { ...mapped.modelConfig, ...validatedPatch },
+      mapped.modelConfig,
+    ),
+    platformConfig,
+    viewer,
+  )
+  const changedKeys = new Set<keyof WorkflowModelConfig>(
+    (Object.keys(nextModelConfig) as Array<keyof WorkflowModelConfig>).filter(
+      (key) => nextModelConfig[key] !== mapped.modelConfig[key],
+    ),
   )
 
   const nextSnapshot: WorkflowTemplateSnapshot = {
@@ -1833,7 +3630,7 @@ export async function updateBatchRunModelConfig(params: {
     include: { items: { orderBy: { index: 'asc' } } },
   })
 
-  await syncProjectModelDefaults(existing.projectId, nextModelConfig)
+  await syncProjectModelDefaults(existing.projectId, nextModelConfig, { changedKeys })
   return mapBatchRunRow(updated)
 }
 
@@ -1862,7 +3659,7 @@ export async function updateBatchRunStageConfig(params: {
 
   const mapped = mapBatchRunRow(existing)
   let resolvedSkill: WorkflowSkillDTO | null = null
-  if (params.patch.skillId || params.patch.skillSlug) {
+  if (stageUsesWorkflowSkill(params.stage) && (params.patch.skillId || params.patch.skillSlug)) {
     resolvedSkill = await resolveWorkflowSkill({
       workspaceOwnerId: params.workspaceOwnerId,
       skillId: params.patch.skillId,
@@ -1876,7 +3673,11 @@ export async function updateBatchRunStageConfig(params: {
     if (stg.stage !== params.stage) return stg
     return {
       ...stg,
-      ...(resolvedSkill ? { skillId: resolvedSkill.id, skillSlug: resolvedSkill.slug } : {}),
+      ...(!stageUsesWorkflowSkill(params.stage)
+        ? { skillId: null, skillSlug: '' }
+        : resolvedSkill
+          ? { skillId: resolvedSkill.id, skillSlug: resolvedSkill.slug }
+          : {}),
       ...(params.patch.gateMode ? { gateMode: params.patch.gateMode } : {}),
       ...(typeof params.patch.enabled === 'boolean' ? { enabled: params.patch.enabled } : {}),
     }
@@ -1940,17 +3741,28 @@ export async function updateBatchRun(params: {
   let nextSnapshot: WorkflowTemplateSnapshot = { ...mapped.templateSnapshot }
   let snapshotDirty = false
   let nextModelConfig = mapped.modelConfig
+  let changedModelKeys: Set<keyof WorkflowModelConfig> | undefined
 
   if (params.input.modelConfig) {
+    const platformConfig = getPlatformServiceConfigResponse()
     const viewer: ModelViewerContext = {
       userId: params.actorId || params.workspaceOwnerId,
       actorId: params.actorId || params.workspaceOwnerId,
       workspaceOwnerId: params.workspaceOwnerId,
     }
-    const validatedPatch = validateModelConfigForViewer(params.input.modelConfig, viewer)
-    nextModelConfig = normalizeWorkflowModelConfig(
-      { ...mapped.modelConfig, ...validatedPatch },
-      mapped.modelConfig,
+    const validatedPatch = validateModelConfigForViewer(params.input.modelConfig, viewer, mapped.modelConfig)
+    nextModelConfig = clampModelConfigForViewerCapabilities(
+      normalizeWorkflowModelConfig(
+        { ...mapped.modelConfig, ...validatedPatch },
+        mapped.modelConfig,
+      ),
+      platformConfig,
+      viewer,
+    )
+    changedModelKeys = new Set<keyof WorkflowModelConfig>(
+      (Object.keys(nextModelConfig) as Array<keyof WorkflowModelConfig>).filter(
+        (key) => nextModelConfig[key] !== mapped.modelConfig[key],
+      ),
     )
     nextSnapshot = { ...nextSnapshot, modelConfig: nextModelConfig }
     snapshotDirty = true
@@ -2009,7 +3821,7 @@ export async function updateBatchRun(params: {
   })
 
   if (params.input.modelConfig) {
-    await syncProjectModelDefaults(existing.projectId, nextModelConfig)
+    await syncProjectModelDefaults(existing.projectId, nextModelConfig, { changedKeys: changedModelKeys })
   }
 
   return mapBatchRunRow(updated)
@@ -2033,12 +3845,30 @@ export async function addItemsToBatchRun(params: {
   if (existing.items.length + params.items.length > 50) {
     throw new ApiError('INVALID_PARAMS', { message: '单个工作流批次最多包含 50 条条目。' })
   }
+  await assertWorkspaceBatchSizeAllowed(params.workspaceOwnerId, existing.items.length + params.items.length)
 
   const mappedRun = mapBatchRunRow(existing)
   const hydratedSeeds = await hydrateBatchItemSeeds(params.workspaceOwnerId, params.items)
-  const startIndex = (mappedRun.items || []).reduce((max, row) => Math.max(max, row.index), -1) + 1
 
   const createdRows = await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+    // BILL-049: Serialize concurrent POST /items against the parent batch_runs row and re-check total count
+    if (typeof (tx as unknown as { $queryRaw?: unknown }).$queryRaw === 'function') {
+      await tx.$queryRaw(Prisma.sql`SELECT id FROM batch_runs WHERE id = ${existing.id} FOR UPDATE`)
+    }
+    const currentCount = typeof tx.batchItem?.count === 'function'
+      ? await tx.batchItem.count({ where: { batchRunId: existing.id } })
+      : existing.items.length
+    if (currentCount + hydratedSeeds.length > 50) {
+      throw new ApiError('INVALID_PARAMS', { message: '单个工作流批次最多包含 50 条条目。' })
+    }
+    await assertWorkspaceBatchSizeAllowed(params.workspaceOwnerId, currentCount + hydratedSeeds.length)
+    const maxIndexRows = typeof tx.batchItem?.findMany === 'function'
+      ? await tx.batchItem.findMany({ where: { batchRunId: existing.id }, orderBy: { index: 'desc' }, take: 1, select: { index: true } })
+      : []
+    const startIndex = maxIndexRows[0]
+      ? maxIndexRows[0].index + 1
+      : (mappedRun.items || []).reduce((max, row) => Math.max(max, row.index), -1) + 1
+
     const inserted = []
     for (let i = 0; i < hydratedSeeds.length; i += 1) {
       const seed = hydratedSeeds[i]

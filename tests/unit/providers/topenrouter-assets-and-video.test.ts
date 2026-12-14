@@ -277,6 +277,9 @@ describe('TopenRouter video generation automatic Seedance face-pass', () => {
     })
     expect(textOnly.requestId).toBe('cgt-text-only')
     expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [, seedanceInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(String(seedanceInit.body)).not.toContain('prompt_extend')
+    expect(String(seedanceInit.body)).not.toContain('promptExtend')
 
     await expect(generateTopenrouterVideo({
       userId: 'u1',

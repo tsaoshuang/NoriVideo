@@ -1,3 +1,4 @@
+import { syncLooks } from '@/lib/frameos/asset-looks'
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { isErrorResponse, requireUserPermission } from '@/lib/api-auth'
@@ -66,7 +67,9 @@ export const PATCH = apiHandler(async (
     const projectId = requestedProjectId || material.projectId
     const targetProjectId = projectId
     if (requestedProjectId === PERSONAL_MATERIAL_PROJECT_ID && material.projectId !== PERSONAL_MATERIAL_PROJECT_ID) {
-      throw new ApiError('FORBIDDEN', { message: '共享素材不能移入个人素材池，请重新上传为自己的个人素材。' })
+      if (material.type !== 'image' || ACCOUNT_MATERIAL_PROJECT_IDS.has(material.projectId) || (material.metadata as Record<string,unknown> | null)?.assetAuthor !== actor.actorId) {
+        throw new ApiError('FORBIDDEN', { message: '只能收回本人共享的项目图片。' })
+      }
     }
     if (projectId !== material.projectId) {
       const personalCreator = material.personalOwnerId === actor.actorId
@@ -92,7 +95,7 @@ export const PATCH = apiHandler(async (
       if (frameosCharacterBindingFromMetadata(material.metadata)) {
         throw new ApiError('CONFLICT', { message: '请先解除作品角色绑定，再调整素材归属。' })
       }
-      const movedVoiceId = !personalCreator && material.type === 'image' ? characterVoiceMaterialId(material.metadata) : null
+      const movedVoiceId = !personalCreator && targetProjectId !== PERSONAL_MATERIAL_PROJECT_ID && material.type === 'image' ? characterVoiceMaterialId(material.metadata) : null
       if (movedVoiceId) {
         const voice = await tx.frameosMaterial.findFirst({
           where: { id: movedVoiceId, userId: actor.workspaceOwnerId, type: 'audio', deletedAt: null },
@@ -172,10 +175,21 @@ export const PATCH = apiHandler(async (
         if (locked.count !== 1) throw new ApiError('CONFLICT', { message: '音色已被删除或正在变更，请重新选择。' })
       }
       nextMetadata = withCharacterVoiceMaterial(nextMetadata || material.metadata, voiceId)
+      if (nextMetadata.lookOf) nextMetadata.lookVoice = 'independent'
     } else if (nextMetadata && nextCategory !== 'character') {
       nextMetadata = withCharacterVoiceMaterial(nextMetadata, null)
     }
-    if (shareClearedVoice) nextMetadata = withCharacterVoiceMaterial(nextMetadata || material.metadata, null)
+    const nextMetadataForScope = projectId !== material.projectId && !nextMetadata ? { ...(material.metadata as Record<string,unknown>|null) } : nextMetadata
+    nextMetadata = nextMetadataForScope
+    if (nextMetadata && (nextCategory !== 'character' || projectId !== material.projectId)) {
+      delete nextMetadata.lookOf
+      delete nextMetadata.lookVoice
+    }
+    if (shareClearedVoice && body.voiceMaterialId === undefined) throw new ApiError('CONFLICT', {message:'该角色绑定了私人音色，请在画布「设置资产」中确认共享音色，或先解绑音色。'})
+    if (nextMetadata && projectId !== material.projectId && material.type === 'image') {
+      if (sharingPersonalMaterial) nextMetadata.assetAuthor = actor.actorId
+      nextMetadata.assetShared = targetProjectId !== PERSONAL_MATERIAL_PROJECT_ID
+    }
 
     const result = await tx.frameosMaterial.updateMany({
       where: {
@@ -213,6 +227,12 @@ export const PATCH = apiHandler(async (
         select: { id: true, name: true },
       })
 
+    if (material.type === 'image' && (nextMetadata || projectId !== material.projectId)) {
+      const nextVoice = characterVoiceMaterialId(nextMaterial.metadata)
+      if (nextVoice !== previousVoiceId || projectId !== material.projectId || nextCategory !== 'character') {
+        await syncLooks(tx,material,nextVoice,projectId !== material.projectId || nextCategory !== 'character')
+      }
+    }
     if (material.type === 'audio' && characterBinding) {
       const voiceMedia = material.storageKey
         ? await tx.mediaObject.findUnique({ where: { storageKey: material.storageKey }, select: { id: true } })

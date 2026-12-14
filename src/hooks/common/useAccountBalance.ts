@@ -55,6 +55,7 @@ export function useAccountBalance() {
   const [generationAllowed, setGenerationAllowed] = useState<boolean | null>(null)
   const [dailyUsage, setDailyUsage] = useState<DailyBalanceUsage | null>(null)
   const [credit, setCredit] = useState<{ isMember: boolean; pointMode: PointMode | null; creditAvailable: boolean } | null>(null)
+  const [liveInviteIssuerEnabled, setLiveInviteIssuerEnabled] = useState<boolean | null>(null)
   const requestSequenceRef = useRef(0)
   const appliedSequenceRef = useRef(0)
   const requestEpochRef = useRef(0)
@@ -77,6 +78,7 @@ export function useAccountBalance() {
         dailyRemainingPoints?: unknown
         dailyLimitExceeded?: unknown
         dailyLimitResetsAt?: unknown
+        inviteIssuerEnabled?: unknown
       }
       // Compare completed responses, not started requests: on a slow link,
       // polling can start another read before the previous read finishes.
@@ -92,6 +94,9 @@ export function useAccountBalance() {
         creditAvailable: payload.creditAvailable === true,
       })
       setDailyUsage(normalizeDailyBalanceUsage(payload))
+      if (typeof payload.inviteIssuerEnabled === 'boolean') {
+        setLiveInviteIssuerEnabled(payload.inviteIssuerEnabled)
+      }
       setSnapshotIdentity(identityKey)
     } catch {
       // Keep the last visible value during a transient network failure.
@@ -103,6 +108,7 @@ export function useAccountBalance() {
     setGenerationAllowed(null)
     setDailyUsage(null)
     setCredit(null)
+    setLiveInviteIssuerEnabled(null)
     setSnapshotIdentity('')
     if (!identityKey) {
       return
@@ -131,11 +137,15 @@ export function useAccountBalance() {
   const isMember = (ready ? credit?.isMember : undefined) ?? principals?.isMember ?? false
   const pointMode = ready ? credit?.pointMode ?? null : null
   const creditAvailable = ready ? credit?.creditAvailable ?? null : null
+  const inviteIssuerEnabled = (ready && liveInviteIssuerEnabled !== null)
+    ? liveInviteIssuerEnabled
+    : Boolean(session?.user?.inviteIssuerEnabled)
   return {
     points,
     isMember,
     pointMode,
     creditAvailable,
+    inviteIssuerEnabled,
     loading: !ready,
     // An unlimited member's own balance is often 0 while the server still
     // allows generation, so only the server-side flag authorizes here.

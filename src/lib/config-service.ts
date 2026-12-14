@@ -17,8 +17,9 @@ import { findBuiltinCapabilities } from '@/lib/model-capabilities/catalog'
 import { normalizeProviderModelId } from '@/lib/model-provider-contract'
 import { resolveGenerationOptionsForModel } from '@/lib/model-capabilities/lookup'
 import {
+  type UserConcurrencyPolicy,
   type WorkflowConcurrencyConfig,
-  normalizeWorkflowConcurrencyConfig,
+  normalizeUserConcurrencyPolicy,
 } from '@/lib/workflow-concurrency'
 import { PROJECT_LEVEL, resolveTargetAudiencePrompt } from '@/lib/projects/creation-config'
 import type { ProjectStyleReferenceValue } from '@/lib/projects/style-reference-contract'
@@ -143,23 +144,36 @@ export interface UserModelConfig {
   capabilityDefaults: CapabilitySelections
 }
 
-export async function getUserWorkflowConcurrencyConfig(
+export async function getUserConcurrencyPolicy(
   userId: string,
-): Promise<WorkflowConcurrencyConfig> {
+): Promise<UserConcurrencyPolicy> {
+  if (typeof prisma.userPreference?.findUnique !== 'function') {
+    return normalizeUserConcurrencyPolicy(null)
+  }
+
   const userPref = await prisma.userPreference.findUnique({
     where: { userId },
     select: {
       analysisConcurrency: true,
       imageConcurrency: true,
       videoConcurrency: true,
+      voiceConcurrency: true,
+      concurrencyCap: true,
     },
   })
 
-  return normalizeWorkflowConcurrencyConfig({
-    analysis: userPref?.analysisConcurrency,
-    image: userPref?.imageConcurrency,
-    video: userPref?.videoConcurrency,
-  })
+  return normalizeUserConcurrencyPolicy(userPref)
+}
+
+export async function getUserWorkflowConcurrencyConfig(
+  userId: string,
+): Promise<WorkflowConcurrencyConfig> {
+  const policy = await getUserConcurrencyPolicy(userId)
+  return {
+    analysis: policy.analysis,
+    image: policy.image,
+    video: policy.video,
+  }
 }
 
 /**
@@ -321,6 +335,17 @@ export function getMissingConfigError(missingFields: string[]): string {
  * resolution 会同时注入到 billingPayload.generationOptions（计费用）
  * 和 task payload（worker 读取后传给 API 的 imageSize 参数）。
  */
+function sanitizeBaseImageBillingPayload(basePayload: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = { ...basePayload }
+  delete clean.resolution
+  delete clean.generationOptions
+  delete clean.modelId
+  delete clean.model
+  delete clean.billingInfo
+  delete clean.candidateCount
+  return clean
+}
+
 export async function buildImageBillingPayload(input: {
   projectId: string
   userId: string
@@ -328,7 +353,8 @@ export async function buildImageBillingPayload(input: {
   basePayload: Record<string, unknown>
 }): Promise<Record<string, unknown>> {
   const { projectId, userId, imageModel, basePayload } = input
-  if (!imageModel) return basePayload
+  const cleanBase = sanitizeBaseImageBillingPayload(basePayload)
+  if (!imageModel) return cleanBase
 
   let capabilityOptions: Record<string, CapabilityValue> = {}
   try {
@@ -344,7 +370,7 @@ export async function buildImageBillingPayload(input: {
   }
 
   return {
-    ...basePayload,
+    ...cleanBase,
     imageModel,
     ...(Object.keys(capabilityOptions).length > 0 ? { generationOptions: capabilityOptions } : {}),
   }
@@ -361,7 +387,8 @@ export function buildImageBillingPayloadFromUserConfig(input: {
   basePayload: Record<string, unknown>
 }): Record<string, unknown> {
   const { userModelConfig, imageModel, basePayload } = input
-  if (!imageModel) return basePayload
+  const cleanBase = sanitizeBaseImageBillingPayload(basePayload)
+  if (!imageModel) return cleanBase
 
   let capabilityOptions: Record<string, CapabilityValue> = {}
   try {
@@ -376,7 +403,7 @@ export function buildImageBillingPayloadFromUserConfig(input: {
   }
 
   return {
-    ...basePayload,
+    ...cleanBase,
     imageModel,
     ...(Object.keys(capabilityOptions).length > 0 ? { generationOptions: capabilityOptions } : {}),
   }

@@ -61,5 +61,5 @@ export function CanvasMenuPortal({ children, point }: { children: ReactElement; 
   }, [x, y])
 
   if (typeof document === 'undefined') return children
-  return createPortal(<div ref={portalRef} className="nori-canvas-menu-portal">{children}</div>, document.body)
+  return createPortal(<div ref={portalRef} className="nori-canvas-menu-portal fos-viewport-theme">{children}</div>, document.body)
 }

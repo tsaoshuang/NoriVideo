@@ -28,6 +28,7 @@ const NO_EXISTING_MEMBER_IDS: readonly string[] = []
 
 function Modal({
   title,
+  titleClassName,
   children,
   footer,
   width = 480,
@@ -36,6 +37,7 @@ function Modal({
   onClose,
 }: {
   title: string
+  titleClassName?: string
   children: ReactNode
   footer: ReactNode
   width?: number
@@ -67,7 +69,7 @@ function Modal({
         tabIndex={-1}
       >
         <header className="fos-dialog-head">
-          <h2 className="fos-dialog-title">{title}</h2>
+          <h2 className={titleClassName ? `fos-dialog-title ${titleClassName}` : 'fos-dialog-title'}>{title}</h2>
           <button type="button" className="fos-dialog-x" disabled={busy} onClick={onClose} aria-label="关闭">
             <AppIcon name="close" className="h-4 w-4" />
           </button>
@@ -415,6 +417,17 @@ export function ProjectCoverDialog({
     }
   }
 
+  const reselect = async () => {
+    setSaving(true)
+    try {
+      const response = await apiFetch(`/api/cover-snapshots/project/${encodeURIComponent(project.id)}`, { method: 'POST' })
+      if (!response.ok) throw new Error(await readApiErrorMessage(response, '重新选取失败'))
+      onChanged()
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重新选取失败')
+    } finally { setSaving(false) }
+  }
   const shownUrl = previewUrl || currentCoverUrl
   return (
     <Modal
@@ -425,9 +438,13 @@ export function ProjectCoverDialog({
       footer={(
         <>
           <button type="button" className="fos-btn fos-btn-ghost" disabled={busy} onClick={onClose}>取消</button>
-          {currentCoverUrl && !file ? (
+          {project.autoCover && !file ? (
+            <button type="button" className="fos-btn fos-btn-ghost" disabled={busy || project.coverPending} onClick={() => void reselect()}>
+              {project.coverPending ? '等待自动选取' : '重新选取自动封面'}
+            </button>
+          ) : currentCoverUrl && !file ? (
             <button type="button" className="fos-btn fos-btn-ghost works-cover-remove" disabled={busy} onClick={() => void remove()}>
-              {removing ? '移除中…' : '移除封面'}
+              {removing ? '恢复中…' : '移除封面并恢复自动'}
             </button>
           ) : null}
           <button type="button" className="fos-btn fos-btn-primary" disabled={busy || !file} onClick={() => void save()}>
@@ -440,7 +457,7 @@ export function ProjectCoverDialog({
         <div className={`works-cover-preview${shownUrl ? ' has-image' : ''}`}>
           {shownUrl
             ? <Image src={shownUrl} alt="作品封面预览" fill unoptimized sizes="428px" />
-            : <span><AppIcon name="image" /><small>未设置封面时继续使用渐变彩字封面</small></span>}
+            : <span><AppIcon name="image" /><small>有合适的作品素材后自动选取封面，暂无素材时显示渐变文字。</small></span>}
         </div>
         <input
           ref={inputRef}
@@ -734,6 +751,7 @@ export function ConfirmActionDialog({
   return (
     <Modal
       title={title}
+      titleClassName={danger ? 'fos-display' : undefined}
       busy={busy}
       onClose={onClose}
       footer={(

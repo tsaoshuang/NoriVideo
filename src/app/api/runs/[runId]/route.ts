@@ -8,6 +8,7 @@ import {
   listRunEventsAfterSeq,
 } from '@/lib/run-runtime/service'
 import { isPublicRunApiVisible } from '@/lib/super-agent/internal-run-visibility'
+import { sanitizePublicLifecycleEvent, sanitizePublicRun } from '@/lib/task/public-presentation'
 
 export const GET = apiHandler(async (
   _request: NextRequest,
@@ -20,6 +21,10 @@ export const GET = apiHandler(async (
 
   const snapshot = await getRunSnapshot(runId)
   if (!snapshot || snapshot.run.userId !== session.user.id || !isPublicRunApiVisible(snapshot.run)) {
+    throw new ApiError('NOT_FOUND')
+  }
+  const { getWorkspaceActor, isProjectHiddenFromActor } = await import('@/lib/collaboration/access')
+  if (await isProjectHiddenFromActor(getWorkspaceActor(session), snapshot.run.projectId)) {
     throw new ApiError('NOT_FOUND')
   }
 
@@ -42,8 +47,17 @@ export const GET = apiHandler(async (
 
   return NextResponse.json({
     ...snapshot,
-    events,
-    artifacts,
-    checkpoints,
+    run: sanitizePublicRun(snapshot.run),
+    steps: snapshot.steps.map((step) => sanitizePublicRun({
+      ...step,
+      errorCode: step.lastErrorCode ?? null,
+      errorMessage: step.lastErrorMessage ?? null,
+    })),
+    events: events.map(sanitizePublicLifecycleEvent),
+    artifacts: artifacts.map((artifact) => sanitizePublicLifecycleEvent(artifact)),
+    checkpoints: checkpoints.map((cp) => ({
+      ...cp,
+      stateJson: sanitizePublicLifecycleEvent({ payload: cp.stateJson }).payload,
+    })),
   })
 })

@@ -3,16 +3,16 @@ import { AppIcon } from '@/components/ui/icons'
 import type { ToolboxWorkTrace } from './toolbox-work-trace'
 
 function traceStatusToneClass(tone: ToolboxWorkTrace['statusTone']) {
-  if (tone === 'success') return 'border-emerald-300/35 bg-emerald-500/10 text-emerald-200'
-  if (tone === 'failure') return 'border-red-400/30 bg-red-500/10 text-red-200'
-  if (tone === 'active') return 'border-sky-300/30 bg-sky-500/10 text-sky-200'
+  if (tone === 'success') return 'border-[color-mix(in_srgb,var(--fos-success)_30%,transparent)] bg-[var(--fos-success-soft)] text-[var(--fos-success)]'
+  if (tone === 'failure') return 'border-[color-mix(in_srgb,var(--fos-danger)_30%,transparent)] bg-[var(--fos-danger-soft)] text-[var(--fos-danger-text)]'
+  if (tone === 'active') return 'border-[color-mix(in_srgb,var(--fos-info)_30%,transparent)] bg-[var(--fos-info-soft,color-mix(in_srgb,var(--fos-info)_14%,transparent))] text-[var(--fos-info)]'
   return 'border-[var(--fos-border-soft)] bg-[var(--fos-bg-3)] text-[var(--fos-text-3)]'
 }
 
 function traceReferenceToneClass(type: string) {
-  if (type === 'image') return 'border-sky-300/25 bg-sky-500/10 text-sky-200'
-  if (type === 'video') return 'border-violet-300/25 bg-violet-500/10 text-violet-200'
-  if (type === 'audio') return 'border-emerald-300/25 bg-emerald-500/10 text-emerald-200'
+  if (type === 'image') return 'border-[color-mix(in_srgb,var(--fos-info)_28%,transparent)] bg-[var(--fos-info-soft,color-mix(in_srgb,var(--fos-info)_12%,transparent))] text-[var(--fos-info)]'
+  if (type === 'video') return 'border-[color-mix(in_srgb,var(--fos-hue-video)_28%,transparent)] bg-[color-mix(in_srgb,var(--fos-hue-video)_12%,transparent)] text-[var(--fos-hue-video)]'
+  if (type === 'audio') return 'border-[color-mix(in_srgb,var(--fos-success)_28%,transparent)] bg-[var(--fos-success-soft)] text-[var(--fos-success)]'
   return 'border-[var(--fos-border-soft)] bg-[var(--fos-bg-3)] text-[var(--fos-text-3)]'
 }
 
@@ -32,10 +32,10 @@ export function WorkTraceCard({ trace, copyState, onCopy }: { trace: ToolboxWork
       <div className="grid gap-4 px-4 py-4 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
         <div className="min-w-0">
           <div className="mb-2 text-[10px] font-bold uppercase tracking-[.08em] text-[var(--fos-text-4)]">提示词</div>
-          <p className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--fos-border-soft)] bg-black/20 px-3 py-2.5 text-[12px] leading-5 text-[var(--fos-text-2)]">{trace.prompt || '未记录提示词'}</p>
+          <p className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-[var(--fos-border-soft)] bg-[var(--fos-bg-4)] px-3 py-2.5 text-[12px] leading-5 text-[var(--fos-text-2)]">{trace.prompt || '未记录提示词'}</p>
           {trace.errorMessage || trace.errorCode ? (
-            <div className="mt-3 rounded-lg border border-red-400/20 bg-red-500/[.08] px-3 py-2 text-[11px] leading-5 text-red-100">
-              <div className="mb-0.5 font-bold text-red-200">失败原因{trace.errorCode ? ` · ${trace.errorCode}` : ''}</div>
+            <div className="mt-3 rounded-lg border border-[color-mix(in_srgb,var(--fos-danger)_28%,transparent)] bg-[var(--fos-danger-soft)] px-3 py-2 text-[11px] leading-5 text-[var(--fos-danger-text)]">
+              <div className="mb-0.5 font-bold text-[var(--fos-danger-text)]">失败原因{trace.errorCode ? ` · ${trace.errorCode}` : ''}</div>
               <p className="break-words">{trace.errorMessage || '生成服务未返回错误详情。'}</p>
             </div>
           ) : null}

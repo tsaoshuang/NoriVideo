@@ -26,6 +26,7 @@ export type FeedbackContext = {
   locale?: string
   appVersion?: string
   recentErrors?: string[]
+  submittedByActorId?: string
 }
 
 export type FeedbackRecord = {
@@ -136,7 +137,7 @@ export function hydrateFeedbackAttachments(value: unknown): FeedbackAttachment[]
   }))
 }
 
-export function normalizeFeedbackContext(value: unknown): FeedbackContext | undefined {
+export function normalizeFeedbackContext(value: unknown, options?: { preserveSubmitter?: boolean }): FeedbackContext | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
   const raw = value as Record<string, unknown>
   const viewport = typeof raw.viewport === 'string' ? raw.viewport.trim().slice(0, 32) : undefined
@@ -152,12 +153,16 @@ export function normalizeFeedbackContext(value: unknown): FeedbackContext | unde
       .filter(Boolean)
       .slice(0, 8)
     : undefined
+  const submittedByActorId = options?.preserveSubmitter && typeof raw.submittedByActorId === 'string' && raw.submittedByActorId.trim()
+    ? raw.submittedByActorId.trim().slice(0, 128)
+    : undefined
   const context: FeedbackContext = {
     ...(viewport ? { viewport } : {}),
     ...(dpr ? { dpr } : {}),
     ...(locale ? { locale } : {}),
     ...(appVersion ? { appVersion } : {}),
     ...(recentErrors && recentErrors.length > 0 ? { recentErrors } : {}),
+    ...(submittedByActorId ? { submittedByActorId } : {}),
   }
   return Object.keys(context).length > 0 ? context : undefined
 }
@@ -181,7 +186,7 @@ function normalizeRecord(value: unknown): (Omit<FeedbackRecord, 'attachments'> &
     route: textValue(record.route),
     userAgent: textValue(record.userAgent),
     attachments: normalizeFeedbackAttachments(record.attachments),
-    context: normalizeFeedbackContext(record.context),
+    context: normalizeFeedbackContext(record.context, { preserveSubmitter: true }),
     resolutionNote: typeof record.resolutionNote === 'string' && record.resolutionNote.trim()
       ? record.resolutionNote.trim().slice(0, 2000)
       : undefined,
@@ -319,44 +324,46 @@ export async function appendFeedbackRecord(
     ? (normalized.context as Prisma.InputJsonValue)
     : undefined
 
-  if (existing?.userId === userId) {
-    await prisma.workspaceFeedbackRecord.update({
-      where: { id: normalized.id },
-      data: {
-        type: normalized.type,
-        title: normalized.title,
-        description: normalized.description,
-        route: normalized.route || null,
-        userAgent: normalized.userAgent || null,
-        ...(attachmentsJson !== undefined ? { attachments: attachmentsJson } : {}),
-        ...(contextJson !== undefined ? { context: contextJson } : {}),
-        status: normalized.status,
-        updatedAt: toDate(normalized.updatedAt),
-      },
-    })
-  } else {
-    await prisma.workspaceFeedbackRecord.create({
-      data: {
-        id: existing ? makeCollisionSafeId(normalized.id) : normalized.id,
-        userId,
-        type: normalized.type,
-        title: normalized.title,
-        description: normalized.description,
-        route: normalized.route || null,
-        userAgent: normalized.userAgent || null,
-        ...(attachmentsJson !== undefined ? { attachments: attachmentsJson } : {}),
-        ...(contextJson !== undefined ? { context: contextJson } : {}),
-        status: normalized.status,
-        createdAt: toDate(normalized.createdAt),
-        updatedAt: toDate(normalized.updatedAt),
-      },
-    })
-  }
+  // ADM-050: Never allow POST / append to overwrite an existing feedback record by ID.
+  await prisma.workspaceFeedbackRecord.create({
+    data: {
+      id: existing ? makeCollisionSafeId(normalized.id) : normalized.id,
+      userId,
+      type: normalized.type,
+      title: normalized.title,
+      description: normalized.description,
+      route: normalized.route || null,
+      userAgent: normalized.userAgent || null,
+      ...(attachmentsJson !== undefined ? { attachments: attachmentsJson } : {}),
+      ...(contextJson !== undefined ? { context: contextJson } : {}),
+      status: normalized.status,
+      createdAt: toDate(normalized.createdAt),
+      updatedAt: toDate(normalized.updatedAt),
+    },
+  })
   return readFeedbackRecords(userId)
 }
 
-export async function updateFeedbackRecordStatus(userId: string, id: string, status: FeedbackStatus) {
+export async function updateFeedbackRecordStatus(
+  userId: string,
+  id: string,
+  status: FeedbackStatus,
+  actor?: { actorId: string; isManagement: boolean },
+) {
   await migrateFeedbackFileIfNeeded(userId)
+  const existing = await prisma.workspaceFeedbackRecord.findFirst({
+    where: { userId, id },
+    select: { id: true, context: true },
+  })
+  if (!existing) {
+    return null
+  }
+  if (actor && !actor.isManagement) {
+    const ctx = normalizeFeedbackContext(existing.context, { preserveSubmitter: true })
+    if (!ctx?.submittedByActorId || ctx.submittedByActorId !== actor.actorId) {
+      return 'FORBIDDEN' as const
+    }
+  }
   await prisma.workspaceFeedbackRecord.updateMany({
     where: { userId, id },
     data: {

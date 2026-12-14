@@ -274,7 +274,7 @@ describe('updateWorkflowSkill immutability contract', () => {
     })).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
   })
 
-  it('routes to publishWorkflowSkillVersion when saveAsNewVersion is true', async () => {
+  it('routes to publishWorkflowSkillVersion when saveAsNewVersion is true and content changed', async () => {
     prismaMock.workflowSkill.create.mockResolvedValue(skillRow({ id: 'skill-db-2', version: 2, systemPrompt: 'NEW' }))
     const result = await updateWorkflowSkill({
       workspaceOwnerId: 'ws-1',
@@ -285,6 +285,32 @@ describe('updateWorkflowSkill immutability contract', () => {
     expect(result.version).toBe(2)
     expect(prismaMock.workflowSkill.update).not.toHaveBeenCalled()
     expect(prismaMock.workflowSkill.create).toHaveBeenCalled()
+  })
+
+  it('updates custom skill in place instead of creating a new version when saveAsNewVersion is true but only name/meta changed', async () => {
+    prismaMock.workflowSkill.update.mockResolvedValue(skillRow({
+      id: 'skill-db-1',
+      name: 'Renamed In Place',
+      version: 1,
+    }))
+    const result = await updateWorkflowSkill({
+      workspaceOwnerId: 'ws-1',
+      skillId: 'skill-db-1',
+      input: {
+        name: 'Renamed In Place',
+        description: 'Demo description',
+        systemPrompt: 'ORIGINAL_PROMPT',
+      },
+      saveAsNewVersion: true,
+    })
+    expect(result.id).toBe('skill-db-1')
+    expect(result.version).toBe(1)
+    expect(result.name).toBe('Renamed In Place')
+    expect(prismaMock.workflowSkill.create).not.toHaveBeenCalled()
+    expect(prismaMock.workflowSkill.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'skill-db-1' },
+      data: expect.objectContaining({ name: 'Renamed In Place' }),
+    }))
   })
 
   it('derives a workspace Skill from a built-in v1 (userId = null) when saveAsNewVersion is true', async () => {
@@ -323,6 +349,73 @@ describe('updateWorkflowSkill immutability contract', () => {
     expect(result.parentSkillId).toBe(builtin.id)
     expect(result.version).toBe(2)
     expect(prismaMock.workflowSkill.update).not.toHaveBeenCalled()
+  })
+
+  it('allows admin metadata-only rename of a built-in Skill by overriding the same slug, and updates in-place on subsequent renames', async () => {
+    const { BUILTIN_WORKFLOW_SKILLS } = await import('@/lib/batch-workflow/builtin-presets')
+    const builtinS2 = BUILTIN_WORKFLOW_SKILLS.find((s) => s.stage === 'script_rewrite')
+    if (!builtinS2) throw new Error('missing builtin S2 skill')
+
+    // 1st rename: no existing workspace override -> creates workspace override under SAME slug (no duplicate entry in list!)
+    prismaMock.workflowSkill.findFirst.mockResolvedValue(null)
+    prismaMock.workflowSkill.create.mockResolvedValue(skillRow({
+      id: 'ws-s2-renamed',
+      userId: 'ws-1',
+      slug: builtinS2.slug,
+      name: '带货洗稿 · 团队定制名',
+      stage: 'script_rewrite',
+      version: builtinS2.version + 1,
+      parentSkillId: builtinS2.id,
+      isDefault: true,
+      systemPrompt: builtinS2.systemPrompt,
+    }))
+    const firstRename = await updateWorkflowSkill({
+      workspaceOwnerId: 'ws-1',
+      skillId: builtinS2.id,
+      input: { name: '带货洗稿 · 团队定制名' },
+    })
+    expect(firstRename.slug).toBe(builtinS2.slug)
+    expect(firstRename.name).toBe('带货洗稿 · 团队定制名')
+    expect(prismaMock.workflowSkill.create).toHaveBeenCalled()
+
+    // 2nd rename against built-in ID when override already exists -> updates existing workspace row in-place!
+    prismaMock.workflowSkill.create.mockClear()
+    prismaMock.workflowSkill.findFirst.mockResolvedValue(skillRow({
+      id: 'ws-s2-renamed',
+      userId: 'ws-1',
+      slug: builtinS2.slug,
+      name: '带货洗稿 · 团队定制名',
+      stage: 'script_rewrite',
+      version: builtinS2.version + 1,
+      systemPrompt: builtinS2.systemPrompt,
+    }))
+    prismaMock.workflowSkill.update.mockResolvedValue(skillRow({
+      id: 'ws-s2-renamed',
+      userId: 'ws-1',
+      slug: builtinS2.slug,
+      name: '带货洗稿 · 终极版',
+      stage: 'script_rewrite',
+      version: builtinS2.version + 1,
+      systemPrompt: builtinS2.systemPrompt,
+    }))
+    const secondRename = await updateWorkflowSkill({
+      workspaceOwnerId: 'ws-1',
+      skillId: builtinS2.id,
+      input: { name: '带货洗稿 · 终极版' },
+    })
+    expect(secondRename.name).toBe('带货洗稿 · 终极版')
+    expect(prismaMock.workflowSkill.create).not.toHaveBeenCalled()
+    expect(prismaMock.workflowSkill.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: 'ws-s2-renamed' },
+      data: expect.objectContaining({ name: '带货洗稿 · 终极版' }),
+    }))
+
+    // Content edit on built-in skill without saveAsNewVersion is STILL forbidden!
+    await expect(updateWorkflowSkill({
+      workspaceOwnerId: 'ws-1',
+      skillId: builtinS2.id,
+      input: { name: '带货洗稿 · 改提示词', systemPrompt: 'MUTATED_PROMPT' },
+    })).rejects.toMatchObject({ code: 'FORBIDDEN' })
   })
 })
 

@@ -21,8 +21,10 @@ import type { CapabilitySelections, CapabilityValue } from '@/lib/model-config-c
 import {
     DEFAULT_ANALYSIS_WORKFLOW_CONCURRENCY,
     DEFAULT_IMAGE_WORKFLOW_CONCURRENCY,
+    DEFAULT_USER_CONCURRENCY_CAP,
     DEFAULT_VIDEO_WORKFLOW_CONCURRENCY,
-    normalizeWorkflowConcurrencyValue,
+    normalizeUserConcurrencyCap,
+    normalizeWorkflowConcurrencyValueWithCap,
 } from '@/lib/workflow-concurrency'
 
 interface DefaultModels {
@@ -48,6 +50,9 @@ interface UseProvidersReturn {
     models: CustomModel[]
     defaultModels: DefaultModels
     workflowConcurrency: WorkflowConcurrency
+    workflowConcurrencyCap: number
+    canEditWorkspaceModels: boolean
+    saveError: string | null
     capabilityDefaults: CapabilitySelections
     loading: boolean
     saveStatus: 'idle' | 'saving' | 'saved' | 'error'
@@ -172,20 +177,33 @@ const DEFAULT_WORKFLOW_CONCURRENCY: WorkflowConcurrency = {
     video: DEFAULT_VIDEO_WORKFLOW_CONCURRENCY,
 }
 
-function parseWorkflowConcurrency(raw: unknown): WorkflowConcurrency {
-    if (!isRecord(raw)) return DEFAULT_WORKFLOW_CONCURRENCY
+function parseWorkflowConcurrency(
+    raw: unknown,
+    cap = DEFAULT_USER_CONCURRENCY_CAP,
+): WorkflowConcurrency {
+    const effectiveCap = normalizeUserConcurrencyCap(cap, DEFAULT_USER_CONCURRENCY_CAP)
+    if (!isRecord(raw)) {
+        return {
+            analysis: Math.min(DEFAULT_WORKFLOW_CONCURRENCY.analysis, effectiveCap),
+            image: Math.min(DEFAULT_WORKFLOW_CONCURRENCY.image, effectiveCap),
+            video: Math.min(DEFAULT_WORKFLOW_CONCURRENCY.video, effectiveCap),
+        }
+    }
     return {
-        analysis: normalizeWorkflowConcurrencyValue(
+        analysis: normalizeWorkflowConcurrencyValueWithCap(
             raw.analysis,
-            DEFAULT_WORKFLOW_CONCURRENCY.analysis,
+            Math.min(DEFAULT_WORKFLOW_CONCURRENCY.analysis, effectiveCap),
+            effectiveCap,
         ),
-        image: normalizeWorkflowConcurrencyValue(
+        image: normalizeWorkflowConcurrencyValueWithCap(
             raw.image,
-            DEFAULT_WORKFLOW_CONCURRENCY.image,
+            Math.min(DEFAULT_WORKFLOW_CONCURRENCY.image, effectiveCap),
+            effectiveCap,
         ),
-        video: normalizeWorkflowConcurrencyValue(
+        video: normalizeWorkflowConcurrencyValueWithCap(
             raw.video,
-            DEFAULT_WORKFLOW_CONCURRENCY.video,
+            Math.min(DEFAULT_WORKFLOW_CONCURRENCY.video, effectiveCap),
+            effectiveCap,
         ),
     }
 }
@@ -274,9 +292,12 @@ export function useProviders(): UseProvidersReturn {
     )
     const [defaultModels, setDefaultModels] = useState<DefaultModels>({})
     const [workflowConcurrency, setWorkflowConcurrency] = useState<WorkflowConcurrency>(DEFAULT_WORKFLOW_CONCURRENCY)
+    const [workflowConcurrencyCap, setWorkflowConcurrencyCap] = useState<number>(DEFAULT_USER_CONCURRENCY_CAP)
+    const [canEditWorkspaceModels, setCanEditWorkspaceModels] = useState<boolean>(true)
     const [capabilityDefaults, setCapabilityDefaults] = useState<CapabilitySelections>({})
     const [loading, setLoading] = useState(true)
     const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+    const [saveError, setSaveError] = useState<string | null>(null)
     const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null)
     const initializedRef = useRef(false)
 
@@ -285,11 +306,15 @@ export function useProviders(): UseProvidersReturn {
     const latestProvidersRef = useRef(providers)
     const latestDefaultModelsRef = useRef(defaultModels)
     const latestWorkflowConcurrencyRef = useRef(workflowConcurrency)
+    const latestWorkflowConcurrencyCapRef = useRef(workflowConcurrencyCap)
+    const latestCanEditWorkspaceModelsRef = useRef(canEditWorkspaceModels)
     const latestCapabilityDefaultsRef = useRef(capabilityDefaults)
     useEffect(() => { latestModelsRef.current = models }, [models])
     useEffect(() => { latestProvidersRef.current = providers }, [providers])
     useEffect(() => { latestDefaultModelsRef.current = defaultModels }, [defaultModels])
     useEffect(() => { latestWorkflowConcurrencyRef.current = workflowConcurrency }, [workflowConcurrency])
+    useEffect(() => { latestWorkflowConcurrencyCapRef.current = workflowConcurrencyCap }, [workflowConcurrencyCap])
+    useEffect(() => { latestCanEditWorkspaceModelsRef.current = canEditWorkspaceModels }, [canEditWorkspaceModels])
     useEffect(() => { latestCapabilityDefaultsRef.current = capabilityDefaults }, [capabilityDefaults])
 
     // 加载配置
@@ -360,7 +385,23 @@ export function useProviders(): UseProvidersReturn {
             if (data.defaultModels) {
                 setDefaultModels(data.defaultModels)
             }
-            setWorkflowConcurrency(parseWorkflowConcurrency((data as { workflowConcurrency?: unknown }).workflowConcurrency))
+            const policyCap = normalizeUserConcurrencyCap(
+                (data as { workflowConcurrencyPolicy?: { cap?: unknown } }).workflowConcurrencyPolicy?.cap,
+                DEFAULT_USER_CONCURRENCY_CAP,
+            )
+            const nextCanEditModels = typeof (data as { canEditWorkspaceModels?: unknown }).canEditWorkspaceModels === 'boolean'
+                ? Boolean((data as { canEditWorkspaceModels?: boolean }).canEditWorkspaceModels)
+                : true
+            latestWorkflowConcurrencyCapRef.current = policyCap
+            latestCanEditWorkspaceModelsRef.current = nextCanEditModels
+            setWorkflowConcurrencyCap(policyCap)
+            setCanEditWorkspaceModels(nextCanEditModels)
+            const parsedConcurrency = parseWorkflowConcurrency(
+                (data as { workflowConcurrency?: unknown }).workflowConcurrency,
+                policyCap,
+            )
+            latestWorkflowConcurrencyRef.current = parsedConcurrency
+            setWorkflowConcurrency(parsedConcurrency)
             if (data.capabilityDefaults && typeof data.capabilityDefaults === 'object') {
                 setCapabilityDefaults(data.capabilityDefaults as CapabilitySelections)
             }
@@ -399,33 +440,52 @@ export function useProviders(): UseProvidersReturn {
         }
         if (!silent) {
             setSaveStatus('saving')
+            setSaveError(null)
         }
         try {
             const currentDefaultModels = overrides?.defaultModels ?? latestDefaultModelsRef.current
             const currentWorkflowConcurrency = overrides?.workflowConcurrency ?? latestWorkflowConcurrencyRef.current
             const currentCapabilityDefaults = overrides?.capabilityDefaults ?? latestCapabilityDefaultsRef.current
-            const res = await apiFetch('/api/user/api-config', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
+            const isSubaccountConcurrencyOnly = !latestCanEditWorkspaceModelsRef.current && (
+                (Boolean(overrides?.workflowConcurrency) && !overrides?.defaultModels && !overrides?.capabilityDefaults)
+                || !overrides
+            )
+            const requestBody = isSubaccountConcurrencyOnly
+                ? { workflowConcurrency: currentWorkflowConcurrency }
+                : {
                     defaultModels: currentDefaultModels,
                     workflowConcurrency: currentWorkflowConcurrency,
                     capabilityDefaults: currentCapabilityDefaults,
-                }),
+                }
+            const res = await apiFetch('/api/user/api-config', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(requestBody),
             })
             if (res.ok) {
                 if (!silent) {
+                    setSaveError(null)
                     setSaveStatus('saved')
                     setTimeout(() => setSaveStatus('idle'), 3000)
                 }
                 return true
             } else {
-                if (!silent) setSaveStatus('error')
+                const errPayload = await res.json().catch(() => null) as { message?: string; error?: string | { message?: string } } | null
+                const msg = errPayload?.message
+                    || (typeof errPayload?.error === 'string' ? errPayload.error : errPayload?.error?.message)
+                    || `保存失败（HTTP ${res.status}）`
+                if (!silent) {
+                    setSaveError(msg)
+                    setSaveStatus('error')
+                }
                 return false
             }
         } catch (error) {
             _ulogError('保存失败:', error)
-            if (!silent) setSaveStatus('error')
+            if (!silent) {
+                setSaveError(error instanceof Error ? error.message : '保存失败')
+                setSaveStatus('error')
+            }
             return false
         }
     }, []) // 无依赖，所有值均从 ref 读取
@@ -537,7 +597,12 @@ export function useProviders(): UseProvidersReturn {
     }, [performSave])
 
     const updateWorkflowConcurrency = useCallback((field: keyof WorkflowConcurrency, value: number) => {
-        const nextValue = normalizeWorkflowConcurrencyValue(value, DEFAULT_WORKFLOW_CONCURRENCY[field])
+        const effectiveCap = latestWorkflowConcurrencyCapRef.current
+        const nextValue = normalizeWorkflowConcurrencyValueWithCap(
+            value,
+            Math.min(DEFAULT_WORKFLOW_CONCURRENCY[field], effectiveCap),
+            effectiveCap,
+        )
         setWorkflowConcurrency((previous) => {
             const next = { ...previous, [field]: nextValue }
             latestWorkflowConcurrencyRef.current = next
@@ -780,6 +845,9 @@ export function useProviders(): UseProvidersReturn {
         models,
         defaultModels,
         workflowConcurrency,
+        workflowConcurrencyCap,
+        canEditWorkspaceModels,
+        saveError,
         capabilityDefaults,
         loading,
         saveStatus,

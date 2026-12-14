@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server'
 
 const authMock = vi.hoisted(() => ({
   requireAdminAuth: vi.fn(),
+  requireUserPermission: vi.fn(),
   isErrorResponse: (value: unknown) => value instanceof NextResponse,
   forbidden: (message: string) => NextResponse.json({ message }, { status: 403 }),
 }))
@@ -51,7 +52,8 @@ function request(body: unknown, path = '/api/admin/accounts/child-1') {
 describe('project leader account administration', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    authMock.requireAdminAuth.mockResolvedValue({ session: { user: { id: 'manager-1', actorId: 'manager-1', role: 'admin' } } })
+    authMock.requireAdminAuth.mockResolvedValue({ session: { user: { id: 'manager-1', actorId: 'manager-1', role: 'admin', accountLayer: 'team_admin', billingOrigin: 'b2b_managed' } } })
+    authMock.requireUserPermission.mockImplementation((...args: unknown[]) => authMock.requireAdminAuth(...args))
     prismaMock.user.findFirst.mockResolvedValue(account())
     prismaMock.user.findUniqueOrThrow.mockImplementation(async () => account({ projectLeader: prismaMock.user.update.mock.calls.at(-1)?.[0]?.data?.projectLeader === true }))
     prismaMock.$transaction.mockImplementation(async (callback: (tx: typeof prismaMock) => unknown) => callback(prismaMock))

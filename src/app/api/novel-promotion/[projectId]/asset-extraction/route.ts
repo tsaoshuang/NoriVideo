@@ -3,6 +3,9 @@ import { prisma } from '@/lib/prisma'
 import { requireProjectAuth, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { getProjectModelConfig, extractModelKey } from '@/lib/config-service'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveModelKeyForViewer, viewerContextFromSession } from '@/lib/platform-services/model-selection'
+import { withTextBilling } from '@/lib/billing/service'
 import { createArtifact } from '@/lib/run-runtime/service'
 import {
   executeAssetExtraction,
@@ -28,6 +31,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
+}
+
+function parseBooleanFlag(value: unknown, defaultValue: boolean): boolean {
+  if (typeof value === 'boolean') return value
+  if (value === 1 || value === '1') return true
+  if (value === 0 || value === '0') return false
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase()
+    if (normalized === 'true' || normalized === 'yes' || normalized === 'on') return true
+    if (normalized === 'false' || normalized === 'no' || normalized === 'off') return false
+  }
+  return defaultValue
 }
 
 function readEpisodeNumber(value: unknown): number {
@@ -110,6 +125,23 @@ export const POST = apiHandler(async (
   const { session, novelData } = authResult
 
   const body = await request.json().catch(() => ({})) as RequestBody
+  const hasRunIdInput = body.runId !== undefined && body.runId !== null && body.runId !== ''
+  const runId = readString(body.runId)
+  if (hasRunIdInput && !runId) {
+    throw new ApiError('NOT_FOUND')
+  }
+  if (runId) {
+    // Checklist #1 (P1): Validate run ownership BEFORE async submission, billing/freeze, LLM execution, or clearExisting DB writes.
+    await assertRunWritable({
+      runId,
+      projectId,
+      userId: session.user.id,
+    })
+  }
+
+  const shouldPersist = parseBooleanFlag(body.persist, true)
+  const shouldClearExisting = parseBooleanFlag(body.clearExisting, true)
+
   const requestEpisodes = normalizeRequestEpisodes(body.episodes)
   const episodes = requestEpisodes.length > 0
     ? requestEpisodes
@@ -120,7 +152,22 @@ export const POST = apiHandler(async (
 
   const config = await getProjectModelConfig(projectId, session.user.id)
   const requestedModel = readString(body.model)
-  const model = extractModelKey(requestedModel) || config.analysisModel
+  let authorizedRequestedModel: string | null = null
+  if (requestedModel) {
+    // BILL-041: Authorize client-requested model through viewer catalog (prevent raw upstream key bypass)
+    const platformConfig = getPlatformServiceConfigResponse()
+    const modelAccess = resolveModelKeyForViewer(
+      platformConfig,
+      extractModelKey(requestedModel) || requestedModel,
+      'llm',
+      viewerContextFromSession(session),
+    )
+    if (!modelAccess.allowed) {
+      throw new ApiError('INVALID_PARAMS', { message: modelAccess.reason || '当前文本模型不可用。' })
+    }
+    authorizedRequestedModel = modelAccess.modelKey
+  }
+  const model = authorizedRequestedModel || config.analysisModel
   if (!model) {
     throw new ApiError('INVALID_PARAMS')
   }
@@ -136,9 +183,10 @@ export const POST = apiHandler(async (
       routePath: `/api/novel-promotion/${projectId}/asset-extraction`,
       body: {
         ...body,
+        ...(runId ? { runId } : {}),
         analysisModel: model,
-        persist: body.persist !== false,
-        clearExisting: body.clearExisting !== false,
+        persist: shouldPersist,
+        clearExisting: shouldClearExisting,
         displayMode: 'detail',
       },
       dedupeKey: `asset_extraction_run:${projectId}`,
@@ -147,37 +195,50 @@ export const POST = apiHandler(async (
     if (asyncTaskResponse) return asyncTaskResponse
   }
 
-  const result = await executeAssetExtraction({
-    userId: session.user.id,
-    projectId,
+  // BILL-041: Wrap synchronous asset extraction path in withTextBilling so ?sync=1 / inline episodes cannot bypass billing & daily limits
+  const estimatedInputChars = episodes.reduce(
+    (sum, ep) => sum + (ep.title?.length || 0) + (ep.sourceText?.length || 0),
+    0,
+  )
+  const estimatedInputTokens = Math.max(4000, Math.min(256_000, Math.ceil(estimatedInputChars * 1.5) + 2000))
+  const estimatedOutputTokens = Math.max(8000, Math.min(64_000, Math.ceil(episodes.length / 3) * 11_000))
+  const result = await withTextBilling(
+    session.user.id,
     model,
-    episodes,
-  })
+    estimatedInputTokens,
+    estimatedOutputTokens,
+    {
+      projectId,
+      action: 'asset-extraction-sync',
+      metadata: { episodeCount: episodes.length },
+    },
+    async () => await executeAssetExtraction({
+      userId: session.user.id,
+      projectId,
+      model,
+      episodes,
+    }),
+  )
 
-  const shouldPersist = body.persist === true
   const persistedAssets = shouldPersist
     ? await persistAssetExtractionPackage({
       projectId,
       package: result.package,
-      clearExisting: body.clearExisting !== false,
+      clearExisting: shouldClearExisting,
       artStylePrompt: readString(novelData.artStylePrompt),
     })
     : null
 
-  const runId = readString(body.runId)
   let artifact: { id: string; runId: string } | null = null
   if (runId) {
-    await assertRunWritable({
-      runId,
-      projectId,
-      userId: session.user.id,
-    })
     const saved = await createArtifact({
       runId,
       stepKey: 'asset_extraction',
       artifactType: 'asset_extraction.package',
       refId: projectId,
       payload: result.package as unknown as Record<string, unknown>,
+      expectedProjectId: projectId,
+      expectedUserId: session.user.id,
     })
     artifact = {
       id: saved.id,

@@ -131,7 +131,14 @@ function buildImageTaskInfo(taskType: TaskType, payload: AnyPayload): TaskBillin
   const quantity = Math.max(1, Math.floor(toNumber(payload?.candidateCount ?? payload?.count, 1)))
   const generationOptions = toRecord(payload?.generationOptions)
   const resolution = readString(generationOptions.resolution) || readString(payload?.resolution)
-  const metadata = resolution ? { resolution } : undefined
+  const isBatchWorkflow = readString(payload?.billingOrigin) === 'batch-workflow'
+    || readString(payload?.workflowSource) === 'batch_workflow'
+    || readString(payload?.batchRunId) !== null
+  const metadataObj = {
+    ...(resolution ? { resolution } : {}),
+    ...(isBatchWorkflow ? { billingOrigin: 'batch-workflow', workflowSource: 'batch_workflow' } : {}),
+  }
+  const metadata = Object.keys(metadataObj).length > 0 ? metadataObj : undefined
   let maxFrozenCost = 0
   try {
     maxFrozenCost = calcImage(model, quantity, metadata)
@@ -160,15 +167,19 @@ function buildImageTaskInfo(taskType: TaskType, payload: AnyPayload): TaskBillin
 
 function buildVideoTaskInfo(taskType: TaskType, payload: AnyPayload): TaskBillingInfo | null {
   const firstLastFramePayload = toRecord(payload?.firstLastFrame)
-  const generationMode = Object.keys(firstLastFramePayload).length > 0 ? 'firstlastframe' : 'normal'
+  const generationOptions = toRecord(payload?.generationOptions)
+  const generationMode = Object.keys(firstLastFramePayload).length > 0
+    || readString(generationOptions.generationMode) === 'firstlastframe'
+    || readString(payload?.inputMode) === 'firstlastframe'
+    ? 'firstlastframe'
+    : 'normal'
   const model = pickFirstString([
+    firstLastFramePayload.flModel,
     payload?.videoModel,
     payload?.modelId,
     payload?.model,
-    firstLastFramePayload.flModel,
   ])
   if (!model) return null
-  const generationOptions = toRecord(payload?.generationOptions)
   const resolution = readString(generationOptions.resolution) || readString(payload?.resolution)
   const duration = readNumber(generationOptions.duration) ?? readNumber(payload?.duration)
   const aspectRatio = readString(generationOptions.aspectRatio) || readString(payload?.aspectRatio)
@@ -179,6 +190,9 @@ function buildVideoTaskInfo(taskType: TaskType, payload: AnyPayload): TaskBillin
   const containsVideoInput = hasArrayValues(payload?.referenceVideos)
     || readString(payload?.inputVideoUrl) !== null
   const inputVideoSeconds = readNumber(payload?.inputVideoSeconds)
+  const isBatchWorkflow = readString(payload?.billingOrigin) === 'batch-workflow'
+    || readString(payload?.workflowSource) === 'batch_workflow'
+    || readString(payload?.batchRunId) !== null
   const metadata = {
     ...(resolution ? { resolution } : {}),
     ...(typeof duration === 'number' ? { duration } : {}),
@@ -187,6 +201,7 @@ function buildVideoTaskInfo(taskType: TaskType, payload: AnyPayload): TaskBillin
     ...(typeof generateAudio === 'boolean' ? { generateAudio } : {}),
     containsVideoInput,
     ...(containsVideoInput && inputVideoSeconds !== null ? { inputVideoSeconds } : {}),
+    ...(isBatchWorkflow ? { billingOrigin: 'batch-workflow', workflowSource: 'batch_workflow' } : {}),
   }
   let maxFrozenCost = 0
   try {
@@ -244,6 +259,8 @@ function buildCanvasOperationTaskInfo(taskType: TaskType, payload: AnyPayload): 
     duration,
     generationMode: 'normal',
     containsVideoInput: true,
+    // BILL-017: Pre-freeze includes input video duration so Wan3/video-edit overage does not hit insufficient balance
+    inputVideoSeconds: duration,
     ...(typeof generateAudio === 'boolean' ? { generateAudio } : {}),
   }
   let maxFrozenCost = 0
@@ -385,7 +402,6 @@ export function buildDefaultTaskBillingInfo(taskType: TaskType, payload: AnyPayl
     case TASK_TYPE.ANALYZE_SHOT_VARIANTS:
     case TASK_TYPE.AI_CREATE_CHARACTER:
     case TASK_TYPE.AI_CREATE_LOCATION:
-    case TASK_TYPE.REFERENCE_TO_CHARACTER:
     case TASK_TYPE.CHARACTER_PROFILE_CONFIRM:
     case TASK_TYPE.CHARACTER_PROFILE_BATCH_CONFIRM:
     case TASK_TYPE.ASSET_HUB_AI_DESIGN_CHARACTER:
@@ -393,8 +409,22 @@ export function buildDefaultTaskBillingInfo(taskType: TaskType, payload: AnyPayl
     case TASK_TYPE.ASSET_HUB_AI_MODIFY_CHARACTER:
     case TASK_TYPE.ASSET_HUB_AI_MODIFY_LOCATION:
     case TASK_TYPE.ASSET_HUB_AI_MODIFY_PROP:
-    case TASK_TYPE.ASSET_HUB_REFERENCE_TO_CHARACTER:
       return buildTextTaskInfo(taskType, payload)
+    case TASK_TYPE.REFERENCE_TO_CHARACTER:
+    case TASK_TYPE.ASSET_HUB_REFERENCE_TO_CHARACTER: {
+      // BILL-034: Align truthy extractOnly parsing with reference-to-character worker's readBoolean
+      const rawExtractOnly = payload?.extractOnly
+      const isExtractOnly = rawExtractOnly === true
+        || rawExtractOnly === 1
+        || (typeof rawExtractOnly === 'string' && ['true', '1', 'yes', 'on'].includes(rawExtractOnly.trim().toLowerCase()))
+      if (isExtractOnly) {
+        return buildTextTaskInfo(taskType, payload)
+      }
+      return buildImageTaskInfo(taskType, {
+        ...(payload || {}),
+        imageModel: pickFirstString([payload?.characterModel, payload?.imageModel, payload?.modelId]) || undefined,
+      })
+    }
     case TASK_TYPE.PANEL_VARIANT:
       return buildImageTaskInfo(taskType, payload)
     default:

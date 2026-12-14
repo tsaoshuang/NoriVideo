@@ -167,8 +167,8 @@ function ToastContainer({
                         rounded-xl
                         animate-in fade-in slide-in-from-bottom-2 duration-300
                         max-w-md
-                        border border-[rgb(var(--nori-s-31313c))] bg-[rgb(var(--nori-bg-3))] text-white
-                        shadow-[0_16px_48px_rgba(0,0,0,.6)]
+                        border border-[rgb(var(--nori-s-31313c))] bg-[rgb(var(--nori-bg-3))] text-[rgb(var(--nori-text-1))]
+                        shadow-[var(--fos-shadow-pop,0_16px_48px_rgba(0,0,0,.6))]
                     `}
                 >
                     {/* 图标 */}
@@ -182,7 +182,7 @@ function ToastContainer({
                         type="button"
                         aria-label="关闭"
                         onClick={() => onDismiss(toast.id)}
-                        className="flex w-6 h-6 shrink-0 items-center justify-center rounded-md text-[rgb(var(--nori-t-9b9caa))] transition-colors hover:bg-white/10 hover:text-white"
+                        className="flex w-6 h-6 shrink-0 items-center justify-center rounded-md text-[rgb(var(--nori-t-9b9caa))] transition-colors hover:bg-[rgb(var(--nori-ink)/0.08)] hover:text-[rgb(var(--nori-text-1))]"
                     >
                         <AppIcon name="close" className="w-4 h-4" />
                     </button>

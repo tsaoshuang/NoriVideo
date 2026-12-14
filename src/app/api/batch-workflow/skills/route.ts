@@ -81,6 +81,7 @@ export const GET = apiHandler(async (request: NextRequest) => {
 
   return NextResponse.json({
     skills: wantSummary ? skills.map(toWorkflowSkillSummary) : skills,
+    canManageSkills: admin,
   })
 })
 
@@ -103,7 +104,12 @@ export const POST = apiHandler(async (request: NextRequest) => {
   if (body.stage !== undefined && body.stage !== null && body.stage !== '') {
     if (!isWorkflowStage(body.stage)) {
       throw new ApiError('INVALID_PARAMS', {
-        message: 'Skill 所属阶段无效，必须为 5 个标准阶段（script_analysis / script_rewrite / asset_extraction / storyboard / video_gen）之一。',
+        message: 'Skill 所属阶段无效，必须为 S1–S4 标准阶段（script_analysis / script_rewrite / asset_extraction / storyboard）之一。',
+      })
+    }
+    if (body.stage === 'video_gen') {
+      throw new ApiError('INVALID_PARAMS', {
+        message: '第 5 步（生成视频）已由 S4 分镜提示词与全局模型参数直接驱动，不再使用 Skill 配方。',
       })
     }
     stage = body.stage

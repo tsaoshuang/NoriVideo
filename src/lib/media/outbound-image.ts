@@ -1,10 +1,11 @@
 import path from 'node:path'
 import { createScopedLogger } from '@/lib/logging/core'
 import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
+import { safeFetch } from '@/lib/security/safe-fetch'
 
 type StorageHelpers = Pick<
   typeof import('@/lib/storage'),
-  'generateUniqueKey' | 'getSignedObjectUrl' | 'toFetchableUrl' | 'uploadObject'
+  'generateUniqueKey' | 'getObjectBuffer' | 'getSignedObjectUrl' | 'toFetchableUrl' | 'uploadObject'
 >
 
 type InputIssueReason =
@@ -92,12 +93,51 @@ async function getStorageHelpers(): Promise<StorageHelpers> {
   if (!storageHelpersPromise) {
     storageHelpersPromise = import('@/lib/storage').then((mod) => ({
       generateUniqueKey: mod.generateUniqueKey,
+      getObjectBuffer: mod.getObjectBuffer,
       getSignedObjectUrl: mod.getSignedObjectUrl,
       toFetchableUrl: mod.toFetchableUrl,
       uploadObject: mod.uploadObject,
     }))
   }
   return await storageHelpersPromise
+}
+
+const MAX_OUTBOUND_IMAGE_BYTES = 25 * 1024 * 1024
+
+function detectSafeRasterMagicMime(buffer: Buffer): string | null {
+  if (buffer.byteLength < 12) return null
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png'
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg'
+  if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38) return 'image/gif'
+  if (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
+  return null
+}
+
+async function readBoundedResponseBuffer(response: Response, maxBytes: number): Promise<Buffer> {
+  const lenHeader = response.headers.get('content-length')
+  const parsedLen = lenHeader ? Number.parseInt(lenHeader, 10) : NaN
+  if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+    throw new Error('OUTBOUND_IMAGE_TOO_LARGE')
+  }
+  if (!response.body) {
+    const buf = Buffer.from(await response.arrayBuffer())
+    if (buf.byteLength > maxBytes) throw new Error('OUTBOUND_IMAGE_TOO_LARGE')
+    return buf
+  }
+  const reader = response.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      throw new Error('OUTBOUND_IMAGE_TOO_LARGE')
+    }
+    chunks.push(Buffer.from(value))
+  }
+  return Buffer.concat(chunks)
 }
 
 function normalizeInput(input: string): string {
@@ -360,10 +400,26 @@ async function uploadDataUrlToStorage(dataUrl: string, ttlSeconds?: number): Pro
 }
 
 async function uploadFetchableImageToStorage(input: string, ttlSeconds?: number): Promise<string> {
+  const directStorageKey = resolveStorageKeyFromAppRoute(input)
+  if (directStorageKey) {
+    const { getObjectBuffer } = await getStorageHelpers()
+    const buffer = await getObjectBuffer(directStorageKey)
+    const mimeType = detectSafeRasterMagicMime(buffer) || guessContentType(directStorageKey, null, buffer)
+    return await uploadImageBufferToStorage(buffer, mimeType, ttlSeconds)
+  }
+
   const fetchUrl = await toFetchableAbsoluteUrl(input)
+  if (isLocalHttpUrl(fetchUrl)) {
+    throw new OutboundImageNormalizeError({
+      code: 'OUTBOUND_IMAGE_UNSUPPORTED_INPUT',
+      stage: 'normalize_original',
+      input,
+      message: `blocked local loopback fetch in normalizeToPublicImageUrlForGeneration: ${fetchUrl}`,
+    })
+  }
   let response: Response
   try {
-    response = await fetch(fetchUrl)
+    response = await safeFetch(fetchUrl, { timeoutMs: 30_000 })
   } catch {
     throw new OutboundImageNormalizeError({
       code: 'OUTBOUND_IMAGE_FETCH_EXCEPTION',
@@ -382,9 +438,27 @@ async function uploadFetchableImageToStorage(input: string, ttlSeconds?: number)
     })
   }
 
-  const buffer = Buffer.from(await response.arrayBuffer())
-  const mimeType = guessContentType(input, response.headers.get('content-type'), buffer)
-  return await uploadImageBufferToStorage(buffer, mimeType, ttlSeconds)
+  let buffer: Buffer
+  try {
+    buffer = await readBoundedResponseBuffer(response, MAX_OUTBOUND_IMAGE_BYTES)
+  } catch {
+    throw new OutboundImageNormalizeError({
+      code: 'OUTBOUND_IMAGE_FETCH_FAILED',
+      stage: 'normalize_original',
+      input,
+      message: `normalizeToPublicImageUrlForGeneration payload exceeds limit: ${fetchUrl}`,
+    })
+  }
+  const detectedMime = detectSafeRasterMagicMime(buffer)
+  if (!detectedMime) {
+    throw new OutboundImageNormalizeError({
+      code: 'OUTBOUND_IMAGE_UNSUPPORTED_INPUT',
+      stage: 'normalize_original',
+      input,
+      message: `normalizeToPublicImageUrlForGeneration rejected non-image payload: ${fetchUrl}`,
+    })
+  }
+  return await uploadImageBufferToStorage(buffer, detectedMime, ttlSeconds)
 }
 
 function unwrapNextImageInternal(input: string): string {
@@ -458,10 +532,6 @@ export async function normalizeToOriginalMediaUrl(input: string, options?: { ttl
   }
 
   if (unwrappedInput.startsWith('/')) {
-    if (unwrappedInput.startsWith('/api/')) {
-      const apiPath = unwrappedInput
-      return await toFetchableAbsoluteUrl(apiPath)
-    }
     const rootStorageKey = unwrappedInput.slice(1)
     if (isStorageKey(rootStorageKey)) {
       return await signStorageKey(rootStorageKey, ttlSeconds)
@@ -508,10 +578,26 @@ export async function normalizeToBase64ForGeneration(input: string): Promise<str
     return normalizedUrl
   }
 
+  const directStorageKey = resolveStorageKeyFromAppRoute(normalizedUrl)
+  if (directStorageKey) {
+    const { getObjectBuffer } = await getStorageHelpers()
+    const buffer = await getObjectBuffer(directStorageKey)
+    const mimeType = detectSafeRasterMagicMime(buffer) || guessContentType(directStorageKey, null, buffer)
+    return `data:${mimeType};base64,${buffer.toString('base64')}`
+  }
+
   const fetchUrl = await toFetchableAbsoluteUrl(normalizedUrl)
+  if (isLocalHttpUrl(fetchUrl)) {
+    throw new OutboundImageNormalizeError({
+      code: 'OUTBOUND_IMAGE_UNSUPPORTED_INPUT',
+      stage: 'normalize_base64',
+      input: normalizedUrl,
+      message: `blocked local loopback fetch in normalizeToBase64ForGeneration: ${fetchUrl}`,
+    })
+  }
   let response: Response
   try {
-    response = await fetch(fetchUrl)
+    response = await safeFetch(fetchUrl, { timeoutMs: 30_000 })
   } catch {
     throw new OutboundImageNormalizeError({
       code: 'OUTBOUND_IMAGE_FETCH_EXCEPTION',
@@ -530,9 +616,27 @@ export async function normalizeToBase64ForGeneration(input: string): Promise<str
     })
   }
 
-  const buffer = Buffer.from(await response.arrayBuffer())
-  const mimeType = guessContentType(normalizedUrl, response.headers.get('content-type'), buffer)
-  return `data:${mimeType};base64,${buffer.toString('base64')}`
+  let buffer: Buffer
+  try {
+    buffer = await readBoundedResponseBuffer(response, MAX_OUTBOUND_IMAGE_BYTES)
+  } catch {
+    throw new OutboundImageNormalizeError({
+      code: 'OUTBOUND_IMAGE_FETCH_FAILED',
+      stage: 'normalize_base64',
+      input: normalizedUrl,
+      message: `normalizeToBase64ForGeneration payload exceeds limit: ${fetchUrl}`,
+    })
+  }
+  const detectedMime = detectSafeRasterMagicMime(buffer)
+  if (!detectedMime) {
+    throw new OutboundImageNormalizeError({
+      code: 'OUTBOUND_IMAGE_UNSUPPORTED_INPUT',
+      stage: 'normalize_base64',
+      input: normalizedUrl,
+      message: `normalizeToBase64ForGeneration rejected non-image payload: ${fetchUrl}`,
+    })
+  }
+  return `data:${detectedMime};base64,${buffer.toString('base64')}`
 }
 
 function toNormalizationIssue(
@@ -633,7 +737,16 @@ export function sanitizeImageInputsForTaskPayload(inputs: unknown[]): {
       issues.push({ index: i, input: raw, normalized: unwrapped, reason: 'next_image_unwrapped' })
     }
 
-    if (unwrapped.startsWith('/') && !unwrapped.startsWith('/m/') && !unwrapped.startsWith('/api/')) {
+    if (
+      unwrapped.startsWith('/')
+      && !unwrapped.startsWith('/m/')
+      && !unwrapped.startsWith('/api/storage/sign')
+      && !unwrapped.startsWith('/api/files/')
+    ) {
+      issues.push({ index: i, input: raw, normalized: unwrapped, reason: 'relative_path_rejected' })
+      continue
+    }
+    if (isLocalHttpUrl(unwrapped)) {
       issues.push({ index: i, input: raw, normalized: unwrapped, reason: 'relative_path_rejected' })
       continue
     }

@@ -3,6 +3,9 @@ import { generateUniqueKey, getSignedUrl, uploadObject } from '@/lib/storage'
 import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 
+const ALLOWED_TEMP_EXTENSIONS = new Set(['png', 'jpg', 'webp', 'gif', 'mp3', 'wav', 'ogg', 'm4a', 'aac'])
+const MAX_TEMP_UPLOAD_BYTES = 50 * 1024 * 1024
+
 /**
  * POST /api/asset-hub/upload-temp
  * 上传临时文件（Base64），返回签名 URL
@@ -24,20 +27,32 @@ export const POST = apiHandler(async (request: NextRequest) => {
     let buffer: Buffer
     let ext: string
 
-    if (imageBase64) {
+    if (typeof imageBase64 === 'string' && imageBase64) {
         // 图片模式
-        const matches = imageBase64.match(/^data:image\/(\w+);base64,(.+)$/)
+        const matches = imageBase64.match(/^data:image\/([a-zA-Z0-9]+);base64,(.+)$/)
         if (!matches) {
             throw new ApiError('INVALID_PARAMS')
         }
-        ext = matches[1] === 'jpeg' ? 'jpg' : matches[1]
+        const rawExt = matches[1].toLowerCase()
+        ext = rawExt === 'jpeg' ? 'jpg' : rawExt
+        if (!ALLOWED_TEMP_EXTENSIONS.has(ext)) {
+            throw new ApiError('INVALID_PARAMS', { message: '不支持的图片格式。' })
+        }
         buffer = Buffer.from(matches[2], 'base64')
-    } else if (base64 && extension) {
+    } else if (typeof base64 === 'string' && base64 && typeof extension === 'string' && extension) {
         // 通用模式（音频等）
+        const rawExt = extension.trim().toLowerCase().replace(/^\.+/, '')
+        ext = rawExt === 'jpeg' ? 'jpg' : rawExt
+        if (!ALLOWED_TEMP_EXTENSIONS.has(ext)) {
+            throw new ApiError('INVALID_PARAMS', { message: '不支持的文件格式。' })
+        }
         buffer = Buffer.from(base64, 'base64')
-        ext = extension
     } else {
         throw new ApiError('INVALID_PARAMS')
+    }
+
+    if (buffer.length === 0 || buffer.length > MAX_TEMP_UPLOAD_BYTES) {
+        throw new ApiError('INVALID_PARAMS', { message: '文件大小超出限制（最大 50MB）。' })
     }
 
     // 上传到 COS

@@ -249,14 +249,20 @@ export async function handleReferenceToCharacterTask(job: Job<TaskJobData>) {
   await assertTaskActive(job, 'reference_to_character_persist')
   if (isBackgroundJob && appearanceId) {
     if (isAssetHub) {
-      await prisma.globalCharacterAppearance.update({
-        where: { id: appearanceId },
+      const updated = await prisma.globalCharacterAppearance.updateMany({
+        where: {
+          id: appearanceId,
+          character: { userId: job.data.userId },
+        },
         data: {
           imageUrl: successfulCosKeys[0],
           imageUrls: encodeImageUrls(successfulCosKeys),
           description: description || undefined,
         },
       })
+      if (updated.count === 0) {
+        throw new Error('Global character appearance not found or unauthorized')
+      }
     } else {
       await prisma.characterAppearance.update({
         where: { id: appearanceId },
@@ -272,7 +278,10 @@ export async function handleReferenceToCharacterTask(job: Job<TaskJobData>) {
       stageLabel: '参考图转换完成',
       displayMode: 'detail',
     })
-    return { success: true }
+    return {
+      success: true,
+      actualQuantity: successfulCosKeys.length,
+    }
   }
 
   const mainCosKey = successfulCosKeys[0]
@@ -289,6 +298,7 @@ export async function handleReferenceToCharacterTask(job: Job<TaskJobData>) {
     imageUrl: mainSignedUrl,
     cosKey: mainCosKey,
     cosKeys: successfulCosKeys,
+    actualQuantity: successfulCosKeys.length,
     description,
   }
 }

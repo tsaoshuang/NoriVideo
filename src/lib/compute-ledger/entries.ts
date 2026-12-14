@@ -202,7 +202,11 @@ function toView(entry: {
   const today = todayKey()
   const editable = ctx.isAdmin
     ? entry.voidedAt == null
-    : entry.voidedAt == null && entry.source !== 'import' && daysBetweenKeys(entry.dateKey, today) <= MEMBER_BACKDATE_DAYS
+    : entry.voidedAt == null
+      && entry.actorUserId === ctx.actorId
+      && entry.createdById === ctx.actorId
+      && entry.source !== 'import'
+      && daysBetweenKeys(entry.dateKey, today) <= MEMBER_BACKDATE_DAYS
   return {
     id: entry.id,
     ledgerProjectId: entry.ledgerProjectId,
@@ -246,11 +250,16 @@ async function findEditableEntry(ctx: LedgerCtx, id: string) {
   const entry = await prisma.ledgerEntry.findFirst({ where: { id, workspaceOwnerId: ctx.ownerId } })
   if (!entry) throw new ApiError('NOT_FOUND', { message: '条目不存在。' })
   if (!ctx.isAdmin) {
-    if (entry.actorUserId !== ctx.actorId) throw new ApiError('FORBIDDEN', { message: '只能修改自己记录的条目。' })
+    // ADM-033: Members may only edit/void entries they personally created for themselves,
+    // and only while the ledger project remains active and visible to them.
+    if (entry.actorUserId !== ctx.actorId || entry.createdById !== ctx.actorId) {
+      throw new ApiError('FORBIDDEN', { message: '只能修改自己记录的条目。' })
+    }
     if (entry.source === 'import') throw new ApiError('FORBIDDEN', { message: '导入的条目不能由成员修改。' })
     if (daysBetweenKeys(entry.dateKey, todayKey()) > MEMBER_BACKDATE_DAYS) {
       throw new ApiError('FORBIDDEN', { message: `只能修改最近 ${MEMBER_BACKDATE_DAYS} 天内的条目。` })
     }
+    await resolveProject(ctx, entry.ledgerProjectId)
   }
   return entry
 }
@@ -268,12 +277,19 @@ export async function voidEntry(ctx: LedgerCtx, id: string): Promise<{ id: strin
 
 export async function replaceEntry(ctx: LedgerCtx, id: string, input: CreateEntryInput): Promise<EntryView> {
   const old = await findEditableEntry(ctx, id)
+  if (old.voidedAt != null) {
+    throw new ApiError('CONFLICT', { message: '该记录已作废，无法再次修改。' })
+  }
   const prepared = await prepareEntry(ctx, input)
   const { amountMicros, ...data } = prepared
   void amountMicros
   const entry = await prisma.$transaction(async (tx) => {
-    if (old.voidedAt == null) {
-      await tx.ledgerEntry.update({ where: { id }, data: { voidedAt: new Date(), voidedById: ctx.actorId } })
+    const voided = await tx.ledgerEntry.updateMany({
+      where: { id, voidedAt: null },
+      data: { voidedAt: new Date(), voidedById: ctx.actorId },
+    })
+    if (voided.count !== 1) {
+      throw new ApiError('CONFLICT', { message: '该记录已变更或已作废，请刷新后重试。' })
     }
     return tx.ledgerEntry.create({
       data: { ...data, source: 'manual', replacesEntryId: id },

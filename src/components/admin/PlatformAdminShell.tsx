@@ -6,10 +6,11 @@ import { useLocale } from 'next-intl'
 import { Link } from '@/i18n/navigation'
 import { AppIcon, ShieldCheck, type AppIconName } from '@/components/ui/icons'
 import { NoriBrandMark } from '@/components/brand/NoriBrandMark'
+import { NoriThemeToggle } from '@/components/theme/NoriThemeToggle'
 import { statTileStyle } from '@/components/workspace/stat-tile-hue'
 import './admin-console.css'
 
-export type AdminNavKey = 'services' | 'models' | 'customer-models' | 'accounts' | 'usage' | 'mp-review' | 'mp-ops' | 'mp-stats'
+export type AdminNavKey = 'services' | 'models' | 'customer-models' | 'accounts' | 'usage' | 'payments' | 'mp-review' | 'mp-ops' | 'mp-stats'
 
 interface NavItem {
   key: AdminNavKey
@@ -17,47 +18,60 @@ interface NavItem {
   label: string
   caption: string
   icon: AppIconName
-  group: 'core' | 'mp'
+  group: 'compute' | 'finance' | 'mp'
 }
 
 const NAV: NavItem[] = [
-  { key: 'services', href: 'services', label: '服务商与密钥', caption: '上游连接、密钥与健康', icon: 'unplug', group: 'core' },
-  { key: 'models', href: 'models', label: '模型与路由', caption: '全局开关、路由与喵导', icon: 'cpu', group: 'core' },
-  { key: 'customer-models', href: 'customer-models', label: '客户模型策略', caption: '白标视图、单客与白名单', icon: 'userRoundCog', group: 'core' },
-  { key: 'accounts', href: 'accounts', label: '账号与积分', caption: '客户主账号、额度与账本', icon: 'usersRound', group: 'core' },
-  { key: 'usage', href: 'usage', label: '存储与用量', caption: 'TOS 存储与成本对账', icon: 'chart', group: 'core' },
+  { key: 'services', href: 'services', label: '模型供应商', caption: 'API 密钥、采购折扣与健康', icon: 'unplug', group: 'compute' },
+  { key: 'models', href: 'models', label: '对外模型与定价', caption: '全站路由、倍率与 OpenLux 报价', icon: 'cpu', group: 'compute' },
+  { key: 'customer-models', href: 'customer-models', label: '单客例外与白名单', caption: '大客定制通道与内部调试', icon: 'userRoundCog', group: 'compute' },
+  { key: 'accounts', href: 'accounts', label: '账号与积分', caption: '客户主账号、个人号与算力充值', icon: 'usersRound', group: 'finance' },
+  { key: 'payments', href: 'payments', label: '支付与订单', caption: '支付宝/微信热配置与充值流水', icon: 'diamond', group: 'finance' },
+  { key: 'usage', href: 'usage', label: '存储与成本对账', caption: 'TOS 存储与上游真实成本', icon: 'chart', group: 'finance' },
   { key: 'mp-review', href: 'mp-review', label: '内容审核', caption: '小程序作品版本审核', icon: 'clipboardCheckSolid', group: 'mp' },
   { key: 'mp-ops', href: 'mp-ops', label: '内容运营', caption: '推荐位、专题、渠道、举报', icon: 'sparkles', group: 'mp' },
   { key: 'mp-stats', href: 'mp-stats', label: '小程序数据', caption: '用户、游玩与渠道', icon: 'statsBarGradient', group: 'mp' },
 ]
 
-const NAV_GROUPS: Array<{ key: 'core' | 'mp'; label: string }> = [
-  { key: 'core', label: '核心平台' },
+const NAV_GROUPS: Array<{ key: 'compute' | 'finance' | 'mp'; label: string }> = [
+  { key: 'compute', label: '模型与算力' },
+  { key: 'finance', label: '用户与财务' },
   { key: 'mp', label: '小程序中心' },
+]
+
+const COMPUTE_PIPELINE_STEPS: Array<{ key: 'services' | 'models' | 'customer-models'; step: string; title: string; hint: string }> = [
+  { key: 'services', step: '01', title: '模型供应商', hint: '配 API 密钥 & 视频采购折扣 / OpenLux 分组策略' },
+  { key: 'models', step: '02', title: '对外模型与定价', hint: '全站渠道开关、对客名称、1.0x+ 供应倍率与今日报价' },
+  { key: 'customer-models', step: '03', title: '单客例外与白名单', hint: '极少数大客专属通道 & 内部直连调试白名单' },
 ]
 
 const SIDEBAR_NOTES: Record<AdminNavKey, { icon: AppIconName; tone?: 'warn'; text: string }> = {
   services: {
     icon: 'alert',
     tone: 'warn',
-    text: 'API Key 保存后立即热加载并自动检测连接；修改会影响全部上游模型调用。',
+    text: '第一步：配置供应商 API Key、视频采购折扣（相对官方价）与 OpenLux 取价策略，保存后立即热加载。',
   },
   models: {
     icon: 'alert',
     tone: 'warn',
-    text: '此处控制全局视频模型开关、默认底层路由与喵导模型，保存后立即对全平台生效。',
+    text: '第二步（唯一真相表）：统一决定全站上架模型、底层供应商、对外倍率/固定价与默认推荐，保存后秒级生效。',
   },
   'customer-models': {
     icon: 'infoCircle',
-    text: '客户模型策略按主账号配置，自动覆盖名下全部子账号；内部白名单账号不受白标限制。',
+    text: '第三步（按需配置）：仅填写需要偏离全站标准的少数大客例外，或添加内部直连调试白名单账号。',
   },
   accounts: {
     icon: 'infoCircle',
-    text: '此处创建客户主账号并管理积分额度。子账号、项目组长与项目成员由对应主账号在 LanmiaoTV 内维护。',
+    text: '统一管理企业主账号与个人用户积分额度、开白状态及文本/图/视频消耗明细。',
   },
   usage: {
     icon: 'infoCircle',
-    text: '可检测 TOS 素材存储连通性，并按服务商与模型维度核对上游调用用量及估算成本。',
+    text: '可检测 TOS 素材存储连通性，并按服务商与模型维度核对上游调用用量及真实成本。',
+  },
+  payments: {
+    icon: 'alert',
+    tone: 'warn',
+    text: '支付私钥以 AES-256-GCM 加密落库，保存后通过 Redis 秒级热重载；留空或保留掩码不会覆盖已存密钥。',
   },
   'mp-review': {
     icon: 'infoCircle',
@@ -107,11 +121,17 @@ export function AdminMetric({
     已配密钥: 'ideas',
     健康服务: 'activeTasks',
     已开视频模型: 'video',
+    全站已上架: 'projects',
+    视频已上架: 'video',
     已路由能力: 'projects',
     喵导已开放: 'quality',
     接入底层模型: 'workflow',
+    接入底层通道: 'workflow',
+    'OpenLux 汇率': 'ideas',
+    '预警 / 下架': 'video',
     全局白标模型: 'ideas',
     独立策略客户: 'video',
+    单客例外户数: 'video',
     客户主账号: 'projects',
     内部白名单: 'workflow',
     存储状态: 'activeTasks',
@@ -285,6 +305,7 @@ export function PlatformAdminShell({
             <ShieldCheck />
             平台最高管理员
           </span>
+          <NoriThemeToggle />
           <button
             type="button"
             className="nori-admin-logout"
@@ -354,6 +375,40 @@ export function PlatformAdminShell({
               </div>
               {actions ? <div className="nori-admin-pagehead-actions">{actions}</div> : null}
             </div>
+            {(active === 'services' || active === 'models' || active === 'customer-models') ? (
+              <nav
+                aria-label="模型与算力配置三步流程"
+                className="mb-4 grid gap-2 sm:grid-cols-3"
+              >
+                {COMPUTE_PIPELINE_STEPS.map((item) => {
+                  const isCurrent = item.key === active
+                  return (
+                    <Link
+                      key={item.key}
+                      href={`/admin/${item.key}`}
+                      aria-current={isCurrent ? 'step' : undefined}
+                      className={`group flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 transition ${
+                        isCurrent
+                          ? 'border-sky-400/50 bg-sky-500/12 text-white shadow-sm'
+                          : 'border-white/10 bg-white/[0.025] text-white/70 hover:border-white/20 hover:bg-white/[0.05] hover:text-white'
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
+                          isCurrent ? 'bg-sky-400 text-slate-950' : 'bg-white/10 text-white/70 group-hover:bg-white/15'
+                        }`}
+                      >
+                        {item.step}
+                      </span>
+                      <span className="min-w-0">
+                        <strong className="block text-[12.5px] font-semibold leading-tight">{item.title}</strong>
+                        <small className="mt-0.5 block text-[11px] leading-snug text-white/55">{item.hint}</small>
+                      </span>
+                    </Link>
+                  )
+                })}
+              </nav>
+            ) : null}
             {children}
           </div>
         </section>

@@ -1,31 +1,53 @@
 'use client'
 
-import { useEffect, useMemo, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { AppIcon } from '@/components/ui/icons'
 import { ViewportPopover } from '@/components/ui/viewport-popover'
+import { CANVAS_VIDEO_DURATION_MAX, isBopbopModelKey } from '@/lib/canvas/generator-options'
 import {
   VIDEO_UNDERSTANDING_MODEL_OPTIONS,
   normalizeVideoUnderstandingModel,
+  type ImageAspectRatio,
   type ImageQualityLevel,
   type VideoAspectRatio,
   type VideoInputMode,
-  type VideoUnderstandingModelId,
   type WorkflowModelConfig,
 } from '@/lib/batch-workflow/types'
-import { normalizeVideoDraftForModel } from './model-config-normalize'
+import {
+  normalizeImageAspectRatioForOptions,
+  normalizeImageDraftForModel,
+  normalizeVideoDraftForModel,
+  readModelStringOptions,
+  resolveImageAspectRatioOptions,
+  type VideoModelCapabilities,
+} from './model-config-normalize'
+import { resolveVideoModelMeta } from './workflow-client-utils'
 
 export type ModelSlotKind = 'video_understanding' | 'text' | 'image' | 'video'
 
 export interface GenerationConfigCapabilityOptions {
   resolution?: ReadonlyArray<string | number | boolean>
   resolutionOptions?: ReadonlyArray<string | number | boolean>
+  resolutions?: ReadonlyArray<string | number | boolean>
   quality?: ReadonlyArray<string | number | boolean>
   qualityOptions?: ReadonlyArray<string | number | boolean>
   aspectRatio?: ReadonlyArray<string | number | boolean>
   aspectRatioOptions?: ReadonlyArray<string | number | boolean>
   duration?: ReadonlyArray<string | number | boolean>
   durationOptions?: ReadonlyArray<string | number | boolean>
-  [key: string]: ReadonlyArray<string | number | boolean> | undefined
+  generationMode?: ReadonlyArray<string | number | boolean>
+  generationModeOptions?: ReadonlyArray<string | number | boolean>
+  generateAudio?: ReadonlyArray<string | number | boolean> | boolean
+  generateAudioOptions?: ReadonlyArray<string | number | boolean>
+  supportGenerateAudio?: boolean
+  firstlastframe?: boolean
+  firstLastFrame?: boolean
+  supportsFirstFrame?: boolean
+  minDurationSeconds?: number
+  minDuration?: number
+  maxDurationSeconds?: number
+  maxDuration?: number
+  [key: string]: unknown
 }
 
 export interface GenerationConfigOption {
@@ -37,6 +59,7 @@ export interface GenerationConfigOption {
   configured?: boolean
   unavailableReason?: string | null
   runtimeModelKey?: string | null
+  unitPriceCny?: number | null
   healthStatus?: string | null
   healthMessage?: string | null
   healthCheckedAt?: string | null
@@ -44,6 +67,11 @@ export interface GenerationConfigOption {
   firstLastFrame?: boolean
   supportGenerateAudio?: boolean
   supportsInpaint?: boolean
+  supportsOmniReferenceTaskMode?: boolean
+  omniReferenceTaskModes?: readonly string[]
+  supportsAdaptiveAspectRatio?: boolean
+  supportsAudioOnlyReference?: boolean
+  supportsFirstFrame?: boolean
   inputSchema?: Record<string, unknown> | null
   raw?: {
     modelKey?: string
@@ -58,6 +86,11 @@ export interface GenerationConfigOption {
     firstLastFrame?: boolean
     supportGenerateAudio?: boolean
     supportsInpaint?: boolean
+    supportsOmniReferenceTaskMode?: boolean
+    omniReferenceTaskModes?: readonly string[]
+    supportsAdaptiveAspectRatio?: boolean
+    supportsAudioOnlyReference?: boolean
+    supportsFirstFrame?: boolean
     inputSchema?: Record<string, unknown> | null
     [key: string]: unknown
   } | null
@@ -116,8 +149,6 @@ const IMAGE_RESOLUTION_LABELS: Record<string, string> = {
   '4K': '4K',
 }
 
-const BASE_VIDEO_RATIOS: readonly string[] = ['9:16', '16:9', '3:4', '4:3', '1:1', '21:9']
-
 const VIDEO_RATIO_LABELS: Record<string, string> = {
   '9:16': '9:16',
   '16:9': '16:9',
@@ -138,12 +169,23 @@ const VIDEO_INPUT_MODE_OPTIONS: ReadonlyArray<{
   { value: 'firstlastframe', label: '首尾帧', hint: '以首帧与尾帧控制运镜起止' },
 ]
 
-function getOptionMeta(model?: GenerationConfigOption | null) {
+function getOptionMeta(model?: GenerationConfigOption | null, fallbackModelKey?: string | null) {
+  const raw = model?.raw ?? null
+  const options = (raw?.options ?? model?.options ?? null) as GenerationConfigCapabilityOptions | null
+  const videoCaps = resolveVideoModelMeta(model, fallbackModelKey)
   if (!model) {
     return {
+      hasKnownModel: false,
       options: null as GenerationConfigCapabilityOptions | null,
-      firstLastFrame: false,
-      supportGenerateAudio: false,
+      firstLastFrame: videoCaps.supportsFirstLastFrame,
+      supportGenerateAudio: videoCaps.supportGenerateAudio,
+      supportsFirstFrame: videoCaps.supportsFirstFrame,
+      supportsAdaptiveAspectRatio: videoCaps.supportsAdaptiveAspectRatio as boolean | undefined,
+      aspectRatioOptions: videoCaps.aspectRatioOptions,
+      resolutionOptions: videoCaps.resolutionOptions,
+      durationOptions: videoCaps.durationOptions,
+      minDurationSec: videoCaps.minDurationSec,
+      maxDurationSec: videoCaps.maxDurationSec,
       runtimeModelKey: null as string | null,
       available: true,
       configured: true,
@@ -152,20 +194,6 @@ function getOptionMeta(model?: GenerationConfigOption | null) {
       unavailableReason: null as string | null,
     }
   }
-  const raw = model.raw ?? null
-  const options = (raw?.options ?? model.options ?? null) as GenerationConfigCapabilityOptions | null
-  const generationModes = readStringOptions(options, ['generationModeOptions', 'generationMode'])
-  const rawFirstLast = typeof raw?.firstLastFrame === 'boolean'
-    ? raw.firstLastFrame
-    : typeof model.firstLastFrame === 'boolean'
-      ? model.firstLastFrame
-      : false
-  const firstLastFrame = rawFirstLast && (generationModes.length === 0 || generationModes.includes('firstlastframe'))
-  const supportGenerateAudio = typeof raw?.supportGenerateAudio === 'boolean'
-    ? raw.supportGenerateAudio
-    : typeof model.supportGenerateAudio === 'boolean'
-      ? model.supportGenerateAudio
-      : false
   const runtimeModelKey = (typeof raw?.runtimeModelKey === 'string' && raw.runtimeModelKey.trim())
     ? raw.runtimeModelKey.trim()
     : (typeof model.runtimeModelKey === 'string' && model.runtimeModelKey.trim())
@@ -177,9 +205,17 @@ function getOptionMeta(model?: GenerationConfigOption | null) {
   const healthMessage = (raw?.healthMessage ?? model.healthMessage ?? null) as string | null
   const unavailableReason = (raw?.unavailableReason ?? model.unavailableReason ?? null) as string | null
   return {
+    hasKnownModel: true,
     options,
-    firstLastFrame,
-    supportGenerateAudio,
+    firstLastFrame: videoCaps.supportsFirstLastFrame,
+    supportGenerateAudio: videoCaps.supportGenerateAudio,
+    supportsFirstFrame: videoCaps.supportsFirstFrame,
+    supportsAdaptiveAspectRatio: videoCaps.supportsAdaptiveAspectRatio as boolean | undefined,
+    aspectRatioOptions: videoCaps.aspectRatioOptions,
+    resolutionOptions: videoCaps.resolutionOptions,
+    durationOptions: videoCaps.durationOptions,
+    minDurationSec: videoCaps.minDurationSec,
+    maxDurationSec: videoCaps.maxDurationSec,
     runtimeModelKey,
     available,
     configured,
@@ -189,48 +225,54 @@ function getOptionMeta(model?: GenerationConfigOption | null) {
   }
 }
 
-function readStringOptions(
-  options: GenerationConfigCapabilityOptions | null,
-  keys: readonly string[],
-): string[] {
-  if (!options) return []
-  for (const key of keys) {
-    const raw = options[key]
-    if (Array.isArray(raw) && raw.length > 0) {
-      return Array.from(new Set(raw.map((entry) => String(entry).trim()).filter(Boolean)))
+type OptionMeta = ReturnType<typeof getOptionMeta>
+
+function buildVideoNormalizationCaps(
+  meta: OptionMeta,
+  fallbackDurationSec?: number,
+): VideoModelCapabilities {
+  if (!meta.hasKnownModel) {
+    return {
+      resolutionOptions: [],
+      aspectRatioOptions: meta.aspectRatioOptions,
+      durationOptions: [],
+      minDurationSec: 1,
+      maxDurationSec: Math.max(CANVAS_VIDEO_DURATION_MAX, fallbackDurationSec || 15),
+      firstLastFrame: true,
+      firstFrame: meta.supportsFirstFrame,
+      supportGenerateAudio: true,
     }
   }
-  return []
-}
-
-function readNumericOptions(
-  options: GenerationConfigCapabilityOptions | null,
-  keys: readonly string[],
-): number[] {
-  if (!options) return []
-  for (const key of keys) {
-    const raw = options[key]
-    if (Array.isArray(raw) && raw.length > 0) {
-      const nums = Array.from(
-        new Set(raw.map((entry) => Number(entry)).filter((n) => Number.isFinite(n) && n > 0)),
-      ).sort((a, b) => a - b)
-      if (nums.length > 0) return nums
-    }
+  return {
+    resolutionOptions: meta.resolutionOptions,
+    aspectRatioOptions: meta.aspectRatioOptions,
+    durationOptions: meta.durationOptions,
+    minDurationSec: meta.minDurationSec,
+    maxDurationSec: meta.maxDurationSec,
+    firstLastFrame: meta.firstLastFrame,
+    firstFrame: meta.supportsFirstFrame,
+    supportGenerateAudio: meta.supportGenerateAudio,
   }
-  return []
 }
 
-function isSeedance25Model(model?: GenerationConfigOption | null): boolean {
-  if (!model) return false
-  const meta = getOptionMeta(model)
-  const hay = `${model.modelKey} ${model.name} ${model.label || ''} ${meta.runtimeModelKey || ''}`.toLowerCase()
+function isSameModelConfigDraft(a: WorkflowModelConfig, b: WorkflowModelConfig): boolean {
   return (
-    hay.includes('norivideo2.5')
-    || hay.includes('seedance-2-5')
-    || hay.includes('seedance-2.5')
-    || hay.includes('seedance2.5')
-    || hay.includes('seedance 2.5')
-    || readStringOptions(meta.options, ['aspectRatioOptions', 'aspectRatio']).includes('adaptive')
+    a.videoUnderstandingModel === b.videoUnderstandingModel
+    && a.textModelKey === b.textModelKey
+    && a.imageModelKey === b.imageModelKey
+    && a.videoModelKey === b.videoModelKey
+    && a.textCreativity === b.textCreativity
+    && a.imageAspectRatio === b.imageAspectRatio
+    && a.imageResolution === b.imageResolution
+    && a.imageQuality === b.imageQuality
+    && a.videoAspectRatio === b.videoAspectRatio
+    && a.videoResolution === b.videoResolution
+    && a.videoDurationSeconds === b.videoDurationSeconds
+    && a.videoGenerateAudio === b.videoGenerateAudio
+    && a.videoInputMode === b.videoInputMode
+    && a.visualStyleId === b.visualStyleId
+    && a.visualStyleName === b.visualStyleName
+    && a.visualStylePrompt === b.visualStylePrompt
   )
 }
 
@@ -252,15 +294,67 @@ export function ModelConfigPopover({
   const [draft, setDraft] = useState<WorkflowModelConfig>(modelConfig)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const dirtyRef = useRef(false)
+  const prevSessionRef = useRef<{ open: boolean; kind: ModelSlotKind }>({ open: false, kind })
+  const prevSyncedVideoRef = useRef<{ modelKey: string; supportGenerateAudio: boolean } | null>(null)
+
+  const updateDraft = useCallback(
+    (updater: WorkflowModelConfig | ((prev: WorkflowModelConfig) => WorkflowModelConfig)) => {
+      dirtyRef.current = true
+      setDraft(updater)
+    },
+    [],
+  )
 
   useEffect(() => {
-    if (!open) return
-    setDraft(modelConfig)
-    setSearch('')
-    setError(null)
-    // Hydrate only when the editor opens; server polling must not reset local edits.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open])
+    if (!open) {
+      dirtyRef.current = false
+      prevSessionRef.current = { open: false, kind }
+      prevSyncedVideoRef.current = null
+      return
+    }
+    const justOpenedOrSwitchedSlot = !prevSessionRef.current.open || prevSessionRef.current.kind !== kind
+    prevSessionRef.current = { open: true, kind }
+    if (justOpenedOrSwitchedSlot) {
+      dirtyRef.current = false
+      prevSyncedVideoRef.current = null
+      setSearch('')
+      setError(null)
+    }
+    if (dirtyRef.current) return
+    let nextDraft = modelConfig
+    if (kind === 'video') {
+      const matched = models.find((m) => m.modelKey === modelConfig.videoModelKey) || null
+      if (matched) {
+        const meta = getOptionMeta(matched, modelConfig.videoModelKey)
+        const prevSynced = prevSyncedVideoRef.current
+        const switchedFromOtherOrNonAudio = prevSynced !== null && (
+          prevSynced.modelKey !== modelConfig.videoModelKey
+          || !prevSynced.supportGenerateAudio
+        )
+        prevSyncedVideoRef.current = {
+          modelKey: modelConfig.videoModelKey,
+          supportGenerateAudio: meta.supportGenerateAudio,
+        }
+        nextDraft = {
+          ...modelConfig,
+          ...normalizeVideoDraftForModel(
+            modelConfig,
+            buildVideoNormalizationCaps(meta, modelConfig.videoDurationSeconds),
+            { resetAudioToDefault: switchedFromOtherOrNonAudio },
+          ),
+        }
+      } else {
+        prevSyncedVideoRef.current = models.length > 0
+          ? {
+              modelKey: modelConfig.videoModelKey,
+              supportGenerateAudio: false,
+            }
+          : null
+      }
+    }
+    setDraft((prev) => (isSameModelConfigDraft(prev, nextDraft) ? prev : nextDraft))
+  }, [open, kind, modelConfig, models])
 
   const selectedModelKey = kind === 'video_understanding'
     ? draft.videoUnderstandingModel
@@ -274,7 +368,7 @@ export function ModelConfigPopover({
     () => models.find((m) => m.modelKey === selectedModelKey) || null,
     [models, selectedModelKey],
   )
-  const selectedMeta = useMemo(() => getOptionMeta(selectedModel), [selectedModel])
+  const selectedMeta = useMemo(() => getOptionMeta(selectedModel, selectedModelKey), [selectedModel, selectedModelKey])
 
   const filteredModels = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -290,14 +384,23 @@ export function ModelConfigPopover({
   }, [models, search])
 
   // Capability options derived from selected model
+  const concreteImageAspectRatioOptions = useMemo(
+    () => resolveImageAspectRatioOptions(selectedModel),
+    [selectedModel],
+  )
+  const imageAspectRatioOptions = useMemo(
+    (): Array<ImageAspectRatio | '3:2' | '2:3'> => ['auto', ...concreteImageAspectRatioOptions],
+    [concreteImageAspectRatioOptions],
+  )
+
   const imageResolutionOptions = useMemo(() => {
-    const fromModel = readStringOptions(selectedMeta.options, ['resolutionOptions', 'resolution'])
+    const fromModel = readModelStringOptions(selectedMeta.options, ['resolutionOptions', 'resolution'])
     if (fromModel.length > 0) return fromModel
     return ['auto', '1K', '2K']
   }, [selectedMeta.options])
 
   const imageQualityOptions = useMemo((): ImageQualityLevel[] => {
-    const fromModel = readStringOptions(selectedMeta.options, ['qualityOptions', 'quality'])
+    const fromModel = readModelStringOptions(selectedMeta.options, ['qualityOptions', 'quality'])
       .map((item) => item.toLowerCase())
       .filter((item): item is ImageQualityLevel => item === 'low' || item === 'medium' || item === 'high')
     if (fromModel.length > 0) return fromModel
@@ -308,45 +411,13 @@ export function ModelConfigPopover({
     return []
   }, [selectedMeta.options])
 
-  const videoAspectRatioOptions = useMemo(() => {
-    const fromModel = readStringOptions(selectedMeta.options, ['aspectRatioOptions', 'aspectRatio'])
-    const base = fromModel.length > 0
-      ? Array.from(new Set(fromModel))
-      : [...BASE_VIDEO_RATIOS]
-    if (isSeedance25Model(selectedModel) && !base.includes('adaptive')) {
-      base.push('adaptive')
-    }
-    return base
-  }, [selectedMeta.options, selectedModel])
-
-  const videoResolutionOptions = useMemo(() => {
-    const fromModel = readStringOptions(selectedMeta.options, ['resolutionOptions', 'resolution'])
-    if (fromModel.length > 0) return fromModel
-    return ['480p', '720p', '1080p']
-  }, [selectedMeta.options])
-
-  const videoDurationConfig = useMemo(() => {
-    const fromModel = readNumericOptions(selectedMeta.options, ['durationOptions', 'duration'])
-    if (fromModel.length > 0) {
-      const min = fromModel[0]
-      const max = fromModel[fromModel.length - 1]
-      const quick = fromModel.length <= 7
-        ? fromModel
-        : Array.from(new Set([min, 5, 8, 10, 15, max].filter((v) => v >= min && v <= max))).sort((a, b) => a - b)
-      return { min, max, discrete: fromModel, quick }
-    }
-    return {
-      min: 4,
-      max: 15,
-      discrete: [4, 5, 6, 8, 10, 12, 15],
-      quick: [4, 5, 8, 10, 15],
-    }
-  }, [selectedMeta.options])
+  const videoAspectRatioOptions = selectedMeta.aspectRatioOptions
+  const videoResolutionOptions = selectedMeta.resolutionOptions
 
   const handleSelectModel = (option: GenerationConfigOption) => {
     const meta = getOptionMeta(option)
     if (!meta.available) return
-    setDraft((prev) => {
+    updateDraft((prev) => {
       if (kind === 'video_understanding') {
         return {
           ...prev,
@@ -357,40 +428,53 @@ export function ModelConfigPopover({
         return { ...prev, textModelKey: option.modelKey }
       }
       if (kind === 'image') {
-        const nextResList = readStringOptions(meta.options, ['resolutionOptions', 'resolution'])
-        const nextResolution = nextResList.length > 0 && !nextResList.includes(prev.imageResolution)
-          ? (nextResList.includes('2K') ? '2K' : nextResList[0])
-          : prev.imageResolution
+        const nextResList = readModelStringOptions(meta.options, ['resolutionOptions', 'resolution'])
+        const nextRatioList = resolveImageAspectRatioOptions(option)
+        const nextQualityList = readModelStringOptions(meta.options, ['qualityOptions', 'quality'])
+          .map((value) => value.toLowerCase())
+          .filter((value): value is ImageQualityLevel => value === 'low' || value === 'medium' || value === 'high')
+        const normalizedImageDraft = normalizeImageDraftForModel(prev, {
+          aspectRatioOptions: nextRatioList,
+          resolutionOptions: nextResList,
+          qualityOptions: nextQualityList,
+        }, { allowAuto: true })
         return {
           ...prev,
           imageModelKey: option.modelKey,
-          imageResolution: nextResolution,
-          imageQuality: (() => {
-            const supported = readStringOptions(meta.options, ['qualityOptions', 'quality'])
-              .filter((value): value is ImageQualityLevel => value === 'low' || value === 'medium' || value === 'high')
-            return supported.length === 0 || supported.includes(prev.imageQuality) ? prev.imageQuality : supported[0]
-          })(),
+          ...normalizedImageDraft,
         }
       }
-      const nextResList = readStringOptions(meta.options, ['resolutionOptions', 'resolution'])
-      const nextRatios = readStringOptions(meta.options, ['aspectRatioOptions', 'aspectRatio'])
-      const nextDurations = readNumericOptions(meta.options, ['durationOptions', 'duration'])
+      const prevModel = models.find((m) => m.modelKey === prev.videoModelKey) || null
+      const prevMeta = getOptionMeta(prevModel, prev.videoModelKey)
+      const resetAudioToDefault = prev.videoModelKey !== option.modelKey || !prevMeta.supportGenerateAudio
+      const normalizedVideoDraft = normalizeVideoDraftForModel(
+        prev,
+        buildVideoNormalizationCaps(meta, prev.videoDurationSeconds),
+        { resetAudioToDefault },
+      )
       return {
         ...prev,
         videoModelKey: option.modelKey,
-        ...normalizeVideoDraftForModel(prev, {
-          resolutionOptions: nextResList,
-          aspectRatioOptions: nextRatios,
-          durationOptions: nextDurations,
-          firstLastFrame: meta.firstLastFrame,
-          supportGenerateAudio: meta.supportGenerateAudio,
-        }),
+        ...normalizedVideoDraft,
       }
     })
   }
 
   const handleApply = async () => {
     if (saving || submitting) return
+    const safeImageAspectRatio = normalizeImageAspectRatioForOptions(
+      draft.imageAspectRatio,
+      concreteImageAspectRatioOptions,
+      { allowAuto: true },
+    )
+    const matchedImageResolution = imageResolutionOptions.find(
+      (option) => option.toLowerCase() === draft.imageResolution.toLowerCase(),
+    )
+    const safeImageResolution = matchedImageResolution || imageResolutionOptions[0] || draft.imageResolution
+    const normalizedVideo = normalizeVideoDraftForModel(
+      draft,
+      buildVideoNormalizationCaps(selectedMeta, draft.videoDurationSeconds),
+    )
     const patch: Partial<WorkflowModelConfig> = kind === 'video_understanding'
       ? {
           videoUnderstandingModel: normalizeVideoUnderstandingModel(draft.videoUnderstandingModel),
@@ -403,18 +487,17 @@ export function ModelConfigPopover({
       : kind === 'image'
         ? {
             imageModelKey: draft.imageModelKey,
-            imageResolution: draft.imageResolution,
+            imageAspectRatio: safeImageAspectRatio as ImageAspectRatio,
+            imageResolution: safeImageResolution,
             imageQuality: draft.imageQuality,
           }
         : {
             videoModelKey: draft.videoModelKey,
-            videoAspectRatio: draft.videoAspectRatio,
-            videoResolution: draft.videoResolution,
-            videoDurationSeconds: draft.videoDurationSeconds,
-            videoGenerateAudio: draft.videoGenerateAudio,
-            videoInputMode: selectedMeta.firstLastFrame || draft.videoInputMode !== 'firstlastframe'
-              ? draft.videoInputMode
-              : 'image',
+            videoAspectRatio: normalizedVideo.videoAspectRatio,
+            videoResolution: normalizedVideo.videoResolution,
+            videoDurationSeconds: normalizedVideo.videoDurationSeconds,
+            videoGenerateAudio: normalizedVideo.videoGenerateAudio,
+            videoInputMode: normalizedVideo.videoInputMode,
           }
     setSubmitting(true)
     setError(null)
@@ -569,7 +652,7 @@ export function ModelConfigPopover({
                   type="button"
                   className={`wf-cap-chip${active ? ' is-active' : ''}`}
                   title={preset.hint}
-                  onClick={() => setDraft((prev) => ({ ...prev, textCreativity: preset.value }))}
+                  onClick={() => updateDraft((prev) => ({ ...prev, textCreativity: preset.value }))}
                 >
                   {preset.label}
                 </button>
@@ -586,6 +669,33 @@ export function ModelConfigPopover({
       {kind === 'image' ? (
         <div className="wf-cap-section">
           <div className="wf-dock-section-title">
+            <span>出图宽高比</span>
+            <span className="wf-badge is-accent wf-num">
+              {draft.imageAspectRatio === 'auto' ? '智能默认' : draft.imageAspectRatio}
+            </span>
+          </div>
+          <div className="wf-cap-grid" style={{ gridTemplateColumns: `repeat(${Math.min(4, Math.max(3, imageAspectRatioOptions.length))}, minmax(0, 1fr))` }}>
+            {imageAspectRatioOptions.map((ratio) => {
+              const active = draft.imageAspectRatio === ratio
+              return (
+                <button
+                  key={ratio}
+                  type="button"
+                  className={`wf-cap-chip wf-num${active ? ' is-active' : ''}`}
+                  onClick={() => updateDraft((prev) => ({ ...prev, imageAspectRatio: ratio as ImageAspectRatio }))}
+                >
+                  {ratio === 'auto' ? '智能默认' : ratio}
+                </button>
+              )
+            })}
+          </div>
+          <div className="wf-field-hint">
+            {draft.imageAspectRatio === 'auto'
+              ? '智能默认：角色 3:4、物品 1:1、场景跟随视频比例；选固定比例则统一按所选宽高比出图'
+              : `所有未单独定制比例的资产图都将按 ${draft.imageAspectRatio} 比例生成`}
+          </div>
+
+          <div className="wf-dock-section-title" style={{ marginTop: 4 }}>
             <span>出图清晰度</span>
             <span className="wf-badge is-muted wf-num">
               {IMAGE_RESOLUTION_LABELS[draft.imageResolution] || draft.imageResolution}
@@ -599,7 +709,7 @@ export function ModelConfigPopover({
                   key={res}
                   type="button"
                   className={`wf-cap-chip${active ? ' is-active' : ''}`}
-                  onClick={() => setDraft((prev) => ({ ...prev, imageResolution: res }))}
+                  onClick={() => updateDraft((prev) => ({ ...prev, imageResolution: res }))}
                 >
                   {IMAGE_RESOLUTION_LABELS[res] || res}
                 </button>
@@ -621,7 +731,7 @@ export function ModelConfigPopover({
                       key={quality}
                       type="button"
                       className={`wf-cap-chip${active ? ' is-active' : ''}`}
-                      onClick={() => setDraft((prev) => ({ ...prev, imageQuality: quality }))}
+                      onClick={() => updateDraft((prev) => ({ ...prev, imageQuality: quality }))}
                     >
                       {IMAGE_QUALITY_LABELS[quality]}
                     </button>
@@ -633,7 +743,13 @@ export function ModelConfigPopover({
         </div>
       ) : null}
 
-      {kind === 'video' ? (
+      {kind === 'video' ? (() => {
+        const allowGenerateAudio = selectedMeta.hasKnownModel
+          ? selectedMeta.supportGenerateAudio
+          : !isBopbopModelKey(selectedModelKey)
+        const allowFirstLastFrame = selectedMeta.hasKnownModel ? selectedMeta.firstLastFrame : true
+        const allowFirstFrame = selectedMeta.supportsFirstFrame
+        return (
         <div className="wf-cap-section">
           {/* Aspect Ratio */}
           <div className="wf-dock-section-title">
@@ -650,7 +766,7 @@ export function ModelConfigPopover({
                   key={ratio}
                   type="button"
                   className={`wf-cap-chip${active ? ' is-active' : ''}`}
-                  onClick={() => setDraft((prev) => ({ ...prev, videoAspectRatio: ratio as VideoAspectRatio }))}
+                  onClick={() => updateDraft((prev) => ({ ...prev, videoAspectRatio: ratio as VideoAspectRatio }))}
                 >
                   {VIDEO_RATIO_LABELS[ratio] || ratio}
                 </button>
@@ -671,56 +787,12 @@ export function ModelConfigPopover({
                   key={res}
                   type="button"
                   className={`wf-cap-chip${active ? ' is-active' : ''}`}
-                  onClick={() => setDraft((prev) => ({ ...prev, videoResolution: res }))}
+                  onClick={() => updateDraft((prev) => ({ ...prev, videoResolution: res }))}
                 >
                   {res}
                 </button>
               )
             })}
-          </div>
-
-          {/* Default Duration */}
-          <div className="wf-dock-section-title" style={{ marginTop: 4 }}>
-            <span>默认单镜时长（{videoDurationConfig.min}–{videoDurationConfig.max}s）</span>
-            <span className="wf-badge is-accent wf-num">{draft.videoDurationSeconds}s</span>
-          </div>
-          <div className="wf-cap-grid" style={{ gridTemplateColumns: `repeat(${Math.min(6, videoDurationConfig.quick.length)}, minmax(0, 1fr))` }}>
-            {videoDurationConfig.quick.map((sec) => {
-              const active = draft.videoDurationSeconds === sec
-              return (
-                <button
-                  key={sec}
-                  type="button"
-                  className={`wf-cap-chip${active ? ' is-active' : ''}`}
-                  onClick={() => setDraft((prev) => ({ ...prev, videoDurationSeconds: sec }))}
-                >
-                  {sec}s
-                </button>
-              )
-            })}
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <input
-              type="range"
-              min={videoDurationConfig.min}
-              max={videoDurationConfig.max}
-              step={1}
-              value={Math.max(videoDurationConfig.min, Math.min(videoDurationConfig.max, draft.videoDurationSeconds))}
-              onChange={(event) => {
-                const raw = Number(event.target.value)
-                const snapped = videoDurationConfig.discrete.length > 0
-                  ? videoDurationConfig.discrete.reduce((best, cand) => (
-                      Math.abs(cand - raw) < Math.abs(best - raw) ? cand : best
-                    ), videoDurationConfig.discrete[0])
-                  : raw
-                setDraft((prev) => ({ ...prev, videoDurationSeconds: snapped }))
-              }}
-              aria-label="默认单镜时长"
-              style={{ flex: '1 1 auto', accentColor: 'var(--fos-primary)' }}
-            />
-            <span className="wf-num" style={{ fontSize: 11, color: 'var(--fos-text-3)', minWidth: 32, textAlign: 'right' }}>
-              {draft.videoDurationSeconds}s
-            </span>
           </div>
 
           {/* Generate Audio Switch */}
@@ -736,7 +808,7 @@ export function ModelConfigPopover({
             <div>
               <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--fos-text-1)' }}>生成声音（原声对白 / 音效）</div>
               <div className="wf-field-hint">
-                {selectedMeta.supportGenerateAudio
+                {allowGenerateAudio
                   ? '开启后随画面同步生成角色人声与环境音效'
                   : '当前所选视频模型暂不支持同步生成声音'}
               </div>
@@ -745,9 +817,9 @@ export function ModelConfigPopover({
               type="checkbox"
               role="switch"
               className="wf-switch"
-              checked={selectedMeta.supportGenerateAudio ? draft.videoGenerateAudio : false}
-              disabled={!selectedMeta.supportGenerateAudio}
-              onChange={(event) => setDraft((prev) => ({ ...prev, videoGenerateAudio: event.target.checked }))}
+              checked={allowGenerateAudio ? draft.videoGenerateAudio : false}
+              disabled={!allowGenerateAudio}
+              onChange={(event) => updateDraft((prev) => ({ ...prev, videoGenerateAudio: event.target.checked }))}
               aria-label="生成声音"
             />
           </div>
@@ -755,24 +827,33 @@ export function ModelConfigPopover({
           {/* Default Input Mode */}
           <div className="wf-dock-section-title" style={{ marginTop: 2 }}>
             <span>默认参考输入模式</span>
-            {!selectedMeta.firstLastFrame ? (
+            {!allowFirstFrame ? (
+              <span className="wf-badge is-warning">仅支持全能参考</span>
+            ) : selectedMeta.hasKnownModel && !allowFirstLastFrame ? (
               <span className="wf-badge is-warning">不支持首尾帧</span>
             ) : null}
           </div>
           <div className="wf-cap-grid" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
             {VIDEO_INPUT_MODE_OPTIONS.map((mode) => {
-              const disabled = mode.value === 'firstlastframe' && !selectedMeta.firstLastFrame
+              const disabled = (mode.value === 'firstlastframe' && (!allowFirstLastFrame || !allowFirstFrame))
+                || (mode.value === 'image' && !allowFirstFrame)
               const active = !disabled && draft.videoInputMode === mode.value
               return (
                 <button
                   key={mode.value}
                   type="button"
                   disabled={disabled}
-                  title={disabled ? '当前所选视频模型不支持首尾帧模式' : mode.hint}
+                  title={
+                    mode.value === 'image' && !allowFirstFrame
+                      ? '当前所选视频模型不支持单图首帧模式，请使用全能参考模式'
+                      : disabled
+                        ? '当前所选视频模型不支持首尾帧模式'
+                        : mode.hint
+                  }
                   className={`wf-cap-chip${active ? ' is-active' : ''}`}
                   style={disabled ? { opacity: 0.4, cursor: 'not-allowed' } : undefined}
                   onClick={() => {
-                    if (!disabled) setDraft((prev) => ({ ...prev, videoInputMode: mode.value }))
+                    if (!disabled) updateDraft((prev) => ({ ...prev, videoInputMode: mode.value }))
                   }}
                 >
                   {mode.label}
@@ -781,7 +862,8 @@ export function ModelConfigPopover({
             })}
           </div>
         </div>
-      ) : null}
+        )
+      })() : null}
 
       <div className="wf-popover-foot">
         {error ? <div role="alert" style={{ color: 'var(--fos-danger-text)', fontSize: 12, marginBottom: 8 }}>{error}</div> : null}

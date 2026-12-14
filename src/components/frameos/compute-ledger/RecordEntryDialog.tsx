@@ -13,7 +13,7 @@ import { readApiErrorMessage } from '@/lib/api/read-error-message'
 import { computeEntryAmountMicros, fromMicros, todayKey, addDaysKey, type EntryKind } from '@/lib/compute-ledger/calc'
 import { ViewportDialogLayer } from '../ViewportDialogLayer'
 import { useDialogDismiss } from '../use-dialog-dismiss'
-import { ENTRY_KIND_LABELS, ENTRY_KIND_UNITS, formatCny } from './ledger-format'
+import { ENTRY_KIND_LABELS, ENTRY_KIND_UNITS, formatCny, formatCnyAsPoints } from './ledger-format'
 import type { EntryView, LedgerRates, ProjectOption, ProjectOptionsResponse } from './ledger-types'
 
 const RECENT_KEY = 'nori.ledger.recentProjects'
@@ -231,7 +231,10 @@ export function RecordEntryDialog({
             </label>
 
             <div className="rounded-[9px] border border-white/[.07] bg-white/[.03] px-3 py-2 text-[12px] text-white/70">
-              折合金额：<strong className="text-white">{previewCny == null ? '—' : `≈ ${formatCny(previewCny)}`}</strong>
+              {isAdmin ? '折合金额：' : '折合积分：'}
+              <strong className="text-white">
+                {previewCny == null ? '—' : `≈ ${isAdmin ? formatCny(previewCny) : formatCnyAsPoints(previewCny)}`}
+              </strong>
               <span className="ml-2 text-white/40">（{rateHint}，仅供参考，服务端重算）</span>
             </div>
 
@@ -259,7 +262,11 @@ export function RecordEntryDialog({
 
             {large ? (
               <div className="flex items-center justify-between gap-3 rounded-[9px] border border-[var(--fos-warning)]/40 bg-[var(--fos-warning)]/10 px-3 py-2 text-[12px] text-white/80">
-                <span>单条金额超过 {formatCny(SANITY_MAX_CNY)}，请核对数量。</span>
+                <span>
+                  {isAdmin
+                    ? `单条金额超过 ${formatCny(SANITY_MAX_CNY)}，请核对数量。`
+                    : `单条消耗超过 ${formatCnyAsPoints(SANITY_MAX_CNY)}，请核对数量。`}
+                </span>
                 {isAdmin ? <button type="button" className="fos-btn fos-btn-sm fos-btn-soft shrink-0" onClick={() => setLargeAck(true)}>{largeAck ? '已确认' : '确认放行'}</button> : null}
               </div>
             ) : null}

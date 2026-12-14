@@ -3,8 +3,9 @@ import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { deleteObject, getObjectBuffer, getSignedObjectUrl, resetStorageProvider, uploadObject } from '@/lib/storage'
 import { getRawProviderKey } from '@/lib/model-provider-contract'
-import { AILINK_DEFAULT_BASE_URL } from '@/lib/providers/ailink/client'
 import { TOPENROUTER_DEFAULT_BASE_URL } from '@/lib/providers/topenrouter/client'
+import { BOPBOP_DEFAULT_BASE_URL } from '@/lib/providers/bopbop/client'
+import { BYTESTREAM_DEFAULT_BASE_URL } from '@/lib/providers/bytestream/client'
 import { OPENLUX_TEXT_KEY_GROUPS } from '@/lib/providers/openlux/groups'
 import { isUsableServiceSecret, readMaterializedPlatformServiceConfig } from './config'
 import { recordServiceUsage } from './usage'
@@ -48,19 +49,19 @@ function kuaiziHealthUrl(baseUrl?: string): string {
     : `${normalized}${prefix}/api/v3/contents/generations/tasks`
 }
 
-function huimengiHealthUrl(baseUrl?: string): string {
-  const normalized = (compact(baseUrl) || 'https://api.huimengi.com').replace(/\/+$/, '')
-  return `${normalized}/api/v1/user/balance`
-}
-
-function ailinkHealthUrl(baseUrl?: string): string {
-  const normalized = (compact(baseUrl) || AILINK_DEFAULT_BASE_URL).replace(/\/+$/, '')
-  return `${normalized}/v1/models`
-}
-
 function topenrouterHealthUrl(baseUrl?: string): string {
   const normalized = (compact(baseUrl) || TOPENROUTER_DEFAULT_BASE_URL).replace(/\/+$/, '')
   return `${normalized}/v1/models`
+}
+
+function bopbopHealthUrl(baseUrl?: string): string {
+  const normalized = (compact(baseUrl) || BOPBOP_DEFAULT_BASE_URL).replace(/\/+$/, '')
+  return normalized.endsWith('/v1') ? `${normalized}/models` : `${normalized}/v1/models`
+}
+
+function bytestreamHealthUrl(baseUrl?: string): string {
+  const normalized = (compact(baseUrl) || BYTESTREAM_DEFAULT_BASE_URL).replace(/\/+$/, '')
+  return normalized.endsWith('/v1') ? `${normalized}/models` : `${normalized}/v1/models`
 }
 
 async function persistHealth(input: {
@@ -93,11 +94,12 @@ export async function probeProviderHealth(providerId: string, checkedBy: string)
   if (!provider) throw new Error('服务不存在')
   const startedAt = Date.now()
   const providerKey = getRawProviderKey(provider.id).toLowerCase()
-  const isAilink = providerKey === 'ailink'
   const isTopenrouter = providerKey === 'topenrouter'
+  const isBopbop = providerKey === 'bopbop'
+  const isBytestream = providerKey === 'bytestream'
   const isOpenLux = providerKey === 'openlux'
-  const isHuimengi = providerKey === 'huimengi'
-  const isImageProvider = isOpenLux || isHuimengi
+  const isImageProvider = isOpenLux
+  const serviceType = isTopenrouter || isBopbop || isBytestream ? 'video' : isImageProvider ? 'image' : 'llm'
   if (isOpenLux) {
     const probes: Array<{ id: string; label: string; apiKey: string }> = []
     if (isUsableServiceSecret(provider.apiKey)) {
@@ -215,7 +217,7 @@ export async function probeProviderHealth(providerId: string, checkedBy: string)
     })
     await recordServiceUsage({
       provider: provider.id,
-      serviceType: isAilink || isTopenrouter ? 'video' : isImageProvider ? 'image' : 'llm',
+      serviceType,
       operation: 'health-check',
       status: 'failed',
       userId: checkedBy,
@@ -227,18 +229,16 @@ export async function probeProviderHealth(providerId: string, checkedBy: string)
   }
   try {
     const isKuaizi = providerKey === 'kuaizi'
-    // OpenLux is probed with the read-only GET /models endpoint. HuiMeng is
-    // probed with the read-only GET /user/balance endpoint, which validates the
-    // Bearer key without creating a billable task.
+    // OpenLux, TopenRouter, BopBop, and ByteStream are probed with read-only GET models endpoints.
     const response = await fetch(
       isKuaizi
         ? kuaiziHealthUrl(provider.baseUrl)
-        : isHuimengi
-          ? huimengiHealthUrl(provider.baseUrl)
-          : isAilink
-            ? ailinkHealthUrl(provider.baseUrl)
-            : isTopenrouter
-              ? topenrouterHealthUrl(provider.baseUrl)
+        : isTopenrouter
+          ? topenrouterHealthUrl(provider.baseUrl)
+          : isBopbop
+            ? bopbopHealthUrl(provider.baseUrl)
+            : isBytestream
+              ? bytestreamHealthUrl(provider.baseUrl)
               : providerModelsUrl(provider.id, provider.baseUrl),
       isKuaizi
         ? {
@@ -299,12 +299,12 @@ export async function probeProviderHealth(providerId: string, checkedBy: string)
         httpStatus: response.status,
         modelCount,
         ...(isKuaizi ? { validationCode: kuaiziCode || null } : {}),
-        ...(isOpenLux || isAilink || isTopenrouter ? { probe: 'models' } : isHuimengi ? { probe: 'balance' } : {}),
+        ...(isOpenLux || isTopenrouter || isBopbop || isBytestream ? { probe: 'models' } : {}),
       },
     })
     await recordServiceUsage({
       provider: provider.id,
-      serviceType: isAilink || isTopenrouter ? 'video' : isImageProvider ? 'image' : 'llm',
+      serviceType,
       operation: 'health-check',
       status: healthy ? 'success' : 'failed',
       userId: checkedBy,
@@ -319,7 +319,7 @@ export async function probeProviderHealth(providerId: string, checkedBy: string)
     await persistHealth({ targetType: 'provider', targetId: provider.id, status: 'unhealthy', latencyMs, message, checkedBy })
     await recordServiceUsage({
       provider: provider.id,
-      serviceType: isAilink || isTopenrouter ? 'video' : isImageProvider ? 'image' : 'llm',
+      serviceType,
       operation: 'health-check',
       status: 'failed',
       userId: checkedBy,

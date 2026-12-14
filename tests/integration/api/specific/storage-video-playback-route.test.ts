@@ -1,7 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildMockRequest } from '../../../helpers/request'
 
+const auth = vi.hoisted(() => ({
+  requireUserAuth: vi.fn(async () => ({ session: { user: { id: 'user-1', role: 'personal' } } })),
+  isErrorResponse: (value: unknown) => value instanceof Response,
+}))
+vi.mock('@/lib/api-auth', () => auth)
+const accessGuard = vi.hoisted(() => ({
+  assertAuthorizedStorageKeyForSession: vi.fn(async (key: string) => key),
+}))
+vi.mock('@/lib/storage/access-guard', () => accessGuard)
 const storage = vi.hoisted(() => ({
+  getCdnReadUrl: vi.fn<(...args: unknown[]) => string | null>(() => null),
   getSignedObjectUrl: vi.fn(),
   getObjectBuffer: vi.fn(),
   getStorageType: vi.fn<() => 'tos' | 'local'>(() => 'tos'),
@@ -22,7 +32,11 @@ async function get(key = 'images/video.mp4', range?: string, playback = true) {
 }
 
 describe('range-capable canvas video playback', () => {
-  beforeEach(() => { vi.clearAllMocks(); storage.getSignedObjectUrl.mockResolvedValue('https://storage.test/video.mp4') })
+  beforeEach(() => {
+    vi.clearAllMocks()
+    storage.getCdnReadUrl.mockReturnValue(null)
+    storage.getSignedObjectUrl.mockResolvedValue('https://storage.test/video.mp4')
+  })
   afterEach(() => vi.unstubAllGlobals())
 
   it('streams a byte range with a playable MIME type and inline disposition', async () => {
@@ -74,6 +88,18 @@ describe('range-capable canvas video playback', () => {
       'If-Modified-Since': 'Sat, 15 Nov 2026 00:00:00 GMT',
       'If-Range': '"video-v1"',
     })
+  })
+
+  it('redirects playback=1 straight to Volcengine CDN (302) with zero Node.js upstream proxying when cdnDomain is configured', async () => {
+    storage.getCdnReadUrl.mockReturnValue('https://media.lanmiaoai.com/video/clip.mp4')
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await get('video/clip.mp4', 'bytes=0-1023', true)
+    expect(result.status).toBe(302)
+    expect(result.headers.get('location')).toBe('https://media.lanmiaoai.com/video/clip.mp4')
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(storage.getSignedObjectUrl).not.toHaveBeenCalled()
   })
 
   it('keeps ordinary image signing as a redirect and sanitizes video upstream errors', async () => {

@@ -51,7 +51,6 @@ const MIME_BY_EXT: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
-  '.svg': 'image/svg+xml',
   '.mp4': 'video/mp4',
   '.webm': 'video/webm',
   '.mov': 'video/quicktime',
@@ -179,7 +178,7 @@ export async function resolveStorageKeyFromMediaValue(value: unknown): Promise<s
       const media = await getMediaObjectByPublicId(publicId)
       return media?.storageKey || null
     }
-    const key = extractStorageKey(value)
+    const key = extractStorageKeyFromLegacyValue(value)
     return key ? normalizeStorageKey(key) : null
   }
 
@@ -194,18 +193,46 @@ export async function resolveStorageKeyFromMediaValue(value: unknown): Promise<s
 }
 
 export function extractStorageKeyFromLegacyValue(value: unknown): string | null {
-  if (typeof value !== 'string' || !value.trim()) return null
-  if (value.startsWith('/m/')) return null
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('/m/')) return null
 
-  // Keep external URLs that are actually COS object URLs (path -> key).
-  if (isLikelyExternalUrl(value) || value.startsWith('/api/files/') || !value.startsWith('/')) {
-    return extractStorageKey(value)
+  if (trimmed.startsWith('/api/storage/sign')) {
+    try {
+      const parsed = new URL(trimmed, 'http://localhost')
+      const key = parsed.searchParams.get('key')?.trim()
+      return key ? normalizeStorageKey(key) : null
+    } catch {
+      return null
+    }
+  }
+
+  if (trimmed.startsWith('/api/files/')) {
+    const encodedPath = trimmed.slice('/api/files/'.length).split('?')[0] || ''
+    try {
+      const decoded = decodeURIComponent(encodedPath)
+      return decoded ? normalizeStorageKey(decoded) : null
+    } catch {
+      return null
+    }
+  }
+
+  // Keep external URLs that are actually COS/TOS object URLs (path -> key).
+  if (isLikelyExternalUrl(trimmed) || !trimmed.startsWith('/')) {
+    return extractStorageKey(trimmed)
   }
 
   return null
 }
 
 export async function resolveMediaRefFromLegacyValue(value: unknown): Promise<MediaRef | null> {
+  if (typeof value === 'string') {
+    const publicId = extractPublicIdFromMediaRoute(value.trim())
+    if (publicId) {
+      return getMediaObjectByPublicId(publicId)
+    }
+  }
   const storageKey = extractStorageKeyFromLegacyValue(value)
   if (!storageKey) return null
   return ensureMediaObjectFromStorageKey(storageKey)

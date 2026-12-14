@@ -56,10 +56,11 @@ export const GET = apiHandler(async (
 
   // 这个 API 只返回基础作品信息
   // 作品附属业务数据通过各自的 API 获取（如 /api/novel-promotion/[projectId]）
+  const actor = getWorkspaceActor(session)
   const projectWithSignedUrls = {
     ...project,
     ...addSignedUrlsToProject(project),
-    canDelete: getWorkspaceActor(session).isManagement || project.createdById === session.user.actorId || project.createdById === session.user.id,
+    canDelete: actor.isManagement || project.createdById === actor.actorId,
     coverImageUrl: projectCoverImageUrl(project.coverImageKey),
   }
 

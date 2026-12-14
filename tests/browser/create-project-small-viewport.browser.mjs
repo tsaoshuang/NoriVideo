@@ -20,7 +20,7 @@ const bundle = await build({
   jsx: 'automatic',
   platform: 'browser',
   alias: { '@': path.join(root, 'src') },
-  define: { 'process.env.NODE_ENV': '"development"' },
+  define: { 'process.env.NODE_ENV': '"development"', 'process.env': '{}' },
 })
 const script = bundle.outputFiles.find((file) => file.path.endsWith('.js'))?.contents
 const css = bundle.outputFiles.find((file) => file.path.endsWith('.css'))?.contents
@@ -57,6 +57,8 @@ try {
   await page.goto(base, { waitUntil: 'domcontentloaded' })
   const dialog = page.getByRole('dialog', { name: '创建作品' })
   await dialog.waitFor({ state: 'visible', timeout: 15_000 })
+  // v3 创建弹窗默认「工作流」；本脚本验证画布路径，先切到「画布」。
+  await dialog.getByTestId('creation-mode-canvas').click()
   await page.screenshot({ path: path.join(artifacts, '01-canvas-default.png'), fullPage: true })
   assert.equal(await dialog.getByRole('radio', { name: '画布', exact: true }).getAttribute('aria-checked'), 'true')
   assert.equal(await dialog.locator('.create-project-workflow-settings').count(), 0)

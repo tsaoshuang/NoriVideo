@@ -17,6 +17,19 @@ const location = material('loc-1', '雨夜街巷', { metadata: { assetCategory: 
 const prop = material('prop-1', '油纸伞', { metadata: { assetCategory: 'prop' } })
 
 describe('one-click prompt asset matching', () => {
+  it('matches only the assets supplied from the current canvas candidate set', () => {
+    const currentCanvasAsset = material('canvas-current', '皇宫回廊', {
+      projectId: 'project-current',
+      metadata: { assetCategory: 'location', aliases: ['回廊'] },
+    })
+    const otherProjectAsset = material('other-project', '皇宫回廊', {
+      projectId: 'project-other',
+      metadata: { assetCategory: 'location' },
+    })
+
+    expect(matchCanvasPromptAssets('皇宫回廊中，回廊尽头传来脚步声', [currentCanvasAsset], ['image']).map((hit) => hit.material.id)).toEqual(['canvas-current'])
+    expect(matchCanvasPromptAssets('皇宫回廊中', [otherProjectAsset], ['image']).map((hit) => hit.material.id)).toEqual(['other-project'])
+  })
   it('preserves lowercase equivalences without broadening ASCII words', () => {
     const asset = material('name', 'İpek')
     expect(matchCanvasPromptAssets('i\u0307pek walks', [asset], ['image']).map((hit) => hit.material.id)).toEqual(['name'])

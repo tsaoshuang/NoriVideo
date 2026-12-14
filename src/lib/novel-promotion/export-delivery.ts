@@ -1,14 +1,21 @@
+import { createWriteStream } from 'node:fs'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { prisma } from '@/lib/prisma'
 import archiver from 'archiver'
 import {
-  getObjectBuffer,
   getSignedUrl,
-  toFetchableUrl,
   uploadObject,
 } from '@/lib/storage'
 import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
+import { downloadOwnedExportMediaToFile } from '@/lib/media/storage-ownership'
 import { buildNovelVideoExportFileName } from './video-export-name'
 import { resolveGenerationExportMetadata } from './generation-export-metadata'
+
+const MAX_DELIVERY_IMAGE_OR_VOICE_BYTES = 30 * 1024 * 1024
+const MAX_DELIVERY_VIDEO_BYTES = 250 * 1024 * 1024
+const MAX_DELIVERY_ARCHIVE_BYTES = 1024 * 1024 * 1024
 
 export type ExportDeliveryCardId = 'final-video' | 'asset-package' | 'voice-package' | 'jianying-draft'
 
@@ -86,137 +93,189 @@ function extensionFromSource(source: string | null, fallback: string, allowed: r
   return fallback
 }
 
-async function readMediaBuffer(source: string) {
-  const storageKey = await resolveStorageKeyFromMediaValue(source)
-  if (storageKey) {
-    return {
-      buffer: await getObjectBuffer(storageKey),
-      storageKey,
+type ExportMediaOwnerContext = {
+  workspaceOwnerId: string
+  projectId: string
+}
+
+async function zipEntries(entries: Array<{ name: string; buffer?: Buffer; filePath?: string }>, level: number) {
+  const archive = archiver('zip', { zlib: { level } })
+  const workDir = await mkdtemp(path.join(tmpdir(), 'nori-export-zip-'))
+  const zipPath = path.join(workDir, 'archive.zip')
+  try {
+    const out = createWriteStream(zipPath)
+    const finished = new Promise<void>((resolve, reject) => {
+      out.on('close', resolve)
+      out.on('error', reject)
+      archive.on('error', reject)
+    })
+    archive.pipe(out)
+    for (const entry of entries) {
+      if (entry.filePath) {
+        archive.file(entry.filePath, { name: entry.name })
+      } else if (entry.buffer) {
+        archive.append(entry.buffer, { name: entry.name })
+      }
     }
-  }
-
-  const response = await fetch(toFetchableUrl(source))
-  if (!response.ok) {
-    throw new Error(`failed to fetch export media: ${response.status} ${response.statusText}`)
-  }
-  return {
-    buffer: Buffer.from(await response.arrayBuffer()),
-    storageKey: null,
-    contentType: response.headers.get('content-type') || null,
+    await archive.finalize()
+    await finished
+    const info = await stat(zipPath)
+    if (info.size > MAX_DELIVERY_ARCHIVE_BYTES) {
+      throw new Error('export archive exceeds maximum allowed size')
+    }
+    return await readFile(zipPath)
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
-async function zipEntries(entries: Array<{ name: string; buffer: Buffer }>) {
-  const archive = archiver('zip', { zlib: { level: 9 } })
-  const chunks: Buffer[] = []
-  const finished = new Promise<void>((resolve, reject) => {
-    archive.on('data', (chunk) => {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-    })
-    archive.on('end', resolve)
-    archive.on('error', reject)
-  })
-
-  for (const entry of entries) {
-    archive.append(entry.buffer, { name: entry.name })
-  }
-
-  await archive.finalize()
-  await finished
-  return Buffer.concat(chunks)
-}
-
-async function buildFinalVideoZip(output: ExportDeliveryOutput) {
+async function buildFinalVideoZip(output: ExportDeliveryOutput, ownerCtx: ExportMediaOwnerContext) {
   const panels = getArrayField(output.manifest, 'panels')
-  const entries: Array<{ name: string; buffer: Buffer }> = []
+  const workDir = await mkdtemp(path.join(tmpdir(), 'nori-export-videos-'))
+  try {
+    const entries: Array<{ name: string; buffer?: Buffer; filePath?: string }> = []
+    let totalBytes = 0
 
-  for (const [index, panel] of panels.entries()) {
-    const videoUrl = readString(panel, 'lipSyncVideoUrl') || readString(panel, 'videoUrl')
-    if (!videoUrl) continue
-    const media = await readMediaBuffer(videoUrl)
-    const description = readString(panel, 'description') || `shot_${index + 1}`
-    const ext = extensionFromSource(media.storageKey || videoUrl, 'mp4', ['mp4', 'mov', 'webm'])
-    const project = isRecord(output.manifest.project) ? output.manifest.project : {}
-    const episode = isRecord(output.manifest.episode) ? output.manifest.episode : {}
-    const projectId = readString(project, 'id')
-    const attribution = projectId ? await resolveGenerationExportMetadata(projectId, videoUrl) : { creatorName: '未记录创建者', generationIndex: null }
-    const fileName = buildNovelVideoExportFileName({
-      projectName: readString(project, 'businessProjectName') || readString(project, 'name'),
-      episodeName: readString(episode, 'name'), sequence: entries.length + 1, generationName: description,
-      template: readString(project, 'exportNamingTemplate'), ...attribution,
-    }).replace(/\.mp4$/, `.${ext}`)
+    for (const [index, panel] of panels.entries()) {
+      const videoUrl = readString(panel, 'lipSyncVideoUrl') || readString(panel, 'videoUrl')
+      if (!videoUrl) continue
+      const panelId = readString(panel, 'id') || undefined
+      const storageKey = await resolveStorageKeyFromMediaValue(videoUrl)
+      const ext = extensionFromSource(storageKey || videoUrl, 'mp4', ['mp4', 'mov', 'webm'])
+      const tmpFile = path.join(workDir, `video_${String(entries.length + 1).padStart(4, '0')}.${ext}`)
+      totalBytes += await downloadOwnedExportMediaToFile({
+        rawUrl: videoUrl,
+        destPath: tmpFile,
+        workspaceOwnerId: ownerCtx.workspaceOwnerId,
+        projectId: ownerCtx.projectId,
+        panelId,
+        maxBytes: MAX_DELIVERY_VIDEO_BYTES,
+        timeoutMs: 120_000,
+      })
+      if (totalBytes > MAX_DELIVERY_ARCHIVE_BYTES) {
+        throw new Error('export archive exceeds maximum allowed size')
+      }
+      const description = readString(panel, 'description') || `shot_${index + 1}`
+      const project = isRecord(output.manifest.project) ? output.manifest.project : {}
+      const episode = isRecord(output.manifest.episode) ? output.manifest.episode : {}
+      const projectId = readString(project, 'id')
+      const attribution = projectId ? await resolveGenerationExportMetadata(projectId, videoUrl) : { creatorName: '未记录创建者', generationIndex: null }
+      const fileName = buildNovelVideoExportFileName({
+        projectName: readString(project, 'businessProjectName') || readString(project, 'name'),
+        episodeName: readString(episode, 'name'), sequence: entries.length + 1, generationName: description,
+        template: readString(project, 'exportNamingTemplate'), ...attribution,
+      }).replace(/\.mp4$/, `.${ext}`)
+      entries.push({
+        name: `videos/${fileName}`,
+        filePath: tmpFile,
+      })
+    }
+
+    if (entries.length === 0) {
+      throw new Error('no generated videos available for export')
+    }
+
     entries.push({
-      name: `videos/${fileName}`,
-      buffer: media.buffer,
+      name: 'manifest.json',
+      buffer: Buffer.from(JSON.stringify(output.manifest, null, 2)),
     })
+    return await zipEntries(entries, 0)
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => undefined)
   }
-
-  if (entries.length === 0) {
-    throw new Error('no generated videos available for export')
-  }
-
-  entries.push({
-    name: 'manifest.json',
-    buffer: Buffer.from(JSON.stringify(output.manifest, null, 2)),
-  })
-  return zipEntries(entries)
 }
 
-async function buildAssetPackageZip(output: ExportDeliveryOutput) {
+async function buildAssetPackageZip(output: ExportDeliveryOutput, ownerCtx: ExportMediaOwnerContext) {
   const panels = getArrayField(output.manifest, 'panels')
-  const entries: Array<{ name: string; buffer: Buffer }> = []
+  const workDir = await mkdtemp(path.join(tmpdir(), 'nori-export-images-'))
+  try {
+    const entries: Array<{ name: string; buffer?: Buffer; filePath?: string }> = []
+    let totalBytes = 0
 
-  for (const [index, panel] of panels.entries()) {
-    const imageUrl = readString(panel, 'imageUrl')
-    if (!imageUrl) continue
-    const media = await readMediaBuffer(imageUrl)
-    const description = readString(panel, 'description') || `shot_${index + 1}`
-    const contentType = media.contentType || ''
-    const fallback = contentType.includes('webp') ? 'webp' : contentType.includes('jpeg') ? 'jpg' : 'png'
-    const ext = extensionFromSource(media.storageKey || imageUrl, fallback, ['png', 'jpg', 'jpeg', 'webp', 'gif'])
+    for (const [index, panel] of panels.entries()) {
+      const imageUrl = readString(panel, 'imageUrl')
+      if (!imageUrl) continue
+      const panelId = readString(panel, 'id') || undefined
+      const storageKey = await resolveStorageKeyFromMediaValue(imageUrl)
+      const ext = extensionFromSource(storageKey || imageUrl, 'png', ['png', 'jpg', 'jpeg', 'webp', 'gif'])
+      const tmpFile = path.join(workDir, `img_${String(entries.length + 1).padStart(4, '0')}.${ext}`)
+      totalBytes += await downloadOwnedExportMediaToFile({
+        rawUrl: imageUrl,
+        destPath: tmpFile,
+        workspaceOwnerId: ownerCtx.workspaceOwnerId,
+        projectId: ownerCtx.projectId,
+        panelId,
+        maxBytes: MAX_DELIVERY_IMAGE_OR_VOICE_BYTES,
+        timeoutMs: 60_000,
+      })
+      if (totalBytes > MAX_DELIVERY_ARCHIVE_BYTES) {
+        throw new Error('export archive exceeds maximum allowed size')
+      }
+      const description = readString(panel, 'description') || `shot_${index + 1}`
+      entries.push({
+        name: `images/${String(entries.length + 1).padStart(3, '0')}_${safeZipEntrySegment(description)}.${ext}`,
+        filePath: tmpFile,
+      })
+    }
+
+    if (entries.length === 0) {
+      throw new Error('no storyboard images available for export')
+    }
+
     entries.push({
-      name: `images/${String(entries.length + 1).padStart(3, '0')}_${safeZipEntrySegment(description)}.${ext}`,
-      buffer: media.buffer,
+      name: 'manifest.json',
+      buffer: Buffer.from(JSON.stringify(output.manifest, null, 2)),
     })
+    return await zipEntries(entries, 0)
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => undefined)
   }
-
-  if (entries.length === 0) {
-    throw new Error('no storyboard images available for export')
-  }
-
-  entries.push({
-    name: 'manifest.json',
-    buffer: Buffer.from(JSON.stringify(output.manifest, null, 2)),
-  })
-  return zipEntries(entries)
 }
 
-async function buildVoicePackageZip(output: ExportDeliveryOutput) {
+async function buildVoicePackageZip(output: ExportDeliveryOutput, ownerCtx: ExportMediaOwnerContext) {
   const voiceLines = getArrayField(output.manifest, 'voiceLines')
-  const entries: Array<{ name: string; buffer: Buffer }> = []
+  const workDir = await mkdtemp(path.join(tmpdir(), 'nori-export-voices-'))
+  try {
+    const entries: Array<{ name: string; buffer?: Buffer; filePath?: string }> = []
+    let totalBytes = 0
 
-  for (const [index, line] of voiceLines.entries()) {
-    const audioUrl = readString(line, 'audioUrl')
-    if (!audioUrl) continue
-    const media = await readMediaBuffer(audioUrl)
-    const speaker = readString(line, 'speaker') || `speaker_${index + 1}`
-    const content = readString(line, 'content') || `line_${index + 1}`
-    const ext = extensionFromSource(media.storageKey || audioUrl, 'mp3', ['mp3', 'wav', 'm4a', 'aac', 'ogg'])
+    for (const [index, line] of voiceLines.entries()) {
+      const audioUrl = readString(line, 'audioUrl')
+      if (!audioUrl) continue
+      const storageKey = await resolveStorageKeyFromMediaValue(audioUrl)
+      const ext = extensionFromSource(storageKey || audioUrl, 'mp3', ['mp3', 'wav', 'm4a', 'aac', 'ogg'])
+      const tmpFile = path.join(workDir, `voice_${String(entries.length + 1).padStart(4, '0')}.${ext}`)
+      totalBytes += await downloadOwnedExportMediaToFile({
+        rawUrl: audioUrl,
+        destPath: tmpFile,
+        workspaceOwnerId: ownerCtx.workspaceOwnerId,
+        projectId: ownerCtx.projectId,
+        maxBytes: MAX_DELIVERY_IMAGE_OR_VOICE_BYTES,
+        timeoutMs: 60_000,
+      })
+      if (totalBytes > MAX_DELIVERY_ARCHIVE_BYTES) {
+        throw new Error('export archive exceeds maximum allowed size')
+      }
+      const speaker = readString(line, 'speaker') || `speaker_${index + 1}`
+      const content = readString(line, 'content') || `line_${index + 1}`
+      entries.push({
+        name: `voices/${String(entries.length + 1).padStart(3, '0')}_${safeZipEntrySegment(speaker)}_${safeZipEntrySegment(content)}.${ext}`,
+        filePath: tmpFile,
+      })
+    }
+
+    if (entries.length === 0) {
+      throw new Error('no generated voice lines available for export')
+    }
+
     entries.push({
-      name: `voices/${String(entries.length + 1).padStart(3, '0')}_${safeZipEntrySegment(speaker)}_${safeZipEntrySegment(content)}.${ext}`,
-      buffer: media.buffer,
+      name: 'manifest.json',
+      buffer: Buffer.from(JSON.stringify(output.manifest, null, 2)),
     })
+    return await zipEntries(entries, 0)
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => undefined)
   }
-
-  if (entries.length === 0) {
-    throw new Error('no generated voice lines available for export')
-  }
-
-  entries.push({
-    name: 'manifest.json',
-    buffer: Buffer.from(JSON.stringify(output.manifest, null, 2)),
-  })
-  return zipEntries(entries)
 }
 
 function buildDraftMediaReferences(output: ExportDeliveryOutput) {
@@ -360,27 +419,27 @@ export function buildJianyingDraftPackageEntries(output: ExportDeliveryOutput) {
 }
 
 async function buildJianyingDraftPackageZip(output: ExportDeliveryOutput) {
-  return zipEntries(buildJianyingDraftPackageEntries(output))
+  return zipEntries(buildJianyingDraftPackageEntries(output), 6)
 }
 
-async function buildArtifactBuffer(output: ExportDeliveryOutput) {
+async function buildArtifactBuffer(output: ExportDeliveryOutput, ownerCtx: ExportMediaOwnerContext) {
   if (output.cardId === 'final-video') {
     return {
-      buffer: await buildFinalVideoZip(output),
+      buffer: await buildFinalVideoZip(output, ownerCtx),
       ext: 'zip',
       contentType: 'application/zip',
     }
   }
   if (output.cardId === 'asset-package') {
     return {
-      buffer: await buildAssetPackageZip(output),
+      buffer: await buildAssetPackageZip(output, ownerCtx),
       ext: 'zip',
       contentType: 'application/zip',
     }
   }
   if (output.cardId === 'voice-package') {
     return {
-      buffer: await buildVoicePackageZip(output),
+      buffer: await buildVoicePackageZip(output, ownerCtx),
       ext: 'zip',
       contentType: 'application/zip',
     }
@@ -609,7 +668,10 @@ export async function buildAndUploadExportDeliveryArtifact(params: {
   taskId?: string | null
 }): Promise<ExportDeliveryArtifact> {
   const output = await buildExportDeliveryOutput(params)
-  const artifact = await buildArtifactBuffer(output)
+  const artifact = await buildArtifactBuffer(output, {
+    workspaceOwnerId: params.userId,
+    projectId: params.projectId,
+  })
   const fallbackId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   const outputStorageKey = await uploadObject(
     artifact.buffer,

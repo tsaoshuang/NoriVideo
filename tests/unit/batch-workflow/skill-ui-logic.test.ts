@@ -1,14 +1,24 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildSelectableSkillTracks,
   buildSkillMetaPatch,
   buildSkillPublishPatch,
+  canDeleteWorkflowSkill,
   diffModelPreferences,
   flattenDryRunParams,
+  getDeleteSkillActionLabel,
   isSkillSummaryOnly,
+  isSyncedPlatformCustomSkill,
+  normalizeSkillStageFilterAfterCreate,
+  pruneDeletedSkillIdsFromCache,
   sortQcViolations,
   validateRealTrialRequest,
 } from '@/components/batch-workflow/stages/_helpers'
-import type { WorkflowQcReport } from '@/lib/batch-workflow/types'
+import {
+  WORKFLOW_TRACKS,
+  WORKFLOW_TRACK_LABELS,
+  type WorkflowQcReport,
+} from '@/lib/batch-workflow/types'
 
 describe('Skill Library/Dock pure logic', () => {
   describe('isSkillSummaryOnly', () => {
@@ -178,6 +188,45 @@ describe('Skill Library/Dock pure logic', () => {
       expect(sortQcViolations(null)).toEqual([])
       expect(sortQcViolations(undefined)).toEqual([])
       expect(sortQcViolations({ ...qc, violations: undefined as unknown as [] })).toEqual([])
+    })
+  })
+
+  describe('Skill CRUD UI permission & cache helpers', () => {
+    it('protects static built-ins while allowing delete on workspace custom and caoshuang synced platform custom skills', () => {
+      const staticBuiltin = { isBuiltin: true, slug: 'rw-commerce-twist-hook', stage: 'script_rewrite' as const, version: 1 }
+      const syncedCustom = { isBuiltin: true, slug: 'sb-gemini-wan3-continuity', stage: 'storyboard' as const, version: 1 }
+      const workspaceCustom = { isBuiltin: false, slug: 'my-custom-s2', stage: 'script_rewrite' as const, version: 2 }
+
+      expect(isSyncedPlatformCustomSkill(staticBuiltin)).toBe(false)
+      expect(isSyncedPlatformCustomSkill(syncedCustom)).toBe(true)
+      expect(isSyncedPlatformCustomSkill(workspaceCustom)).toBe(false)
+
+      expect(canDeleteWorkflowSkill(staticBuiltin, false)).toBe(false)
+      expect(canDeleteWorkflowSkill(staticBuiltin, true)).toBe(false)
+      expect(canDeleteWorkflowSkill(syncedCustom, false)).toBe(false)
+      expect(canDeleteWorkflowSkill(syncedCustom, true)).toBe(true)
+      expect(canDeleteWorkflowSkill(workspaceCustom, false)).toBe(true)
+      expect(canDeleteWorkflowSkill(workspaceCustom, true)).toBe(true)
+
+      expect(getDeleteSkillActionLabel(syncedCustom)).toBe('删除平台副本')
+      expect(getDeleteSkillActionLabel(workspaceCustom)).toBe('删除 v2')
+      expect(getDeleteSkillActionLabel({ isBuiltin: false, version: 1 })).toBe('删除')
+    })
+
+    it('prunes only deleted skill ids from cache while preserving surviving versions', () => {
+      const cache = { 'sk-1': { id: 'sk-1' }, 'sk-2': { id: 'sk-2' } }
+      expect(pruneDeletedSkillIdsFromCache(cache, ['sk-1'])).toEqual({ 'sk-2': { id: 'sk-2' } })
+      expect(pruneDeletedSkillIdsFromCache(cache, [])).toEqual(cache)
+    })
+
+    it('deduplicates tracks sharing identical display labels and resets stage filter only when needed', () => {
+      const options = buildSelectableSkillTracks(WORKFLOW_TRACKS, WORKFLOW_TRACK_LABELS)
+      expect(options).toEqual([{ value: 'short_drama_commerce', label: '短剧带货' }])
+      expect(buildSelectableSkillTracks(WORKFLOW_TRACKS, WORKFLOW_TRACK_LABELS, 'drama_remake')).toEqual([
+        { value: 'drama_remake', label: '短剧带货' },
+      ])
+      expect(normalizeSkillStageFilterAfterCreate('storyboard', 'script_analysis')).toBe('all')
+      expect(normalizeSkillStageFilterAfterCreate('storyboard', 'storyboard')).toBe('storyboard')
     })
   })
 })

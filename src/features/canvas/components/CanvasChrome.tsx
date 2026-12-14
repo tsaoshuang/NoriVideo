@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react'
 import { Link } from '@/i18n/navigation'
+import { NoriBrandMark } from '@/components/brand/NoriBrandMark'
 import { AppIcon, type AppIconName } from '@/components/ui/icons'
 import { useFosCanvasShell } from '@/components/frameos/FosCanvasShellContext'
 import type { Canvas, CanvasProjectOption, CanvasStoryNavigation } from '../types'
@@ -10,7 +11,21 @@ import { chapterHref } from '@/lib/interactive/routes'
 import { ViewportPopover } from '@/components/ui/viewport-popover'
 import { useNoriTheme } from '@/lib/theme/useNoriTheme'
 
-const THEME_LABELS = { dark: '深色', light: '日间', system: '跟随系统' } as const
+const CANVAS_THEMES = [
+  { value: 'light', label: '日间' },
+  { value: 'dark', label: '深色' },
+  { value: 'system', label: '跟随系统' },
+] as const
+
+const THEME_ICONS: Record<typeof CANVAS_THEMES[number]['value'], AppIconName> = {
+  light: 'sun',
+  dark: 'moon',
+  system: 'monitor',
+}
+
+function CanvasThemeIcon({ theme }: { theme: typeof CANVAS_THEMES[number]['value'] }) {
+  return <AppIcon name={THEME_ICONS[theme]} strokeWidth={1.7} aria-hidden="true" />
+}
 
 export type CanvasSaveState = 'idle' | 'pending' | 'saving' | 'saved' | 'conflict' | 'error' | 'offline' | 'recovery'
 
@@ -182,6 +197,7 @@ export const CanvasChrome = React.memo(function CanvasChrome({
           title={story ? '返回影游总览' : activeWorkId ? `返回项目：${activeWorkName}` : '返回我的项目'}
           data-testid="canvas-parent-back"
         ><AppIcon name="chevronLeft" /></Link>
+        {!story ? <span className="canvas-workspace-brand"><NoriBrandMark size={23} alt="" /><b>LanmiaoTV</b></span> : null}
         {canvasShell.enabled && !canvasShell.sidebarCollapsed ? (
             <button
               type="button"
@@ -202,7 +218,7 @@ export const CanvasChrome = React.memo(function CanvasChrome({
             <i>/</i>
             <button ref={projectPickerRef} type="button" className="nori-canvas-project-picker" data-testid="canvas-chapter-picker" title="切换章节" onClick={() => toggleMenu('project')}><span>{currentChapterLabel}</span><AppIcon name="chevronDown" /></button>
             {menu === 'project' ? (
-              <ViewportPopover anchorRef={projectPickerRef} onClose={() => setMenu(null)} width={360} maxHeight={480} className="nori-canvas-dropdown nori-canvas-project-dropdown" data-canvas-navigation-menu>
+              <ViewportPopover anchorRef={projectPickerRef} onClose={() => setMenu(null)} width={360} maxHeight={480} className="nori-canvas-dropdown nori-canvas-project-dropdown fos-viewport-theme" data-canvas-navigation-menu>
                 <div className="nori-canvas-dropdown-title">{story.workName} · 选择章节</div>
                 <div className="nori-canvas-dropdown-scroll">
                   {story.chapters.map((chapter) => (
@@ -236,29 +252,16 @@ export const CanvasChrome = React.memo(function CanvasChrome({
             {batchWorkflowHref ? (
               <Link
                 href={toNavigationLinkHref(batchWorkflowHref)}
-                className="nori-canvas-work-link"
+                className="nori-canvas-work-link nori-canvas-return-workflow"
                 title="返回视频工作流"
                 data-testid="canvas-return-batch-workflow"
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  marginLeft: 6,
-                  padding: '2px 8px',
-                  borderRadius: 999,
-                  fontSize: 11.5,
-                  fontWeight: 600,
-                  border: '1px solid rgba(167, 139, 250, 0.4)',
-                  background: 'rgba(108, 92, 255, 0.16)',
-                  color: 'var(--fos-primary-text)',
-                }}
               >
                 <AppIcon name="sparkles" className="h-3 w-3" />
                 <span>返回工作流</span>
               </Link>
             ) : null}
             {menu === 'work' && hasGlobalHierarchy ? (
-              <ViewportPopover anchorRef={workPickerRef} onClose={() => setMenu(null)} width={360} maxHeight={480} className="nori-canvas-dropdown nori-canvas-project-dropdown nori-canvas-work-dropdown" data-canvas-navigation-menu>
+              <ViewportPopover anchorRef={workPickerRef} onClose={() => setMenu(null)} width={360} maxHeight={480} className="nori-canvas-dropdown nori-canvas-project-dropdown nori-canvas-work-dropdown fos-viewport-theme" data-canvas-navigation-menu>
                 <div className="nori-canvas-dropdown-title">选择项目</div>
                 <label className="nori-canvas-dropdown-search"><AppIcon name="search" /><input value={keyword} onChange={(event) => setKeyword(event.target.value)} placeholder="搜索项目" autoFocus /></label>
                 <div className="nori-canvas-dropdown-scroll">
@@ -279,7 +282,7 @@ export const CanvasChrome = React.memo(function CanvasChrome({
               </ViewportPopover>
             ) : null}
             {menu === 'project' ? (
-              <ViewportPopover anchorRef={projectPickerRef} onClose={() => setMenu(null)} width={360} maxHeight={480} className="nori-canvas-dropdown nori-canvas-project-dropdown" data-canvas-navigation-menu>
+              <ViewportPopover anchorRef={projectPickerRef} onClose={() => setMenu(null)} width={360} maxHeight={480} className="nori-canvas-dropdown nori-canvas-project-dropdown fos-viewport-theme" data-canvas-navigation-menu>
                 <div className="nori-canvas-dropdown-title">{visibleProjects?.length ? `${hasGlobalHierarchy ? `${activeProject?.workName || '项目'} · ` : ''}选择作品` : '当前作品'}</div>
                 {visibleProjects?.length && onSelectProject ? (
                   <>
@@ -324,7 +327,7 @@ export const CanvasChrome = React.memo(function CanvasChrome({
           onClick={() => toggleMenu('canvas')}
         ><AppIcon name="menu" /></button>
         {menu === 'canvas' ? (
-          <ViewportPopover anchorRef={canvasPickerRef} onClose={() => setMenu(null)} width={360} maxHeight={480} className="nori-canvas-dropdown nori-canvas-list-dropdown" data-canvas-navigation-menu>
+          <ViewportPopover anchorRef={canvasPickerRef} onClose={() => setMenu(null)} width={360} maxHeight={480} className="nori-canvas-dropdown nori-canvas-list-dropdown fos-viewport-theme" data-canvas-navigation-menu>
             <div className="nori-canvas-dropdown-title">{activeCanvas.title}</div>
             <div className="nori-canvas-dropdown-scroll">
               {canvases.map((canvas) => (
@@ -343,13 +346,18 @@ export const CanvasChrome = React.memo(function CanvasChrome({
               </div>
             )}
             <div className="nori-canvas-dropdown-utilities">
-              <button type="button" data-testid="canvas-theme-cycle" title="切换深色、日间或跟随系统" aria-label={`外观：${THEME_LABELS[preference]}`} onClick={() => setPreference(preference === 'dark' ? 'light' : preference === 'light' ? 'system' : 'dark')}><AppIcon name="settingsHex" /><span>外观</span><small>{THEME_LABELS[preference]}</small></button>
               <button type="button" className="nori-canvas-project-assets-button" title={readOnly ? '当前账号只有查看权限' : '打开作品资产'} disabled={readOnly} onClick={() => { onOpenProjectAssets(); setMenu(null) }}><AppIcon name="folderOpen" /><span>作品资产</span></button>
               <button type="button" className="nori-canvas-sync-button" title={canSyncProduction ? '同步作品剧本、分镜、图片和视频到当前画布' : '当前账号只有查看权限'} disabled={!canSyncProduction || syncingProduction} onClick={() => { onSyncProduction(); setMenu(null) }}>
                 <AppIcon name="refresh" className={syncingProduction ? 'animate-spin' : ''} /><span>{syncingProduction ? '同步中' : '同步作品'}</span>
               </button>
               <button type="button" className="nori-canvas-history-button" title="历史版本" onClick={() => { onOpenRevisions(); setMenu(null) }}><AppIcon name="history" /><span>历史</span></button>
               {readOnly ? <span className="nori-canvas-readonly-state" title="当前账号只有查看权限"><AppIcon name="lock" /><span>只读</span></span> : <SaveStatus state={saveState} onRetry={onRetrySave} />}
+            </div>
+            <div className="nori-canvas-theme-setting">
+              <span>外观</span>
+              <div className="nori-canvas-theme-switch" role="group" aria-label="画布外观">
+                {CANVAS_THEMES.map(({ value, label }) => <button type="button" key={value} title={label} aria-label={label} aria-pressed={preference === value} onClick={(event) => setPreference(value, event)}><CanvasThemeIcon theme={value} /></button>)}
+              </div>
             </div>
           </ViewportPopover>
         ) : null}

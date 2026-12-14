@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppIcon } from '@/components/ui/icons'
 import { apiFetch } from '@/lib/api-fetch'
 import { readApiErrorMessage } from '@/lib/api/read-error-message'
@@ -8,13 +8,32 @@ import { notifyProjectChanged } from '@/lib/projects/change-client'
 import { ViewportDialogLayer } from './ViewportDialogLayer'
 import { ProjectDownloadDirectory } from './ProjectDownloadDirectory'
 import { DEFAULT_VIDEO_EXPORT_TEMPLATE, validateVideoExportTemplate } from '@/lib/novel-promotion/video-export-name'
+import {
+  WORKFLOW_VIDEO_RATIO_LABELS,
+  normalizeVideoAspectRatioForOptions,
+  normalizeVideoResolutionForOptions,
+  readModelStringOptions,
+} from '@/components/batch-workflow/model-config-normalize'
+import { resolveVideoModelMeta } from '@/components/batch-workflow/workflow-client-utils'
+
+const PROJECT_VIDEO_RATIOS = ['9:16', '16:9'] as const
+const PROJECT_VIDEO_RESOLUTIONS = ['480p', '720p', '1080p', '4K'] as const
 
 type ModelField = 'analysisModel' | 'characterModel' | 'locationModel' | 'editModel' | 'videoModel'
-type ModelOption = { value: string; label: string }
+type ModelOption = {
+  value: string
+  label: string
+  capabilities?: {
+    video?: Record<string, unknown> | null
+    [key: string]: unknown
+  } | null
+  options?: Record<string, unknown> | null
+  supportsAdaptiveAspectRatio?: boolean
+}
 type ProjectStyle = 'live-action' | 'anime-3d' | 'anime-2.5d' | 'anime-2d' | 'anime'
 type TargetAudience = 'zh-platform' | 'global-platform'
-type VideoRatio = '9:16' | '16:9'
-type VideoResolution = '480p' | '720p' | '1080p' | '4K'
+type VideoRatio = (typeof PROJECT_VIDEO_RATIOS)[number]
+type VideoResolution = (typeof PROJECT_VIDEO_RESOLUTIONS)[number]
 type EpisodeDurationMode = 'per-episode' | 'per-1000-chars'
 
 function modelOptionLabel(model: ModelOption) {
@@ -67,22 +86,36 @@ const AUDIENCE_OPTIONS: Array<{ value: TargetAudience; label: string }> = [
   { value: 'zh-platform', label: '中文平台' },
 ]
 
-const RATIO_OPTIONS: Array<{ value: VideoRatio; label: string }> = [
-  { value: '9:16', label: '竖版 9:16' },
-  { value: '16:9', label: '横版 16:9' },
-]
-
-const RESOLUTION_OPTIONS: Array<{ value: VideoResolution; label: string }> = [
-  { value: '480p', label: '480p' },
-  { value: '720p', label: '720p' },
-  { value: '1080p', label: '1080p' },
-  { value: '4K', label: '4K' },
-]
-
 const DURATION_MODE_OPTIONS: Array<{ value: EpisodeDurationMode; label: string }> = [
   { value: 'per-episode', label: '每集' },
   { value: 'per-1000-chars', label: '每千字' },
 ]
+
+function resolveProjectVideoOptionLists(videoModel: ModelOption | null | undefined) {
+  const caps = resolveVideoModelMeta(videoModel)
+  const rawOptions = videoModel?.options ?? videoModel?.capabilities?.video ?? null
+  const hasExplicitResolutions = Boolean(
+    videoModel && readModelStringOptions(rawOptions, ['resolutionOptions', 'resolution', 'resolutions']).length > 0,
+  )
+  const filteredRatios = PROJECT_VIDEO_RATIOS.filter((ratio) => caps.aspectRatioOptions.includes(ratio))
+  const supportedRatios: readonly VideoRatio[] = filteredRatios.length > 0 ? filteredRatios : PROJECT_VIDEO_RATIOS
+  const filteredResolutions = hasExplicitResolutions
+    ? PROJECT_VIDEO_RESOLUTIONS.filter((res) => caps.resolutionOptions.some((opt) => opt.toLowerCase() === res.toLowerCase()))
+    : [...PROJECT_VIDEO_RESOLUTIONS]
+  const supportedResolutions: readonly VideoResolution[] = filteredResolutions.length > 0
+    ? filteredResolutions
+    : PROJECT_VIDEO_RESOLUTIONS
+  return {
+    caps,
+    supportedRatios,
+    supportedResolutions,
+    ratioOptions: supportedRatios.map((ratio) => ({
+      value: ratio,
+      label: ratio === '9:16' ? '竖版 9:16' : ratio === '16:9' ? '横版 16:9' : (WORKFLOW_VIDEO_RATIO_LABELS[ratio] || ratio),
+    })),
+    resolutionOptions: supportedResolutions.map((res) => ({ value: res, label: res })),
+  }
+}
 
 const DEFAULT_SETTINGS: ProjectSettings = {
   projectStyle: 'live-action',
@@ -180,25 +213,30 @@ export function FosProjectModelConfigDialog({
       const nextDetails = { name: detailsPayload.project?.name || '', description: detailsPayload.project?.description || '' }
       originalDetails.current = nextDetails
       setDetails(nextDetails)
+      const nextVideoModels = Array.isArray(modelPayload.video) ? modelPayload.video : []
       setModels({
         text: Array.isArray(modelPayload.text) ? modelPayload.text : [],
         image: Array.isArray(modelPayload.image) ? modelPayload.image : [],
-        video: Array.isArray(modelPayload.video) ? modelPayload.video : [],
+        video: nextVideoModels,
       })
       const incoming = projectPayload.modelConfig || {}
+      const nextVideoModelKey = incoming.videoModel || null
       setConfig({
         analysisModel: incoming.analysisModel || null,
         characterModel: incoming.characterModel || null,
         locationModel: incoming.locationModel || null,
         editModel: incoming.editModel || null,
-        videoModel: incoming.videoModel || null,
+        videoModel: nextVideoModelKey,
       })
+      const loadedVideoModel = nextVideoModels.find((m) => m.value === nextVideoModelKey)
+        ?? (nextVideoModelKey ? { value: nextVideoModelKey, label: nextVideoModelKey } : null)
+      const { supportedRatios, supportedResolutions } = resolveProjectVideoOptionLists(loadedVideoModel)
       const duration = Number(projectPayload.episodeDurationValue)
       setSettings({
         projectStyle: normalizeEnumValue(projectPayload.projectStyle, STYLE_OPTIONS.map((option) => option.value), 'live-action'),
         targetAudience: normalizeEnumValue(projectPayload.targetAudience, AUDIENCE_OPTIONS.map((option) => option.value), 'global-platform'),
-        videoRatio: normalizeEnumValue(projectPayload.videoRatio, RATIO_OPTIONS.map((option) => option.value), '9:16'),
-        videoResolution: normalizeEnumValue(projectPayload.videoResolution, RESOLUTION_OPTIONS.map((option) => option.value), '480p'),
+        videoRatio: normalizeVideoAspectRatioForOptions(projectPayload.videoRatio, supportedRatios, supportedRatios[0]) as VideoRatio,
+        videoResolution: normalizeVideoResolutionForOptions(projectPayload.videoResolution, supportedResolutions, supportedResolutions[0]) as VideoResolution,
         episodeDurationMode: normalizeEnumValue(projectPayload.episodeDurationMode, DURATION_MODE_OPTIONS.map((option) => option.value), 'per-episode'),
         episodeDurationValue: Number.isFinite(duration) && duration > 0 ? Math.floor(duration) : '',
         artStylePrompt: typeof projectPayload.artStylePrompt === 'string' ? projectPayload.artStylePrompt : '',
@@ -229,6 +267,16 @@ export function FosProjectModelConfigDialog({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [onClose, open, saving])
 
+  const activeVideoModel = useMemo(
+    () => models.video.find((m) => m.value === config.videoModel)
+      ?? (config.videoModel ? { value: config.videoModel, label: config.videoModel } : null),
+    [config.videoModel, models.video],
+  )
+  const videoOptionLists = useMemo(
+    () => resolveProjectVideoOptionLists(activeVideoModel),
+    [activeVideoModel],
+  )
+
   const save = async () => {
     if (!loaded || saving) return
     setSaving(true)
@@ -243,12 +291,24 @@ export function FosProjectModelConfigDialog({
       if (!Number.isInteger(duration) || duration < bounds.minimum || duration > bounds.maximum) {
         throw new Error(`单集时长必须是 ${bounds.minimum}-${bounds.maximum} 之间的整数`)
       }
+      const safeVideoRatio = normalizeVideoAspectRatioForOptions(
+        settings.videoRatio,
+        videoOptionLists.supportedRatios,
+        videoOptionLists.supportedRatios[0],
+      ) as VideoRatio
+      const safeVideoResolution = normalizeVideoResolutionForOptions(
+        settings.videoResolution,
+        videoOptionLists.supportedResolutions,
+        videoOptionLists.supportedResolutions[0],
+      ) as VideoResolution
       const response = await apiFetch(`/api/novel-promotion/${encodeURIComponent(projectId)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...config,
           ...settings,
+          videoRatio: safeVideoRatio,
+          videoResolution: safeVideoResolution,
           episodeDurationValue: duration,
           targetEpisodeDurationSeconds: duration,
           artStylePrompt: settings.artStylePrompt.trim(),
@@ -313,13 +373,13 @@ export function FosProjectModelConfigDialog({
                 <ProjectSettingsSelect
                   label="视频比例"
                   value={settings.videoRatio}
-                  options={RATIO_OPTIONS}
+                  options={videoOptionLists.ratioOptions}
                   onChange={(value) => setSettings((current) => ({ ...current, videoRatio: value }))}
                 />
                 <ProjectSettingsSelect
                   label="视频分辨率"
                   value={settings.videoResolution}
-                  options={RESOLUTION_OPTIONS}
+                  options={videoOptionLists.resolutionOptions}
                   onChange={(value) => setSettings((current) => ({ ...current, videoResolution: value }))}
                 />
                 <ProjectSettingsSelect
@@ -376,10 +436,42 @@ export function FosProjectModelConfigDialog({
                 <label key={definition.field} className="rounded-xl border border-[var(--fos-border-mid)] bg-[var(--fos-bg-3)] p-4 transition-colors focus-within:border-[var(--fos-primary-border)]">
                   <span className="block text-[13px] font-bold text-white">{definition.label}</span>
                   <span className="mt-1 block text-[12px] leading-5 text-[var(--fos-text-3)]">{definition.description}</span>
-                  <select className="fos-input mt-3 w-full text-[13px]" disabled={models[definition.type].length === 0} value={config[definition.field] || ''} onChange={(event) => setConfig((current) => ({ ...current, [definition.field]: event.target.value || null }))}>
+                  <select
+                    aria-label={definition.label}
+                    className="fos-input mt-3 w-full text-[13px]"
+                    disabled={models[definition.type].length === 0}
+                    value={config[definition.field] || ''}
+                    onChange={(event) => {
+                      const nextValue = event.target.value || null
+                      setConfig((current) => ({ ...current, [definition.field]: nextValue }))
+                      if (definition.field === 'videoModel') {
+                        const nextModel = models.video.find((m) => m.value === nextValue)
+                          ?? (nextValue ? { value: nextValue, label: nextValue } : null)
+                        const nextLists = resolveProjectVideoOptionLists(nextModel)
+                        setSettings((current) => ({
+                          ...current,
+                          videoRatio: normalizeVideoAspectRatioForOptions(
+                            current.videoRatio,
+                            nextLists.supportedRatios,
+                            nextLists.supportedRatios[0],
+                          ) as VideoRatio,
+                          videoResolution: normalizeVideoResolutionForOptions(
+                            current.videoResolution,
+                            nextLists.supportedResolutions,
+                            nextLists.supportedResolutions[0],
+                          ) as VideoResolution,
+                        }))
+                      }
+                    }}
+                  >
                     <option value="">{models[definition.type].length ? '请选择模型' : '平台尚未接入此类模型'}</option>
                     {models[definition.type].map((model) => <option key={model.value} value={model.value}>{modelOptionLabel(model)}</option>)}
                   </select>
+                  {definition.field === 'videoModel' && activeVideoModel ? (
+                    <span className="mt-2 block text-[11px] text-[var(--fos-text-3)]">
+                      {`分辨率 ${videoOptionLists.supportedResolutions.join('/')} · 时长 ${videoOptionLists.caps.minDurationSec}–${videoOptionLists.caps.maxDurationSec}s${videoOptionLists.caps.supportGenerateAudio ? ' · 支持声音' : ''}${videoOptionLists.caps.supportsFirstLastFrame ? ' · 支持首尾帧' : ''}`}
+                    </span>
+                  ) : null}
                 </label>
               ))}
             </div>

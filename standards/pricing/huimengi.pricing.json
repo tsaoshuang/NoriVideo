@@ -6,7 +6,7 @@
     "pricing": {
       "mode": "capability",
       "tiers": [
-        { "when": { "resolution": "1K" }, "amount": 0.3 },
+        { "when": { "resolution": "1k" }, "amount": 0.3 },
         { "when": { "resolution": "2k" }, "amount": 0.6 }
       ]
     }

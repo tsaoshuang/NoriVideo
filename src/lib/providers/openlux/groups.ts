@@ -14,9 +14,9 @@ export const OPENLUX_TEXT_KEY_GROUPS: readonly OpenLuxKeyGroupSpec[] = [
   {
     id: 'aistudio-gemini-3',
     label: 'Aistudio-Gemini-3 分组 Key',
-    description: '用于 Gemini 3.8 Flash（留空则沿用 OpenLux 主 Key）',
+    description: '用于 Gemini 3.6 Flash / Gemini 3 Flash Preview / Gemini 3.1 Flash Lite / Gemini 3.7 Flash（留空则沿用 OpenLux 主 Key）',
     envKey: 'OPENLUX_GEMINI_API_KEY',
-    models: ['gemini-3.8-flash'],
+    models: ['gemini-3.6-flash', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite', 'gemini-3.7-flash'],
   },
   {
     id: 'self-deployed',

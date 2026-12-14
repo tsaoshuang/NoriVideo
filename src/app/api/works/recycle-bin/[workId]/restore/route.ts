@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
-import { getWorkspaceActor } from '@/lib/collaboration/access'
+import { getWorkspaceActor, workParticipantWhere } from '@/lib/collaboration/access'
 import { canAccessWork } from '@/lib/permissions/resolve'
 import { prisma } from '@/lib/prisma'
 import { projectRestoreDeadline } from '@/lib/projects/recycle-bin'
@@ -15,7 +15,13 @@ export const POST = apiHandler(async (
   if (isErrorResponse(authResult)) return authResult
   const actor = getWorkspaceActor(authResult.session)
   const work = await prisma.work.findFirst({
-    where: { id: workId, workspaceOwnerId: actor.workspaceOwnerId, deletedAt: { not: null } },
+    where: {
+      id: workId,
+      workspaceOwnerId: actor.workspaceOwnerId,
+      deletedAt: { not: null },
+      ...(actor.storyCanvasRestricted ? { productLine: { not: 'story' } } : {}),
+      ...(actor.isManagement ? {} : workParticipantWhere(actor.actorId)),
+    },
     select: {
       id: true,
       name: true,

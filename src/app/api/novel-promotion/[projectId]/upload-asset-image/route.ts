@@ -9,6 +9,7 @@ import { apiHandler, ApiError } from '@/lib/api-errors'
 
 interface CharacterAppearanceRecord {
   id: string
+  characterId: string
   imageUrls: string | null
   selectedIndex: number | null
 }
@@ -19,6 +20,7 @@ interface LocationImageRecord {
 }
 
 interface LocationRecord {
+  id: string
   selectedImageId: string | null
   images?: LocationImageRecord[]
 }
@@ -58,21 +60,37 @@ export const POST = apiHandler(async (
 
   // 解析表单数据
   const formData = await request.formData()
-  const file = formData.get('file') as File
-  const type = formData.get('type') as string // 'character' | 'location'
-  const id = formData.get('id') as string // characterId 或 locationId
-  const appearanceId = formData.get('appearanceId') as string | null  // UUID
-  const imageIndex = formData.get('imageIndex') as string | null
-  const labelText = formData.get('labelText') as string // 文字标识符
+  const rawFile = formData.get('file')
+  const file = rawFile instanceof File ? rawFile : null
+  const type = typeof formData.get('type') === 'string' ? String(formData.get('type')).trim() : ''
+  const id = typeof formData.get('id') === 'string' ? String(formData.get('id')).trim() : ''
+  const appearanceId = typeof formData.get('appearanceId') === 'string' ? String(formData.get('appearanceId')).trim() : null
+  const imageIndexRaw = typeof formData.get('imageIndex') === 'string' ? String(formData.get('imageIndex')).trim() : null
+  const labelText = typeof formData.get('labelText') === 'string' ? String(formData.get('labelText')) : ''
 
-  if (!file || !type || !id || !labelText) {
+  const MAX_UPLOAD_IMAGE_BYTES = 20 * 1024 * 1024
+  const MAX_UPLOAD_IMAGE_INDEX = 99
+  const MAX_SHARP_INPUT_PIXELS = 40_000_000
+
+  if (!file || file.size <= 0 || file.size > MAX_UPLOAD_IMAGE_BYTES || !type || !id || !labelText) {
     throw new ApiError('INVALID_PARAMS')
+  }
+
+  let parsedImageIndex: number | null = null
+  if (imageIndexRaw !== null && imageIndexRaw !== '') {
+    if (!/^\d+$/.test(imageIndexRaw)) {
+      throw new ApiError('INVALID_PARAMS', { message: '图片索引必须为非负整数。' })
+    }
+    parsedImageIndex = Number.parseInt(imageIndexRaw, 10)
+    if (!Number.isInteger(parsedImageIndex) || parsedImageIndex < 0 || parsedImageIndex > MAX_UPLOAD_IMAGE_INDEX) {
+      throw new ApiError('INVALID_PARAMS', { message: `图片索引超出允许范围 (0-${MAX_UPLOAD_IMAGE_INDEX})。` })
+    }
   }
 
   let appearance: CharacterAppearanceRecord | null = null
   let location: LocationRecord | null = null
 
-  if (type === 'character' && appearanceId !== null) {
+  if (type === 'character' && appearanceId) {
     appearance = await db.characterAppearance.findFirst({
       where: {
         id: appearanceId,
@@ -104,14 +122,20 @@ export const POST = apiHandler(async (
     throw new ApiError('INVALID_PARAMS')
   }
 
-  // 读取文件
+  // 读取文件并限制输入像素防解压炸弹
   const arrayBuffer = await file.arrayBuffer()
   const buffer = Buffer.from(arrayBuffer)
 
   // 添加文字标识符
-  const meta = await sharp(buffer).metadata()
+  const meta = await sharp(buffer, { limitInputPixels: MAX_SHARP_INPUT_PIXELS }).metadata().catch(() => null)
+  if (!meta || !meta.format || !['jpeg', 'png', 'webp', 'gif'].includes(meta.format)) {
+    throw new ApiError('INVALID_PARAMS', { message: '仅支持 JPEG、PNG、WebP 或 GIF 图片。' })
+  }
   const w = meta.width || 2160
   const h = meta.height || 2160
+  if (w * h > MAX_SHARP_INPUT_PIXELS) {
+    throw new ApiError('INVALID_PARAMS', { message: '图片分辨率超出上限。' })
+  }
   const fontSize = Math.floor(h * 0.04)
   const pad = Math.floor(fontSize * 0.5)
   const barH = fontSize + pad * 2
@@ -120,7 +144,7 @@ export const POST = apiHandler(async (
   const svg = await createLabelSVG(w, barH, fontSize, pad, labelText)
 
   // 添加文字条到图片顶部
-  const processed = await sharp(buffer)
+  const processed = await sharp(buffer, { limitInputPixels: MAX_SHARP_INPUT_PIXELS })
     .extend({ top: barH, bottom: 0, left: 0, right: 0, background: { r: 0, g: 0, b: 0, alpha: 1 } })
     .composite([{ input: svg, top: 0, left: 0 }])
     .jpeg({ quality: 90, mozjpeg: true })
@@ -128,13 +152,13 @@ export const POST = apiHandler(async (
 
   // 生成唯一key并上传
   const keyPrefix = type === 'character'
-    ? `char-${id}-${appearanceId}-upload`
-    : `loc-${id}-upload`
+    ? `char-${appearance!.characterId}-${appearance!.id}-upload`
+    : `loc-${location!.id}-upload`
   const key = generateUniqueKey(keyPrefix, 'jpg')
   await uploadObject(processed, key)
 
   // 更新数据库
-  if (type === 'character' && appearanceId !== null) {
+  if (type === 'character' && appearanceId) {
     if (!appearance) {
       throw new ApiError('NOT_FOUND')
     }
@@ -142,7 +166,7 @@ export const POST = apiHandler(async (
     const imageUrls = decodeImageUrlsFromDb(appearance.imageUrls, 'characterAppearance.imageUrls')
 
     // 如果指定了imageIndex，替换对应位置的图片
-    const targetIndex = imageIndex !== null ? parseInt(imageIndex) : imageUrls.length
+    const targetIndex = parsedImageIndex !== null ? parsedImageIndex : Math.min(imageUrls.length, MAX_UPLOAD_IMAGE_INDEX)
 
     // 确保数组足够大
     while (imageUrls.length <= targetIndex) {
@@ -184,8 +208,8 @@ export const POST = apiHandler(async (
       throw new ApiError('NOT_FOUND')
     }
     // 如果指定了imageIndex，更新对应的图片记录
-    if (imageIndex !== null) {
-      const targetImageIndex = parseInt(imageIndex)
+    if (parsedImageIndex !== null) {
+      const targetImageIndex = parsedImageIndex
       const existingImage = location.images?.find((img) => img.imageIndex === targetImageIndex)
 
       if (existingImage) {

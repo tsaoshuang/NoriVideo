@@ -142,5 +142,149 @@
         }
       }
     }
+  },
+  {
+    "modelType": "video",
+    "provider": "topenrouter",
+    "modelId": "wan3.0-video",
+    "capabilities": {
+      "video": {
+        "generationModeOptions": [
+          "normal",
+          "firstlastframe"
+        ],
+        "generateAudioOptions": [
+          true,
+          false
+        ],
+        "durationOptions": [
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "resolutionOptions": [
+          "480p",
+          "720p",
+          "1080p"
+        ],
+        "firstlastframe": true,
+        "supportGenerateAudio": true,
+        "inputSchema": {
+          "image": {
+            "min": 0,
+            "max": 10
+          },
+          "video": {
+            "min": 0,
+            "max": 5,
+            "maxTotalDurationSeconds": 15
+          },
+          "audio": {
+            "min": 0,
+            "max": 5,
+            "maxTotalDurationSeconds": 15
+          },
+          "requiredFields": []
+        }
+      }
+    }
+  },
+  {
+    "modelType": "video",
+    "provider": "topenrouter",
+    "modelId": "wan3.0-video-prime",
+    "capabilities": {
+      "video": {
+        "generationModeOptions": [
+          "normal",
+          "firstlastframe"
+        ],
+        "generateAudioOptions": [
+          true,
+          false
+        ],
+        "durationOptions": [
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "resolutionOptions": [
+          "480p",
+          "720p",
+          "1080p"
+        ],
+        "firstlastframe": true,
+        "supportGenerateAudio": true,
+        "inputSchema": {
+          "image": {
+            "min": 0,
+            "max": 10
+          },
+          "video": {
+            "min": 0,
+            "max": 5,
+            "maxTotalDurationSeconds": 15
+          },
+          "audio": {
+            "min": 0,
+            "max": 5,
+            "maxTotalDurationSeconds": 15
+          },
+          "requiredFields": []
+        }
+      }
+    }
   }
 ]

@@ -2,7 +2,6 @@ import { NextRequest, NextResponse } from 'next/server'
 import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError, getRequestId } from '@/lib/api-errors'
 import { withTextBilling } from '@/lib/billing'
-import { recordTextUsage } from '@/lib/billing/runtime-usage'
 import { recordServiceUsage } from '@/lib/platform-services/usage'
 import { sanitizePublicError } from '@/lib/errors/sanitize-public-error'
 import {
@@ -231,9 +230,13 @@ async function runUploadUnderstanding(input: UploadUnderstandingInput) {
   try {
     // The length sets how densely Ark samples the video, so it is wanted before the upload starts. A few seconds at most.
     const knownDuration = readUploadDuration(await probe.duration) ?? input.uploadDuration
-    let result
+    let billedResult: {
+      result: Awaited<ReturnType<typeof understandVideoWithArk>>
+      durationSeconds: number
+      fileHandle: string
+    }
     try {
-      result = await withTextBilling(
+      billedResult = await withTextBilling(
         input.userId,
         input.billingModel,
         MAX_UNDERSTANDING_INPUT_TOKENS,
@@ -250,7 +253,8 @@ async function runUploadUnderstanding(input: UploadUnderstandingInput) {
           },
         },
         async () => {
-          const generated = await understandVideoWithArk({
+          // BILL-001: understandVideoWithArk already records text usage via reportArkVideoTextUsage
+          const understandingResult = await understandVideoWithArk({
             apiKey: input.apiKey,
             file: input.file,
             mode: input.mode,
@@ -260,29 +264,36 @@ async function runUploadUnderstanding(input: UploadUnderstandingInput) {
             signal: input.signal,
             onProgress: input.onProgress,
           })
-          recordTextUsage({
-            model: input.billingModel,
-            inputTokens: generated.usage.inputTokens,
-            outputTokens: generated.usage.outputTokens,
+          // Validate structured analysis, resolved duration, and signed handle inside withTextBilling so any failure rolls back credits.
+          if (!understandingResult.analysis) {
+            throw new ApiError('EMPTY_RESPONSE', {
+              message: '视频理解未返回可用的结构化剧本，请重试或更换视频',
+            })
+          }
+          const resolvedDuration = knownDuration ?? readAnalyzedDuration(understandingResult.analysis)
+          if (!resolvedDuration) {
+            throw new ApiError('INVALID_PARAMS', {
+              message: '无法读取视频时长，请更换视频后重试',
+            })
+          }
+          const signedHandle = createVideoRepaintFileHandle({
+            userId: input.ownerId,
+            fileId: understandingResult.fileId,
+            durationSeconds: resolvedDuration,
+            episodeNumber: input.episodeNumber,
           })
-          return generated
+          return {
+            result: understandingResult,
+            durationSeconds: resolvedDuration,
+            fileHandle: signedHandle,
+          }
         },
       )
     } catch (error) {
       rethrowVideoUnderstandingError(error, input.apiKey)
     }
 
-    if (!result.analysis) {
-      throw new ApiError('EMPTY_RESPONSE', {
-        message: '视频理解未返回可用的结构化剧本，请重试或更换视频',
-      })
-    }
-    const durationSeconds = knownDuration ?? readAnalyzedDuration(result.analysis)
-    if (!durationSeconds) {
-      throw new ApiError('INVALID_PARAMS', {
-        message: '无法读取视频时长，请更换视频后重试',
-      })
-    }
+    const { result, durationSeconds, fileHandle } = billedResult
 
     await recordServiceUsage({
       provider: 'video-understanding',
@@ -294,18 +305,6 @@ async function runUploadUnderstanding(input: UploadUnderstandingInput) {
       outputTokens: result.usage.outputTokens,
       latencyMs: Date.now() - startedAt,
     })
-
-    let fileHandle: string
-    try {
-      fileHandle = createVideoRepaintFileHandle({
-        userId: input.ownerId,
-        fileId: result.fileId,
-        durationSeconds,
-        episodeNumber: input.episodeNumber,
-      })
-    } catch (error) {
-      rethrowVideoUnderstandingError(error, input.apiKey)
-    }
 
     const scan = await probe.cuts
     const warnings = [...result.validation.warnings]
@@ -372,7 +371,8 @@ async function runStoryboardUnderstanding(input: StoryboardUnderstandingInput) {
         },
       },
       async () => {
-        const generated = await understandSourceStoryboardWithArk({
+        // BILL-001: understandSourceStoryboardWithArk already records text usage via reportArkVideoTextUsage
+        return await understandSourceStoryboardWithArk({
           apiKey: input.apiKey,
           fileId: handle.fileId,
           sourceAnalysis: input.sourceAnalysis,
@@ -384,12 +384,6 @@ async function runStoryboardUnderstanding(input: StoryboardUnderstandingInput) {
           signal: input.signal,
           onProgress: input.onProgress,
         })
-        recordTextUsage({
-          model: input.billingModel,
-          inputTokens: generated.usage.inputTokens,
-          outputTokens: generated.usage.outputTokens,
-        })
-        return generated
       },
     )
   } catch (error) {

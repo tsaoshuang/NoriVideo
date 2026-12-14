@@ -58,7 +58,12 @@ describe('画布节点登记到资产库', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     prismaMock.canvasNode.findMany.mockResolvedValue([imageNode])
-    prismaMock.frameosMaterial.findFirst.mockResolvedValue({ id: 'material-existing' })
+    prismaMock.frameosMaterial.findFirst.mockResolvedValue({
+      id: 'material-existing',
+      storageKey: 'images/frameos-material-user/scene.jpg',
+      resultUrl: 'images/frameos-material-user/scene.jpg',
+      type: 'image',
+    })
     materialMock.registerFrameosMaterial.mockResolvedValue({ id: 'material-1', title: '主角定妆照' })
   })
 

@@ -620,4 +620,38 @@ describe('works service behavior', () => {
     expect(prismaMock.project.update).not.toHaveBeenCalled()
     expect(assignmentsMock.syncProjectAssignmentsForProject).not.toHaveBeenCalled()
   })
+
+  it('rejects moving a mixed batch of story and canvas projects into a story work', async () => {
+    accessMock.getWorkspaceActor.mockReturnValueOnce({
+      workspaceOwnerId: 'workspace-1',
+      actorId: 'workspace-1',
+      isManagement: true,
+      projectLeader: true,
+      accountPermissions: ['projectCreate', 'projectMove'],
+    })
+    prismaMock.project.findMany.mockResolvedValueOnce([
+      {
+        id: 'proj-story',
+        workId: 'work-story-src',
+        createdById: 'workspace-1',
+        work: { productLine: 'story', members: [] },
+        members: [],
+      },
+      {
+        id: 'proj-canvas',
+        workId: 'work-canvas-src',
+        createdById: 'workspace-1',
+        work: { productLine: 'canvas', members: [] },
+        members: [],
+      },
+    ])
+    prismaMock.work.findUnique.mockResolvedValueOnce({ productLine: 'story' })
+    const { moveProjects } = await import('@/lib/works/service')
+
+    await expect(moveProjects(session, {
+      workIds: ['proj-story', 'proj-canvas'],
+      targetProjectId: 'work-story-dst',
+    })).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(prismaMock.project.updateMany).not.toHaveBeenCalled()
+  })
 })

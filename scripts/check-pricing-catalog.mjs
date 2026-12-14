@@ -5,6 +5,7 @@ const CATALOG_DIR = path.resolve(process.cwd(), 'standards/pricing')
 const CAPABILITY_CATALOG_DIR = path.resolve(process.cwd(), 'standards/capabilities')
 const API_TYPES = new Set(['text', 'image', 'video', 'voice', 'voice-design', 'lip-sync'])
 const PRICING_MODES = new Set(['flat', 'capability'])
+const PRICING_UNITS = new Set(['second', 'request'])
 const TEXT_TOKEN_TYPES = new Set(['input', 'output'])
 
 function isRecord(value) {
@@ -237,6 +238,10 @@ function validatePricing(issues, file, index, item, capabilityPricingFieldsMap) 
   if (!isNonEmptyString(pricing.mode) || !PRICING_MODES.has(pricing.mode)) {
     pushIssue(issues, file, index, 'pricing.mode', 'pricing.mode must be flat or capability')
     return
+  }
+
+  if (pricing.unit !== undefined && (typeof pricing.unit !== 'string' || !PRICING_UNITS.has(pricing.unit))) {
+    pushIssue(issues, file, index, 'pricing.unit', 'pricing.unit must be second or request')
   }
 
   if (pricing.mode === 'flat') {

@@ -64,7 +64,7 @@ function isCreatableKind(value: AssetKind | undefined): value is Extract<AssetKi
 
 export const POST = apiHandler(async (request: NextRequest) => {
   const body = await request.json() as CreateAssetBody
-  if (!body.scope || !isCreatableKind(body.kind)) {
+  if (!isAssetScope(body.scope ?? null) || !isCreatableKind(body.kind)) {
     throw new ApiError('INVALID_PARAMS')
   }
 

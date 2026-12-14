@@ -168,6 +168,7 @@ describe('api specific - unified assets routes', () => {
       kind: 'character',
       assetId: 'asset-1',
       projectId: 'project-1',
+      userId: 'user-1',
       newName: '林夏',
     })
   })

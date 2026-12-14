@@ -6,6 +6,20 @@
   "apiConfig": "API 与模型配置",
   "apiConfigHint": "配置文本、图像、视频、音频和增强相关模型，供项目工作流阶段调用。",
   "logout": "退出登录",
+  "editUsername": {
+    "editButton": "修改用户名",
+    "saveButton": "保存",
+    "savingButton": "保存中…",
+    "cancelButton": "取消",
+    "placeholder": "输入新用户名（2-64个字符）",
+    "hint": "支持中英文、数字及常用符号（2–64 位），不可使用手机号",
+    "savedNotice": "用户名已修改",
+    "saveFailed": "修改用户名失败，请稍后重试",
+    "errorLength": "用户名长度需为 2 至 64 个字符",
+    "errorChars": "用户名不能包含控制字符或 < > 符号",
+    "errorDeletedPrefix": "用户名不能以 deleted- 开头",
+    "errorPhone": "为保护隐私，不能直接使用手机号作为用户名"
+  },
   "quickLinks": {
     "projects": "项目工作区",
     "projectsHint": "返回项目列表、创建项目并进入生产流程。",

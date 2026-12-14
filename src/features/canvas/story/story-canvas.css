@@ -1,4 +1,45 @@
 /* 影游 chapter canvas. Every story node shares one card; --story-hue tints it. */
+:root {
+  --story-hue-entry: #34d399;
+  --story-hue-scene: #a78bfa;
+  --story-hue-choice: #f472b6;
+  --story-hue-condition: #38bdf8;
+  --story-hue-exit: #fb923c;
+  --story-hue-ending: #fbbf24;
+  --story-hue-interaction: #a3e635;
+  --story-on-hue: rgb(var(--nori-t-0b0b10));
+}
+
+html[data-nori-theme="light"] {
+  --story-hue-entry: #15803d;
+  --story-hue-scene: #6d43bc;
+  --story-hue-choice: #be185d;
+  --story-hue-condition: #1d63b8;
+  --story-hue-exit: #c2410c;
+  --story-hue-ending: #b45309;
+  --story-hue-interaction: #4d7c0f;
+  --story-on-hue: var(--fos-on-cta, #ffffff);
+}
+
+.nori-force-dark,
+html[data-nori-theme="light"] .nori-force-dark {
+  --story-hue-entry: #34d399;
+  --story-hue-scene: #a78bfa;
+  --story-hue-choice: #f472b6;
+  --story-hue-condition: #38bdf8;
+  --story-hue-exit: #fb923c;
+  --story-hue-ending: #fbbf24;
+  --story-hue-interaction: #a3e635;
+  --story-on-hue: #0b0b10;
+}
+
+html[data-nori-theme="light"] .nori-story-node { box-shadow: 0 2px 10px rgba(15, 23, 42, .06); }
+html[data-nori-theme="light"] .nori-story-node.is-selected { box-shadow: 0 0 0 1px var(--story-hue), 0 0 0 4px color-mix(in srgb, var(--story-hue) 16%, transparent), 0 10px 26px rgba(15, 23, 42, .12); }
+html[data-nori-theme="light"] .nori-story-bar,
+html[data-nori-theme="light"] .nori-story-panel,
+html[data-nori-theme="light"] .nori-story-wire-menu,
+html[data-nori-theme="light"] .nori-story-tips { box-shadow: 0 14px 36px rgba(15, 23, 42, .12), 0 0 0 1px var(--dm-line); }
+
 .nori-story-node {
   position: relative;
   width: 100%;
@@ -41,7 +82,7 @@
   flex: none;
   place-items: center;
   border-radius: 7px;
-  color: rgb(var(--nori-t-0b0b10));
+  color: var(--story-on-hue);
   background: var(--story-hue);
   box-shadow: 0 4px 12px color-mix(in srgb, var(--story-hue) 35%, transparent);
 }
@@ -67,17 +108,17 @@
   user-select: none;
 }
 .nori-story-node-title.is-placeholder { color: var(--dm-dim); }
-.nori-story-node-title.is-editing { cursor: text; user-select: text; background: rgb(var(--nori-s-000000) / 0.26); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--story-hue) 55%, transparent); }
+.nori-story-node-title.is-editing { cursor: text; user-select: text; background: rgb(var(--nori-ink) / calc(0.08 * var(--nori-a))); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--story-hue) 55%, transparent); }
 .nori-story-node-kind {
   flex: none;
   border-radius: 999px;
   padding: 2px 8px;
-  color: color-mix(in srgb, var(--story-hue) 82%, rgb(var(--nori-text-1)));
+  color: color-mix(in srgb, var(--story-hue) 86%, rgb(var(--nori-text-1)));
   background: color-mix(in srgb, var(--story-hue) 14%, transparent);
   font-size: 10px;
   font-weight: 600;
 }
-.nori-story-node-kind.is-accent { color: rgb(var(--nori-t-0b0b10)); background: var(--story-hue); }
+.nori-story-node-kind.is-accent { color: var(--story-on-hue); background: var(--story-hue); }
 .nori-story-node-kind.is-ending-good { color: rgb(var(--nori-t-6ee7b7)); background: rgb(var(--nori-s-34d399) / 0.14); }
 .nori-story-node-kind.is-ending-bad { color: rgb(var(--nori-t-fda4af)); background: rgb(var(--nori-s-f43f5e) / 0.14); }
 .nori-story-node-kind.is-ending-hidden { color: rgb(var(--nori-t-d8b4fe)); background: rgb(var(--nori-s-a855f7) / 0.16); }
@@ -168,13 +209,13 @@
 .nori-story-row > .react-flow__handle.nori-story-handle.is-out { right: -12.5px; }
 .nori-canvas-surface .react-flow__edge-path.is-story-flow { stroke: color-mix(in srgb, var(--edge-hue, rgb(var(--nori-s-a78bfa))) 80%, transparent); stroke-width: 2; }
 .nori-canvas-surface .react-flow__edge-path.is-story-media { stroke: color-mix(in srgb, var(--edge-hue, rgb(var(--nori-s-a78bfa))) 70%, transparent); stroke-width: 1.5; stroke-dasharray: 5 5; }
-.nori-canvas-surface .react-flow__edge-path.is-story-mount { stroke: color-mix(in srgb, var(--edge-hue, rgb(var(--nori-s-a3e635))) 75%, transparent); stroke-width: 1.5; stroke-dasharray: 2 4; stroke-linecap: round; }
+.nori-canvas-surface .react-flow__edge-path.is-story-mount { stroke: color-mix(in srgb, var(--edge-hue, var(--story-hue-interaction, rgb(var(--nori-s-a3e635)))) 75%, transparent); stroke-width: 1.5; stroke-dasharray: 2 4; stroke-linecap: round; }
 .nori-canvas-surface .react-flow__edge:hover .react-flow__edge-path.is-story-flow,
 .nori-canvas-surface .react-flow__edge:hover .react-flow__edge-path.is-story-media,
-.nori-canvas-surface .react-flow__edge:hover .react-flow__edge-path.is-story-mount { stroke: color-mix(in srgb, var(--edge-hue, rgb(var(--nori-s-a78bfa))) 90%, rgb(var(--nori-s-ffffff))); }
+.nori-canvas-surface .react-flow__edge:hover .react-flow__edge-path.is-story-mount { stroke: color-mix(in srgb, var(--edge-hue, var(--story-hue-scene, rgb(var(--nori-primary)))) 82%, rgb(var(--nori-text-1))); }
 .nori-canvas-surface .react-flow__edge.selected .react-flow__edge-path.is-story-flow,
 .nori-canvas-surface .react-flow__edge.selected .react-flow__edge-path.is-story-media,
-.nori-canvas-surface .react-flow__edge.selected .react-flow__edge-path.is-story-mount { stroke: color-mix(in srgb, var(--edge-hue, rgb(var(--nori-s-a78bfa))) 70%, rgb(var(--nori-s-ffffff))); stroke-width: 2.5; }
+.nori-canvas-surface .react-flow__edge.selected .react-flow__edge-path.is-story-mount { stroke: color-mix(in srgb, var(--edge-hue, var(--story-hue-scene, rgb(var(--nori-primary)))) 78%, rgb(var(--nori-text-1))); stroke-width: 2.5; }
 
 .nori-story-input,
 .nori-story-textarea,
@@ -301,10 +342,10 @@
 
 .nori-story-segmented { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; border-radius: 8px; padding: 2px; background: rgb(var(--nori-bg-0) / 0.55); }
 .nori-story-segmented button { height: 24px; border: 0; border-radius: 6px; color: var(--dm-muted); background: transparent; font-size: 11px; cursor: pointer; }
-.nori-story-segmented button.is-active { color: rgb(var(--nori-t-0b0b10)); background: var(--story-hue); font-weight: 650; }
+.nori-story-segmented button.is-active { color: var(--story-on-hue); background: var(--story-hue); font-weight: 650; }
 .nori-story-segmented button:disabled { cursor: default; }
 
-.nori-story-scene-media { position: relative; overflow: hidden; aspect-ratio: 16 / 9; border-radius: 9px; background: rgb(var(--nori-s-0a0a0f)); }
+.nori-story-scene-media { position: relative; overflow: hidden; aspect-ratio: 16 / 9; border-radius: 9px; background: rgb(var(--nori-bg-2)); }
 .nori-story-scene-media video,
 .nori-story-scene-media img { width: 100%; height: 100%; object-fit: cover; }
 .nori-story-scene-media.is-empty {
@@ -316,13 +357,13 @@
   border: 1px dashed color-mix(in srgb, var(--story-hue) 32%, var(--dm-line));
   padding: 0 24px;
   color: var(--dm-dim);
-  background: color-mix(in srgb, var(--story-hue) 5%, rgb(var(--nori-s-0b0b10)));
+  background: color-mix(in srgb, var(--story-hue) 5%, rgb(var(--nori-bg-2)));
   font-size: 11px;
   line-height: 1.5;
   text-align: center;
 }
 .nori-story-scene-media.is-empty svg { width: 18px; height: 18px; color: var(--story-hue); }
-.nori-story-scene-media-kind { position: absolute; top: 8px; left: 8px; border-radius: 999px; padding: 2px 7px; color: rgb(var(--nori-text-1)); background: rgb(var(--nori-s-000000) / 0.55); backdrop-filter: blur(6px); font-size: 10px; }
+.nori-story-scene-media-kind { position: absolute; top: 8px; left: 8px; border-radius: 999px; padding: 2px 7px; color: #ffffff; background: rgb(23 24 28 / 0.72); backdrop-filter: blur(6px); font-size: 10px; }
 
 .nori-story-trial-button {
   display: flex;
@@ -390,7 +431,7 @@
   height: 9px;
   flex: none;
   border-radius: 50%;
-  background: rgb(var(--nori-s-8b7bff));
+  background: var(--story-hue-scene);
 }
 .nori-story-bar-title strong,
 .nori-story-bar-title small { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -423,7 +464,7 @@
 .nori-story-bar button.is-warning { color: rgb(var(--nori-t-fcd34d)); }
 .nori-story-bar button.is-error { color: rgb(var(--nori-t-fda4af)); }
 .nori-story-bar button.is-next { color: rgb(var(--nori-t-a5b4fc)); }
-.nori-story-bar button.is-primary { color: rgb(var(--nori-text-1)); background: var(--dm-cta); font-weight: 600; box-shadow: 0 6px 18px rgba(108, 92, 255, .35); }
+.nori-story-bar button.is-primary { color: var(--fos-on-cta, #fff); background: var(--dm-cta); font-weight: 600; box-shadow: var(--fos-cta-shadow, 0 6px 18px rgb(var(--nori-primary) / 0.35)); }
 .nori-story-bar button.is-primary:hover { filter: brightness(1.08); }
 
 .nori-story-panel {
@@ -438,7 +479,7 @@
   overflow: hidden;
   border: .5px solid var(--dm-line);
   border-radius: 16px;
-  background: rgb(var(--nori-s-16161d) / 0.98);
+  background: rgb(var(--nori-bg-3) / 0.98);
   box-shadow: 0 24px 60px rgba(0, 0, 0, .5);
   transform: translateX(-50%);
   transition: opacity .16s ease-out, visibility 0s;
@@ -477,7 +518,7 @@
 .nori-story-checks .is-warning span { color: rgb(var(--nori-t-fcd34d)); background: rgb(var(--nori-s-fbbf24) / 0.14); }
 .nori-story-next { display: flex; min-height: 0; flex-direction: column; gap: 6px; overflow-y: auto; margin: 0; padding: 8px; list-style: none; }
 .nori-story-next li { display: flex; align-items: flex-start; gap: 10px; border-radius: 9px; padding: 9px 10px; background: rgb(var(--nori-ink) / calc(0.03 * var(--nori-a))); }
-.nori-story-next b { display: grid; width: 20px; height: 20px; flex: none; place-items: center; border-radius: 999px; color: rgb(var(--nori-t-c9bdff)); background: rgb(var(--nori-s-6c5cff) / 0.18); font-size: 10.5px; }
+.nori-story-next b { display: grid; width: 20px; height: 20px; flex: none; place-items: center; border-radius: 999px; color: rgb(var(--nori-primary-text)); background: rgb(var(--nori-primary) / 0.14); font-size: 10.5px; }
 .nori-story-next li span { display: flex; flex-direction: column; gap: 2px; color: var(--dm-dim); font-size: 11.5px; line-height: 1.5; }
 .nori-story-next li strong { color: var(--dm-text); font-size: 12px; font-weight: 650; }
 .nori-story-checks-ok { display: flex; align-items: center; gap: 8px; margin: 0; padding: 22px 16px; color: rgb(var(--nori-t-6ee7b7)); font-size: 12px; }
@@ -534,12 +575,12 @@
 .nori-story-node > .nori-story-quick-add { top: 22px; left: calc(100% + 20px); transform: translateY(-50%); }
 .nori-story-row > .nori-story-quick-add { top: 50%; left: calc(100% + 32px); transform: translateY(-50%); }
 /* The scene's interaction port opens downwards. */
-.nori-story-quick-add.is-mount { --story-hue: rgb(var(--nori-s-a3e635)); }
+.nori-story-quick-add.is-mount { --story-hue: var(--story-hue-interaction, rgb(var(--nori-s-a3e635))); }
 .nori-story-node > .nori-story-quick-add.is-mount { top: calc(100% + 22px); left: 50%; transform: translateX(-50%); }
 .nori-story-quick-add.is-mount::before { top: auto; right: auto; bottom: 100%; left: 50%; width: 0; height: 14px; border-top: 0; border-left: 1.5px dashed color-mix(in srgb, var(--story-hue) 45%, transparent); }
 .react-flow__node:hover .nori-story-quick-add,
 .nori-story-node.is-selected .nori-story-quick-add { opacity: 1; }
-.nori-story-quick-add:hover { color: rgb(var(--nori-t-0b0b10)); background: var(--story-hue); }
+.nori-story-quick-add:hover { color: var(--story-on-hue); background: var(--story-hue); }
 .nori-canvas-workspace.is-node-dragging .nori-story-quick-add { opacity: 0; pointer-events: none; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -564,11 +605,11 @@
   flex-direction: column;
   gap: 1px;
   overflow-y: auto;
-  border: .5px solid rgb(var(--nori-ink) / calc(0.1 * var(--nori-a)));
+  border: .5px solid var(--dm-line);
   border-radius: 12px;
   padding: 6px;
   color: var(--dm-text);
-  background: rgb(var(--nori-s-18181f) / 0.97);
+  background: rgb(var(--nori-bg-3) / 0.98);
   box-shadow: 0 22px 50px rgba(0, 0, 0, .55), 0 0 0 1px rgb(var(--nori-ink) / calc(0.03 * var(--nori-a)));
   backdrop-filter: blur(18px);
   font-family: var(--font-geist-sans), "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -598,7 +639,7 @@
   flex: none;
   place-items: center;
   border-radius: 8px;
-  color: rgb(var(--nori-t-0b0b10));
+  color: var(--story-on-hue);
   background: var(--story-hue);
   box-shadow: 0 4px 12px color-mix(in srgb, var(--story-hue) 30%, transparent);
 }
@@ -672,7 +713,7 @@
   gap: 7px;
   border: 1px dashed color-mix(in srgb, var(--dm-hue-video) 35%, var(--dm-line));
   color: var(--dm-muted);
-  background: color-mix(in srgb, var(--dm-hue-video) 6%, rgb(var(--nori-s-0b0b10)));
+  background: color-mix(in srgb, var(--dm-hue-video) 6%, rgb(var(--nori-bg-2)));
   font-size: 11px;
 }
 .nori-story-scene-media.is-pending > svg { width: 18px; height: 18px; color: var(--dm-hue-video); }
@@ -722,23 +763,23 @@
   flex: none;
   place-items: center;
   border-radius: 6px;
-  color: rgb(var(--nori-t-0b0b10));
+  color: var(--story-on-hue);
   font-size: 11px;
 }
-.nori-story-tips li:nth-child(1) b { background: rgb(var(--nori-s-a78bfa)); }
-.nori-story-tips li:nth-child(2) b { background: rgb(var(--nori-s-38bdf8)); }
-.nori-story-tips li:nth-child(3) b { background: rgb(var(--nori-s-f472b6)); }
+.nori-story-tips li:nth-child(1) b { background: var(--story-hue-scene); }
+.nori-story-tips li:nth-child(2) b { background: var(--story-hue-condition); }
+.nori-story-tips li:nth-child(3) b { background: var(--story-hue-choice); }
 .nori-story-tips li span { display: flex; min-width: 0; flex-direction: column; gap: 2px; color: var(--dm-dim); font-size: 11px; line-height: 1.5; }
 .nori-story-tips li strong { color: var(--dm-text); font-size: 12px; font-weight: 600; }
 .nori-story-tips > footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: .5px solid var(--dm-line); padding-top: 9px; color: var(--dm-dim); font-size: 10.5px; }
-.nori-story-tips > footer button { height: 28px; flex: none; border: 0; border-radius: 8px; padding: 0 12px; color: rgb(var(--nori-text-1)); background: var(--dm-cta); font-size: 12px; font-weight: 600; cursor: pointer; }
+.nori-story-tips > footer button { height: 28px; flex: none; border: 0; border-radius: 8px; padding: 0 12px; color: var(--fos-on-cta, #fff); background: var(--dm-cta); font-size: 12px; font-weight: 600; cursor: pointer; }
 .nori-story-tips > footer button:hover { filter: brightness(1.08); }
 
 /* 互动节点：挂载状态、时间参数与结果出口。 */
 .nori-story-status { display: flex; align-items: center; gap: 6px; min-height: 26px; border-radius: 8px; padding: 5px 8px; color: var(--dm-muted); background: rgb(var(--nori-bg-0) / 0.45); font-size: 11px; line-height: 1.45; }
-.nori-story-status.is-mounted { color: color-mix(in srgb, rgb(var(--nori-t-a3e635)) 82%, rgb(var(--nori-text-1))); background: rgb(var(--nori-s-a3e635) / 0.08); }
+.nori-story-status.is-mounted { color: color-mix(in srgb, var(--story-hue-interaction, rgb(var(--nori-t-a3e635))) 86%, rgb(var(--nori-text-1))); background: color-mix(in srgb, var(--story-hue-interaction, rgb(var(--nori-s-a3e635))) 10%, transparent); }
 .nori-story-status-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--dm-dim); }
-.nori-story-status.is-mounted .nori-story-status-dot { background: rgb(var(--nori-s-a3e635)); box-shadow: 0 0 0 3px rgba(163, 230, 53, .16); }
+.nori-story-status.is-mounted .nori-story-status-dot { background: var(--story-hue-interaction, rgb(var(--nori-s-a3e635))); box-shadow: 0 0 0 3px color-mix(in srgb, var(--story-hue-interaction, rgb(var(--nori-s-a3e635))) 20%, transparent); }
 .nori-story-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
 .nori-story-field-grid.is-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .nori-story-field { display: flex; min-width: 0; flex-direction: column; gap: 3px; color: var(--dm-dim); font-size: 10px; }
@@ -765,7 +806,7 @@
 .nori-story-segmented.is-three { grid-template-columns: repeat(3, 1fr); }
 .nori-story-direction { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; border-radius: 8px; padding: 2px; background: rgb(var(--nori-bg-0) / 0.55); }
 .nori-story-direction button { height: 24px; border: 0; border-radius: 6px; color: var(--dm-muted); background: transparent; font-size: 13px; line-height: 1; cursor: pointer; }
-.nori-story-direction button.is-active { color: rgb(var(--nori-t-0b0b10)); background: var(--story-hue); font-weight: 700; }
+.nori-story-direction button.is-active { color: var(--story-on-hue); background: var(--story-hue); font-weight: 700; }
 .nori-story-direction button:disabled { cursor: default; opacity: .6; }
 
 /* 结果出口：标签、效果、切换时机、失败重来与端口同处一行。 */
@@ -797,6 +838,17 @@
 .nori-story-preview-empty { display: grid; place-items: center; gap: 4px; padding: 14px 10px; color: var(--dm-dim); font-size: 11px; line-height: 1.6; text-align: center; }
 .nori-story-preview-empty svg { width: 18px; height: 18px; opacity: .75; }
 .nori-story-preview-overlay { position: absolute; right: 0; bottom: 0; left: 0; display: flex; height: 42%; align-items: center; justify-content: center; gap: 6px; background: rgba(0, 0, 0, .55); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty { background: var(--dm-bg-1); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-overlay { background: color-mix(in srgb, var(--story-hue) 8%, var(--dm-bg-2)); border-top: 1px solid color-mix(in srgb, var(--story-hue) 22%, var(--dm-line)); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-badge { color: #ffffff; background: rgb(23 24 28 / 0.78); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-track { background: rgb(var(--nori-ink) / calc(0.1 * var(--nori-a))); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-tap { border-color: var(--story-hue); color: var(--story-hue); background: color-mix(in srgb, var(--story-hue) 12%, transparent); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-swipe { color: var(--story-hue); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-timing { background: rgb(var(--nori-ink) / calc(0.12 * var(--nori-a))); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-timing-pointer { background: var(--dm-text); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-hold { border-color: color-mix(in srgb, var(--story-hue) 28%, transparent); border-top-color: var(--story-hue); color: var(--story-hue); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-hotspot span { border-color: var(--story-hue); }
+html[data-nori-theme="light"] .nori-story-preview.is-empty .nori-story-preview-choice span { border-color: color-mix(in srgb, var(--story-hue) 35%, var(--dm-line)); color: var(--dm-text); background: var(--dm-card); }
 .nori-story-preview-badge { position: absolute; top: 6px; right: 6px; border-radius: 6px; padding: 2px 6px; color: #fff; background: rgba(0, 0, 0, .6); font-size: 10px; line-height: 1.4; }
 .nori-story-preview-track { position: absolute; right: 0; bottom: 0; left: 0; height: 4px; background: rgba(255, 255, 255, .18); }
 .nori-story-preview-window { position: absolute; top: 0; bottom: 0; background: var(--story-hue); }
@@ -825,7 +877,7 @@
 .nori-story-image-field { display: flex; min-width: 0; align-items: center; gap: 6px; }
 .nori-story-image-field.is-compact { flex: none; gap: 2px; }
 .nori-story-image-input { display: none; }
-.nori-story-image-thumb { position: relative; width: 32px; height: 32px; flex: none; overflow: hidden; border: .5px solid var(--dm-line); border-radius: 7px; background: rgb(var(--nori-s-0a0a0f)); }
+.nori-story-image-thumb { position: relative; width: 32px; height: 32px; flex: none; overflow: hidden; border: .5px solid var(--dm-line); border-radius: 7px; background: rgb(var(--nori-bg-2)); }
 .nori-story-image-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .nori-story-image-empty { display: grid; width: 100%; height: 100%; place-items: center; color: var(--dm-dim); }
 .nori-story-image-empty svg { width: 14px; height: 14px; }
@@ -851,14 +903,14 @@
 .nori-story-image-remove { width: 22px; height: 22px; border: 0; padding: 0; color: var(--dm-dim); }
 .nori-story-image-remove:hover { color: rgb(var(--nori-t-fda4af)); background: rgb(var(--nori-s-f43f5e) / 0.12); }
 .nori-story-image-remove svg { width: 11px; height: 11px; }
-.nori-story-image-button { position: relative; width: 26px; height: 26px; flex: none; overflow: hidden; border: .5px solid var(--dm-line); border-radius: 6px; padding: 0; color: var(--dm-dim); background: rgb(var(--nori-s-0a0a0f)); cursor: pointer; }
+.nori-story-image-button { position: relative; width: 26px; height: 26px; flex: none; overflow: hidden; border: .5px solid var(--dm-line); border-radius: 6px; padding: 0; color: var(--dm-dim); background: rgb(var(--nori-bg-2)); cursor: pointer; }
 .nori-story-image-button img { width: 100%; height: 100%; object-fit: cover; }
 .nori-story-image-button svg { width: 13px; height: 13px; }
 .nori-story-image-button:disabled { opacity: .55; cursor: default; }
 .nori-story-image-error { color: rgb(var(--nori-t-fda4af)); font-size: 10px; line-height: 1.4; }
 
 /* 抉择面板实时预览：外面的暗框跟随作品比例，最高 220px。 */
-.nori-story-choice-preview { display: flex; width: 100%; max-height: 220px; align-items: center; justify-content: center; overflow: hidden; border: .5px solid var(--dm-line); border-radius: 9px; padding: 8px; background: rgb(var(--nori-s-0a0a0f)); }
+.nori-story-choice-preview { display: flex; width: 100%; max-height: 220px; align-items: center; justify-content: center; overflow: hidden; border: .5px solid var(--dm-line); border-radius: 9px; padding: 8px; background: rgb(var(--nori-bg-2)); }
 .nori-story-choice-preview > .nori-choice-panel { width: 100%; max-height: 100%; }
 
 .nori-story-random-badge { align-self: flex-start; border-radius: 999px; padding: 2px 8px; color: rgb(var(--nori-t-fcd34d)); background: rgb(var(--nori-s-fbbf24) / 0.12); font-size: 10px; font-weight: 650; }
@@ -961,5 +1013,5 @@
   cursor: pointer;
 }
 .nori-story-tag-chip:not(:disabled):hover { color: var(--dm-text); background: rgb(var(--nori-ink) / calc(0.08 * var(--nori-a))); }
-.nori-story-tag-chip.is-active { color: rgb(var(--nori-t-0b0b10)); background: rgb(var(--nori-s-c7ccff)); }
+.nori-story-tag-chip.is-active { color: var(--fos-on-cta, #fff); background: rgb(var(--nori-primary)); }
 .nori-story-tag-chip:disabled { opacity: .55; cursor: default; }

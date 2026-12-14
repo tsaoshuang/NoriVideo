@@ -2,6 +2,7 @@
  * 账本展示纯函数：金额 / 比例 / 数量格式化、类型与等级文案。不触碰数据库，可单测。
  * 金额只做「展示」格式化；任何求和都在服务端微元完成（R5），这里绝不把显示值再相加。
  */
+import { cnyToPoints } from '@/lib/billing/credit-policy'
 import {
   CATEGORY_LABELS,
   STATUS_LABELS,
@@ -37,7 +38,12 @@ export function formatTokens(value: number | null | undefined): string {
   return `${negative ? '-' : ''}${groupDigits(String(Math.abs(rounded)))}`
 }
 
-/** 积分：最多 2 位小数，去掉多余的 0。 */
+/** 人民币内部值换算为用户侧积分展示（1 元 = 100 积分），不显示金额。 */
+export function formatCnyAsPoints(value: number | null | undefined, opts?: { unit?: boolean }): string {
+  if (value == null || !Number.isFinite(value)) return '—'
+  const pts = formatPoints(cnyToPoints(value))
+  return opts?.unit === false ? pts : `${pts} 积分`
+}
 export function formatPoints(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return '—'
   const fixed = value.toFixed(2)

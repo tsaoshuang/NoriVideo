@@ -3,10 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const prismaMock = vi.hoisted(() => ({
   mpShare: { findUnique: vi.fn(), create: vi.fn() },
-  mpWork: { findUnique: vi.fn() },
+  mpWork: { findUnique: vi.fn(), findFirst: vi.fn() },
 }))
 const workBySlug = vi.hoisted(() => vi.fn())
-const storageMock = vi.hoisted(() => ({ getObjectBuffer: vi.fn(), uploadObject: vi.fn() }))
+const storageMock = vi.hoisted(() => ({ objectExists: vi.fn(), getObjectBuffer: vi.fn(), uploadObject: vi.fn() }))
 const cdnMock = vi.hoisted(() => ({ mpMediaUrl: vi.fn() }))
 const wxMock = vi.hoisted(() => ({ getUnlimitedWxacode: vi.fn() }))
 
@@ -28,6 +28,8 @@ beforeEach(() => {
   prismaMock.mpShare.findUnique.mockResolvedValue(null)
   prismaMock.mpShare.create.mockResolvedValue({ id: ID })
   prismaMock.mpWork.findUnique.mockResolvedValue({ slug: 'abcd1234' })
+  prismaMock.mpWork.findFirst.mockResolvedValue({ slug: 'abcd1234' })
+  storageMock.objectExists.mockResolvedValue(false)
   storageMock.getObjectBuffer.mockRejectedValue(new Error('missing'))
   storageMock.uploadObject.mockResolvedValue(undefined)
   cdnMock.mpMediaUrl.mockImplementation(async (key: string) => `https://cdn.example/${key}`)
@@ -94,7 +96,7 @@ describe('shareWxacode', () => {
 
   it('reuses the stored PNG without calling WeChat again', async () => {
     prismaMock.mpShare.findUnique.mockResolvedValue({ consumerId: 'c1', mpWorkId: 'mpw1' })
-    storageMock.getObjectBuffer.mockResolvedValue(Buffer.from('png'))
+    storageMock.objectExists.mockResolvedValue(true)
     const result = await shareWxacode('c1', ID)
     expect(wxMock.getUnlimitedWxacode).not.toHaveBeenCalled()
     expect(storageMock.uploadObject).not.toHaveBeenCalled()
@@ -116,7 +118,7 @@ describe('shareWxacode', () => {
 
   it('returns 404 when the work row is gone', async () => {
     prismaMock.mpShare.findUnique.mockResolvedValue({ consumerId: 'c1', mpWorkId: 'mpw1' })
-    prismaMock.mpWork.findUnique.mockResolvedValue(null)
+    prismaMock.mpWork.findFirst.mockResolvedValue(null)
     await expect(shareWxacode('c1', ID)).rejects.toMatchObject({ code: 'MP_WORK_NOT_FOUND', status: 404 })
   })
 })

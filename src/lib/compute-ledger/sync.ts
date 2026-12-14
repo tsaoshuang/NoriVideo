@@ -306,8 +306,10 @@ export async function syncPlatformFacts(
   const maxChunks = options.maxChunks ?? 3
   const setting = await getOrCreateSetting(ownerId)
   const now = new Date()
+  const today = todayKey(now)
+  const isCaughtUp = setting.syncedThroughDate != null && setting.syncedThroughDate >= today
   const throttle = options.refresh ? SYNC_REFRESH_THROTTLE_MS : SYNC_THROTTLE_MS
-  if (setting.lastSyncAt && now.getTime() - setting.lastSyncAt.getTime() < throttle) {
+  if (isCaughtUp && setting.lastSyncAt && now.getTime() - setting.lastSyncAt.getTime() < throttle) {
     return { complete: true, syncedThroughDate: setting.syncedThroughDate }
   }
   const locked = await prisma.ledgerSetting.updateMany({
@@ -318,11 +320,12 @@ export async function syncPlatformFacts(
     data: { syncLockedUntil: new Date(now.getTime() + SYNC_LOCK_MS) },
   })
   if (locked.count === 0) {
-    return { complete: true, syncedThroughDate: setting.syncedThroughDate }
+    return { complete: isCaughtUp, syncedThroughDate: setting.syncedThroughDate }
   }
 
-  const today = todayKey(now)
   let syncedThroughDate = setting.syncedThroughDate
+  let syncSucceeded = false
+  let syncComplete = false
   try {
     let startKey: string
     if (setting.syncedThroughDate) {
@@ -331,6 +334,8 @@ export async function syncPlatformFacts(
       const earliest = await earliestUsageCostKey(ownerId)
       if (!earliest) {
         syncedThroughDate = today
+        syncSucceeded = true
+        syncComplete = true
         return { complete: true, syncedThroughDate }
       }
       startKey = earliest
@@ -356,11 +361,17 @@ export async function syncPlatformFacts(
       cursor = addDaysKey(chunkEnd, 1)
     }
     syncedThroughDate = complete ? today : (processedEnd ?? setting.syncedThroughDate ?? today)
+    syncSucceeded = true
+    syncComplete = complete
     return { complete, syncedThroughDate }
   } finally {
     await prisma.ledgerSetting.update({
       where: { workspaceOwnerId: ownerId },
-      data: { lastSyncAt: new Date(), syncLockedUntil: null, syncedThroughDate },
+      data: {
+        syncLockedUntil: null,
+        syncedThroughDate,
+        ...(syncSucceeded && syncComplete ? { lastSyncAt: new Date() } : {}),
+      },
     })
   }
 }

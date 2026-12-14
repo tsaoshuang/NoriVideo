@@ -3,14 +3,17 @@
 import { apiFetch } from '@/lib/api-fetch'
 import { readApiErrorMessage } from '@/lib/api/read-error-message'
 import { saveProjectDownload, getProjectDownloadDirectory } from '@/lib/media/project-download-directory'
-export async function downloadFrameosMaterial(accountId: string, projectId: string, materialId: string) {
+export async function downloadFrameosMaterial(accountId: string, projectId: string, materialId: string, canvasVideo?: { canvasId: string; nodeId: string }) {
   const directory = await getProjectDownloadDirectory(accountId, projectId, true)
-  const base = `/api/frameos/materials/${encodeURIComponent(materialId)}/download`
+  const path = `/api/frameos/materials/${encodeURIComponent(materialId)}/download`
+  const params = new URLSearchParams(canvasVideo ? { projectId, ...canvasVideo } : {})
+  const base = canvasVideo ? `${path}?${params}` : path
+  params.set('mode', 'url')
 
   // Prefer fetching straight from object storage; until the bucket has CORS
   // configured the direct fetch throws and we fall back to the server proxy.
   try {
-    const meta = await apiFetch(`${base}?mode=url`, { cache: 'no-store' })
+    const meta = await apiFetch(`${path}?${params}`, { cache: 'no-store' })
     if (meta.ok) {
       const { url, filename } = await meta.json() as { url: string; filename: string }
       const direct = await fetch(url)

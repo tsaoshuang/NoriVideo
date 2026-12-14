@@ -66,7 +66,7 @@ describe('three-level account management wiring', () => {
 
     expect(createRoute).toContain("operatorRole === 'super_admin' && accountType !== 'manager'")
     expect(createRoute).toContain('平台 Admin 只负责创建管理账号')
-    expect(createRoute).toContain("operatorRole === 'admin' && accountType !== 'subaccount'")
+    expect(createRoute).toContain("operatorRole !== 'super_admin' && accountType !== 'subaccount'")
     expect(createRoute).toContain('管理账号只能创建自己工作区的角色子账号')
     expect(createRoute).toContain("parentAccountId: accountType === 'manager' ? actorId : managerId")
     expect(createRoute).toContain("workspaceOwnerId: accountType === 'manager' ? null : managerId")
@@ -94,6 +94,7 @@ describe('three-level account management wiring', () => {
   it('uses 角色 consistently in user-facing account and collaboration copy', () => {
     const sources = [
       'src/components/frameos/FosAuthShell.tsx',
+      'src/components/frameos/FosAccountManagementParts.tsx',
       'src/components/frameos/CreateProjectDialog.tsx',
       'src/components/admin/PlatformAdminServicesClient.tsx',
       'src/components/admin/PlatformAdminSignInClient.tsx',
@@ -110,10 +111,11 @@ describe('three-level account management wiring', () => {
   it('returns child details only to their owning management account', () => {
     const createRoute = readSource('src/app/api/admin/accounts/route.ts')
 
-    expect(createRoute).toContain("subaccounts: operatorRole === 'admin' ? subaccounts : []")
+    expect(createRoute).toContain("subaccounts: operatorRole !== 'super_admin' ? subaccounts : []")
     expect(createRoute).toContain('subaccountCount: subaccounts.length')
     expect(createRoute).toContain("where: operatorRole === 'super_admin'")
-    expect(createRoute).toContain("role: 'admin', parentAccountId: actorId, status: { not: DELETED_ACCOUNT_STATUS }")
+    expect(createRoute).toContain("workspaceTeamProfile: { is: { mode: 'team' } }")
+    expect(createRoute).toContain('parentAccountId: actorId')
   })
 
   it('allows update and delete only across one direct hierarchy edge', () => {
@@ -130,7 +132,8 @@ describe('three-level account management wiring', () => {
 
   it('binds subaccounts to the management account data scope', () => {
     const auth = readSource('src/lib/api-auth.ts')
-    expect(auth).toContain('isManagementRole(role) ? user.id : (user.workspaceOwnerId || user.id)')
+    expect(auth).toContain('const isOwnerRole = isWorkspaceOwnerRole(role)')
+    expect(auth).toContain('isOwnerRole ? user.id : (user.workspaceOwnerId || user.id)')
     expect(auth).toContain('session.user.id = session.user.workspaceOwnerId')
   })
 
@@ -175,8 +178,8 @@ describe('three-level account management wiring', () => {
     const subaccounts = readSource('src/components/frameos/FosAccountManagementClient.tsx')
 
     expect(usageRuntime).toContain('getLogContext().userId')
-    expect(createRoute).toContain('prisma.usageCost.findMany')
-    expect(createRoute).toContain('buildModelUsageByAccount(costRows,')
+    expect(createRoute).toContain('prisma.usageCost.groupBy')
+    expect(createRoute).toContain('addModelUsage(')
     expect(createRoute).toContain('usageAccounts.map')
     expect(platform).toContain('模型用量（金额）')
     expect(platform).toContain('usage.byType')

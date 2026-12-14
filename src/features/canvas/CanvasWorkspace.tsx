@@ -198,7 +198,7 @@ export function CanvasWorkspace({
   if (!activeCanvas) {
     return (
       <>
-        <div className={`nori-canvas-workspace nori-canvas-onboarding nori-canvas-empty-shell${canEdit ? '' : ' is-readonly'}`} data-testid="empty-canvas-shell">
+        <div className={`nori-canvas-workspace nori-canvas-onboarding nori-canvas-empty-shell${canEdit ? '' : ' is-readonly'}`} data-canvas-mode={mode} data-testid="empty-canvas-shell">
           <div className="nori-canvas-empty-grid" aria-hidden="true" />
           <EmptyCanvasChrome
             projectId={projectId}

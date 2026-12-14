@@ -10,7 +10,12 @@ export type TaskTypeBehaviorMatrixEntry = {
 }
 
 function resolveChainTestByTaskType(taskType: TaskType): string {
-  if (taskType === 'video_panel' || taskType === 'lip_sync' || taskType === 'toolbox_video') {
+  if (
+    taskType === 'video_panel'
+    || taskType === 'lip_sync'
+    || taskType === 'toolbox_video'
+    || taskType === 'workflow_export'
+  ) {
     return 'tests/integration/chain/video.chain.test.ts'
   }
   if (taskType === 'voice_line' || taskType === 'voice_design' || taskType === 'asset_hub_voice_design') {
@@ -110,6 +115,9 @@ function resolveApiContractByTaskType(taskType: TaskType): string {
     return taskType === 'toolbox_image' || taskType === 'toolbox_video' || taskType === 'toolbox_model_3d'
       ? 'tests/integration/api/specific/frameos-toolbox-generate-route.test.ts'
       : 'tests/integration/api/contract/direct-submit-routes.test.ts'
+  }
+  if (taskType === 'workflow_export') {
+    return 'tests/unit/batch-workflow/workflow-export-routes.test.ts'
   }
   return 'tests/integration/api/contract/task-infra-routes.test.ts'
 }

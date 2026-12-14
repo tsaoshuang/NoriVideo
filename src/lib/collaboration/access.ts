@@ -11,7 +11,10 @@ export interface WorkspaceActor extends Omit<ScopedActor, 'accountPermissions'> 
   workspaceOwnerId: string
   role: string
   storyCanvasRestricted?: boolean
+  assetLibraryRestricted?: boolean
 }
+
+const ASSET_HUB_PROJECT_IDS = new Set(['global-asset-hub', 'asset-hub'])
 
 export function getWorkspaceActor(session: AuthSession): WorkspaceActor {
   const actorId = session.user.actorId || session.user.id
@@ -24,6 +27,7 @@ export function getWorkspaceActor(session: AuthSession): WorkspaceActor {
     accountPermissions: effectiveAccountPermissions(session.user.role, session.user.permissions),
     role: session.user.role || 'reviewer',
     ...(session.user.contentRestrictions?.includes('story-canvas') ? { storyCanvasRestricted: true } : {}),
+    ...(session.user.contentRestrictions?.includes('asset-library') ? { assetLibraryRestricted: true } : {}),
   }
 }
 
@@ -133,6 +137,7 @@ export async function requireActiveWorkspaceUser(workspaceOwnerId: string, userI
  * non-作品 ids (global asset hub, account material scopes) pass through.
  */
 export async function isProjectHiddenFromActor(actor: WorkspaceActor, projectId: string): Promise<boolean> {
+  if (actor.assetLibraryRestricted && ASSET_HUB_PROJECT_IDS.has(projectId)) return true
   if (actor.isManagement && !actor.storyCanvasRestricted) return false
   const project = await prisma.project.findFirst({
     where: { id: projectId, userId: actor.workspaceOwnerId },
@@ -162,7 +167,14 @@ export async function isProjectHiddenFromActor(actor: WorkspaceActor, projectId:
 export async function findHiddenProjectIds(session: AuthSession, projectIds: readonly string[]): Promise<Set<string>> {
   const actor = getWorkspaceActor(session)
   const ids = Array.from(new Set(projectIds.filter(Boolean)))
-  if ((actor.isManagement && !actor.storyCanvasRestricted) || ids.length === 0) return new Set()
+  if (ids.length === 0) return new Set()
+  const hiddenIds = new Set<string>()
+  if (actor.assetLibraryRestricted) {
+    for (const id of ids) {
+      if (ASSET_HUB_PROJECT_IDS.has(id)) hiddenIds.add(id)
+    }
+  }
+  if (actor.isManagement && !actor.storyCanvasRestricted) return hiddenIds
   const hiddenByMembership: Prisma.ProjectWhereInput[] = actor.isManagement ? [] : [{ NOT: projectParticipantWhere(actor.actorId) }]
   const hidden = await prisma.project.findMany({
     where: {
@@ -174,7 +186,10 @@ export async function findHiddenProjectIds(session: AuthSession, projectIds: rea
     },
     select: { id: true },
   })
-  return new Set(hidden.map((project) => project.id))
+  for (const project of hidden) {
+    hiddenIds.add(project.id)
+  }
+  return hiddenIds
 }
 
 export async function getWorkAccess(session: AuthSession, workId: string) {

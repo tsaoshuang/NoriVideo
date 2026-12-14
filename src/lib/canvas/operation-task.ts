@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
 import type { AuthSession } from '@/lib/api-auth'
-import { getWorkspaceActor, projectReadScopeWhere, workspaceUserWhere } from '@/lib/collaboration/access'
-import { canActorAccessMaterial, PERSONAL_MATERIAL_PROJECT_ID } from '@/lib/frameos/material-ownership'
+import { getWorkspaceActor, workspaceUserWhere } from '@/lib/collaboration/access'
+import { canvasMaterialWhere } from '@/lib/frameos/canvas-material-scope'
+import { resolveCanvasAssetProjectIds } from '@/lib/frameos/project-asset-scope'
+import { canActorAccessMaterial } from '@/lib/frameos/material-ownership'
 import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
 import { prisma } from '@/lib/prisma'
 import { publicGenerationTaskId, publicTaskError } from '@/lib/task/public-presentation'
@@ -126,9 +128,8 @@ function normalizeVideoEditReferences(value: unknown): Array<Record<string, unkn
     const id = text(item.id, 191)
     const title = text(item.title, 160)
     const materialId = text(item.materialId, 191)
-    const url = text(item.url, 2_000)
-    if (!id || !title || (!materialId && !url)) continue
-    normalized.push({ id, title, type, materialId, url })
+    if (!id || !title || !materialId) continue
+    normalized.push({ id, title, type, materialId })
   }
   return normalized
 }
@@ -375,25 +376,15 @@ export async function resolveCanvasOperationSource(params: {
   const actor = params.session ? getWorkspaceActor(params.session) : null
   const workspaceOwnerId = actor?.workspaceOwnerId || params.userId
   const actorId = actor?.actorId || text(params.actorId, 191) || workspaceOwnerId
-  const [workspaceUsers, readableProjects] = await Promise.all([
+  const [workspaceUsers, project] = await Promise.all([
     prisma.user.findMany({
       where: workspaceUserWhere(workspaceOwnerId),
       select: { id: true },
     }),
-    params.session
-      ? prisma.project.findMany({
-        where: projectReadScopeWhere(params.session),
-        select: { id: true },
-      })
-      : Promise.resolve([]),
+    params.session ? prisma.project.findUnique({where:{id:params.projectId},select:{id:true,workId:true}}) : null,
   ])
   const workspaceUserIds = Array.from(new Set([workspaceOwnerId, ...workspaceUsers.map((user) => user.id)]))
-  const readableProjectIds = Array.from(new Set([
-    params.projectId,
-    'global',
-    'global-asset-hub',
-    ...readableProjects.map((project) => project.id),
-  ]))
+  const readableProjectIds = params.session && project ? await resolveCanvasAssetProjectIds(params.session, project) : [params.projectId]
 
   const resolveFromNodeData = async (
     data: Record<string, unknown>,
@@ -404,18 +395,17 @@ export async function resolveCanvasOperationSource(params: {
     const resolvedTitle = text(data.title, 160)
       || fallbackTitle
       || (expectedType === 'image' ? '画布图片' : '画布视频')
+    const baseScopeWhere = {
+      ...canvasMaterialWhere(workspaceUserIds,actorId,readableProjectIds,params.canvasId,'all',[materialId]),
+      type: expectedType,
+      status: 'ready',
+      deletedAt: null,
+    }
     if (materialId) {
       const material = await prisma.frameosMaterial.findFirst({
         where: {
           id: materialId,
-          userId: { in: workspaceUserIds },
-          type: expectedType,
-          status: 'ready',
-          deletedAt: null,
-          OR: [
-            { projectId: { in: readableProjectIds }, personalOwnerId: null },
-            { projectId: { in: [PERSONAL_MATERIAL_PROJECT_ID, ...readableProjectIds] }, personalOwnerId: actorId },
-          ],
+          ...baseScopeWhere,
         },
         select: { storageKey: true, resultUrl: true, projectId: true, personalOwnerId: true },
       })
@@ -428,14 +418,26 @@ export async function resolveCanvasOperationSource(params: {
           }
         }
       }
+      // materialId was explicitly provided but failed ownership/existence checks; do not fall back to raw URLs.
+      return null
     }
 
     const candidate = text(data.contentUrl, 2_000)
       || text(expectedType === 'image' ? data.imageUrl : data.videoUrl, 2_000)
-    const storageKey = await resolveCanvasMediaStorageKey(candidate)
-    if (!storageKey) return null
+    const candidateKey = await resolveCanvasMediaStorageKey(candidate)
+    if (!candidateKey) return null
+    const ownedMaterial = await prisma.frameosMaterial.findFirst({
+      where: {
+        storageKey: candidateKey,
+        ...baseScopeWhere,
+      },
+      select: { storageKey: true, projectId: true, personalOwnerId: true },
+    })
+    if (!ownedMaterial?.storageKey || (params.session && !canActorAccessMaterial(params.session, ownedMaterial))) {
+      return null
+    }
     return {
-      sourceStorageKey: storageKey,
+      sourceStorageKey: ownedMaterial.storageKey,
       sourceTitle: resolvedTitle,
     }
   }

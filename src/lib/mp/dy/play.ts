@@ -42,15 +42,26 @@ export async function dyPlayManifest(appId: string, releaseId: string): Promise<
   if (!release || !PLAYABLE_STATUS.has(release.status) || !release.programKey || !release.programHash || !manifest || !meta) {
     throw new MpApiError('MP_NOT_PLAYABLE')
   }
-  const work = await prisma.mpWork.findUnique({ where: { id: app.mpWorkId }, select: { id: true, workId: true, status: true } })
-  if (!work || work.workId !== release.workId || work.status === 'banned') throw new MpApiError('MP_NOT_PLAYABLE')
+  const work = await prisma.mpWork.findFirst({
+    where: { id: app.mpWorkId, work: { deletedAt: null } },
+    select: { id: true, workId: true, status: true },
+  })
+  if (!work || work.workId !== release.workId || work.status === 'banned' || work.status === 'offline') {
+    throw new MpApiError('MP_NOT_PLAYABLE')
+  }
 
   const nowSec = Math.floor(Date.now() / 1000)
   const entries = await Promise.all(Object.entries(manifest.media).map(async ([id, entry]) => [id, await signMediaEntry(entry, nowSec)] as const))
-  const achievements = await Promise.all(meta.achievements.map(async (achievement) => ({
-    ...achievement,
-    icon: achievement.icon?.startsWith('mp/releases/') ? await mpMediaUrl(achievement.icon, nowSec) : achievement.icon,
-  })))
+  const achievements = await Promise.all(meta.achievements.map(async (achievement) => {
+    let icon = achievement.icon
+    if (icon?.startsWith('mp:')) {
+      const imgKey = manifest.media[icon.slice(3)]?.files.img
+      icon = imgKey ? await mpMediaUrl(imgKey, nowSec) : null
+    } else if (icon?.startsWith('mp/releases/')) {
+      icon = await mpMediaUrl(icon, nowSec)
+    }
+    return { ...achievement, icon }
+  }))
   return {
     releaseId: release.id,
     version: release.version,

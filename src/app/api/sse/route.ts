@@ -3,7 +3,9 @@ import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError, getRequestId } from '@/lib/api-errors'
 import { getProjectChannel, listEventsAfter } from '@/lib/task/publisher'
 import { isErrorResponse, requireProjectAuthLight, requireUserAuth } from '@/lib/api-auth'
+import { getWorkspaceActor } from '@/lib/collaboration/access'
 import { TASK_EVENT_TYPE, TASK_SSE_EVENT_TYPE, type SSEEvent } from '@/lib/task/types'
+import { sanitizePublicLifecycleEvent } from '@/lib/task/public-presentation'
 import { getSharedSubscriber } from '@/lib/sse/shared-subscriber'
 import { prisma } from '@/lib/prisma'
 import { coerceTaskIntent } from '@/lib/task/intent'
@@ -102,6 +104,9 @@ export const GET = apiHandler(async (request: NextRequest) => {
     : await requireProjectAuthLight(projectId)
   if (isErrorResponse(authResult)) return authResult
   const { session } = authResult
+  if (projectId === 'global-asset-hub' && getWorkspaceActor(session).assetLibraryRestricted) {
+    throw new ApiError('FORBIDDEN', { message: '当前账号无权访问资产库事件流。' })
+  }
 
   const channel = getProjectChannel(projectId)
   const sharedSubscriber = getSharedSubscriber()
@@ -128,24 +133,36 @@ export const GET = apiHandler(async (request: NextRequest) => {
         details: {
           lastEventId: lastEventId || 0}})
 
+      const isGlobalAssetHub = projectId === 'global-asset-hub'
+      const isVisibleToCaller = (event: SSEEvent) => (
+        isPublicTaskApiVisible(event)
+        && (!isGlobalAssetHub || event.userId === session.user.id)
+      )
+
       const safeEnqueue = (chunk: string) => {
-        if (closed) return
-        controller.enqueue(encoder.encode(chunk))
+        if (closed || signal.aborted) return
+        try {
+          controller.enqueue(encoder.encode(chunk))
+        } catch {
+          void close()
+        }
       }
 
       const close = async () => {
         if (closed) return
         closed = true
-        try {
-          await unsubscribe?.()
-        } catch {}
-        logger.info({
-          action: 'sse.disconnect',
-          message: 'sse connection closed'})
         if (timer) {
           clearInterval(timer)
           timer = null
         }
+        const unsub = unsubscribe
+        unsubscribe = null
+        try {
+          await unsub?.()
+        } catch {}
+        logger.info({
+          action: 'sse.disconnect',
+          message: 'sse connection closed'})
         try {
           controller.close()
         } catch {}
@@ -154,18 +171,72 @@ export const GET = apiHandler(async (request: NextRequest) => {
 
       signal.addEventListener('abort', () => {
         void close()
+      }, { once: true })
+
+      // Subscribe BEFORE reading DB replay/snapshot so events published during
+      // the DB query are buffered rather than dropped in the replay→live gap.
+      let replaying = true
+      const bufferedMessages: string[] = []
+      const seenEventIds = new Set<number>()
+      let maxReplayedEventId = lastEventId > 0 ? lastEventId : 0
+
+      const dispatchMessage = (message: string) => {
+        try {
+          const event = JSON.parse(message) as SSEEvent
+          const numericId = Number(event.id)
+          if (Number.isFinite(numericId) && numericId > 0) {
+            if (seenEventIds.has(numericId) || (lastEventId > 0 && numericId <= maxReplayedEventId)) {
+              return
+            }
+            seenEventIds.add(numericId)
+          }
+          if (isVisibleToCaller(event)) {
+            safeEnqueue(formatSSE(sanitizePublicLifecycleEvent(event)))
+          }
+        } catch {
+          // Drop malformed non-JSON messages instead of forwarding raw unsanitized text.
+        }
+      }
+
+      const sub = await sharedSubscriber.addChannelListener(channel, (message) => {
+        if (replaying) {
+          if (bufferedMessages.length < 2000) {
+            bufferedMessages.push(message)
+          }
+          return
+        }
+        dispatchMessage(message)
       })
+      if (closed || signal.aborted) {
+        await sub().catch(() => {})
+        return
+      }
+      unsubscribe = sub
 
       if (lastEventId > 0) {
-        const missed = await listEventsAfter(projectId, lastEventId, 5000)
+        const missed = await listEventsAfter(
+          projectId,
+          lastEventId,
+          5000,
+          isGlobalAssetHub ? session.user.id : undefined,
+        )
+        if (closed || signal.aborted) {
+          await close()
+          return
+        }
         logger.info({
           action: 'sse.replay',
           message: 'sse replay sent',
           details: {
             fromEventId: lastEventId,
             count: missed.length}})
-        for (const event of missed.filter(isPublicTaskApiVisible)) {
-          safeEnqueue(formatSSE(event))
+        for (const event of missed.filter(isVisibleToCaller)) {
+          const numericId = Number(event.id)
+          if (Number.isFinite(numericId) && numericId > 0) {
+            seenEventIds.add(numericId)
+            if (numericId > maxReplayedEventId) maxReplayedEventId = numericId
+          }
+          safeEnqueue(formatSSE(sanitizePublicLifecycleEvent(event)))
         }
       } else {
         const snapshotEvents = await listActiveLifecycleSnapshot({
@@ -173,28 +244,32 @@ export const GET = apiHandler(async (request: NextRequest) => {
           episodeId,
           userId: session.user.id,
           limit: 500})
+        if (closed || signal.aborted) {
+          await close()
+          return
+        }
         logger.info({
           action: 'sse.active_snapshot',
           message: 'sse active snapshot sent',
           details: {
             count: snapshotEvents.length}})
         for (const event of snapshotEvents) {
-          if (isPublicTaskApiVisible(event)) {
-            safeEnqueue(formatSSE(event))
+          const numericId = Number(event.id)
+          if (Number.isFinite(numericId) && numericId > 0) {
+            seenEventIds.add(numericId)
+          }
+          if (isVisibleToCaller(event)) {
+            safeEnqueue(formatSSE(sanitizePublicLifecycleEvent(event)))
           }
         }
       }
 
-      unsubscribe = await sharedSubscriber.addChannelListener(channel, (message) => {
-        try {
-          const event = JSON.parse(message) as SSEEvent
-          if (isPublicTaskApiVisible(event)) {
-            safeEnqueue(formatSSE(event))
-          }
-        } catch {
-          safeEnqueue(`data: ${message}\n\n`)
-        }
-      })
+      replaying = false
+      for (const message of bufferedMessages) {
+        if (closed || signal.aborted) break
+        dispatchMessage(message)
+      }
+      bufferedMessages.length = 0
 
       timer = setInterval(() => safeEnqueue(formatHeartbeat()), 15_000)
     },

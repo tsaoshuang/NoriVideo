@@ -28,6 +28,7 @@ export {
   getUserCostDetails,
   getUserCostSummary,
   getVisibleUserTotalSpent,
+  stripInternalBillingMetadata,
 } from './reporting'
 export { addBalance, getBalance, getSpendableBalance } from './ledger'
 export {

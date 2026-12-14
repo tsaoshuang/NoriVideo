@@ -50,6 +50,8 @@ export async function handleCanvasGenerationTask(job: Job<TaskJobData>) {
       canvasId: payload.canvasId,
       nodeId: payload.nodeId,
       superseded: true,
+      skippedBilling: true,
+      actualQuantity: 0,
     }
   }
 

@@ -7,5 +7,5 @@ export function HomeHeadline({ lines, label, english = false }: { lines: readonl
       return element
     })
   }
-  return <h1 id="lm-hero-title" className="lm-headline" aria-label={label}><span className="lm-headline-line">{renderLine(lines[0])}</span><span className="lm-headline-line">{renderLine(lines[1])}</span></h1>
+  return <h1 id="lm-hero-title" className="lm-headline fos-display" aria-label={label}><span className="lm-headline-line">{renderLine(lines[0])}</span><span className="lm-headline-line">{renderLine(lines[1])}</span></h1>
 }

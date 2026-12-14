@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
+import { setAccountActorContext } from '@/lib/account/request-context'
+import { getWorkspaceActor } from '@/lib/collaboration/access'
+import { InsufficientBalanceError } from '@/lib/billing/errors'
 import { getUserModelConfig } from '@/lib/config-service'
 import { logError } from '@/lib/logging/core'
 import {
@@ -17,6 +20,8 @@ import {
 export const POST = apiHandler(async (request: NextRequest) => {
   const authResult = await requireUserAuth()
   if (isErrorResponse(authResult)) return authResult
+  const actor = getWorkspaceActor(authResult.session)
+  setAccountActorContext(actor.actorId, actor.workspaceOwnerId)
 
   const form = await request.formData()
   const files = form
@@ -72,6 +77,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
     })
     return NextResponse.json({ prompt })
   } catch (error) {
+    if (error instanceof ApiError || error instanceof InsufficientBalanceError) {
+      throw error
+    }
     logError('[Project Style Analysis] 画风参考解析失败', error)
     throw new ApiError('INTERNAL_ERROR', {
       code: 'STYLE_REFERENCE_ANALYSIS_FAILED',

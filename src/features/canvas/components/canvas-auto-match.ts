@@ -27,9 +27,9 @@ const CATEGORY_ORDER: Record<FrameosAssetCategory, number> = {
 const MEDIA_ORDER: Record<CanvasMentionMediaType, number> = { image: 0, video: 1, audio: 2 }
 
 /**
- * One-click reference matching: select project assets whose official name or
- * alias appears in the prompt. Selection only — the caller wires nodes and
- * references; this never rewrites prompt text.
+ * One-click reference matching selects assets supplied by the current canvas
+ * candidate set whose official name or alias appears in the prompt. Selection
+ * only — the caller wires nodes and references; this never rewrites prompt text.
  *
  * Safety rules over the legacy substring behaviour:
  * - quoted dialogue (“” ‘’ 「」 "" '') is spoken text and never matches;

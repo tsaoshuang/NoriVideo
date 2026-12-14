@@ -43,4 +43,24 @@ describe('TOS bucketed object URL signing', () => {
     expect(second.searchParams.get('response-cache-control')).toBe('private, max-age=86400')
     expect(second.searchParams.get('X-Tos-Signature')).not.toBe(first.searchParams.get('X-Tos-Signature'))
   })
+
+  it('signs direct single-PUT object URLs independently from multipart part URLs', async () => {
+    const provider = new TosStorageProvider()
+    const putUrl = new URL(await provider.getSignedPutObjectUrl({ key: 'images/video.mp4', expiresInSeconds: 7200 }))
+    const partUrl = new URL(await provider.getSignedMultipartPartUrl({
+      key: 'images/video.mp4',
+      uploadId: 'upload-1',
+      partNumber: 1,
+      expiresInSeconds: 7200,
+    }))
+    expect(putUrl.origin).toBe('https://media.tos.example.com')
+    expect(putUrl.pathname).toBe('/images/video.mp4')
+    expect(putUrl.searchParams.get('X-Tos-Algorithm')).toBe('TOS4-HMAC-SHA256')
+    expect(putUrl.searchParams.get('X-Tos-SignedHeaders')).toBe('host')
+    expect(putUrl.searchParams.get('X-Tos-Expires')).toBe('7200')
+    expect(putUrl.searchParams.get('uploadId')).toBeNull()
+    expect(putUrl.searchParams.get('partNumber')).toBeNull()
+    expect(putUrl.searchParams.get('X-Tos-Signature')).toMatch(/^[a-f0-9]{64}$/)
+    expect(putUrl.searchParams.get('X-Tos-Signature')).not.toBe(partUrl.searchParams.get('X-Tos-Signature'))
+  })
 })

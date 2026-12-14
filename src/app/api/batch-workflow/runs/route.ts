@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
-import { isErrorResponse, requireProjectAuthLight, requireUserAuth } from '@/lib/api-auth'
+import { isErrorResponse, requireProjectAuthLight, requireUserAuth, type AuthSession } from '@/lib/api-auth'
+import { hasAccountPermissions, isManagementRole, normalizeAccountRole } from '@/lib/account/permissions'
 import { setAccountActorContext } from '@/lib/account/request-context'
 import { findHiddenProjectIds, getWorkspaceActor, projectReadWhere } from '@/lib/collaboration/access'
 import { prisma } from '@/lib/prisma'
+import { assertWorkspaceBatchSizeAllowed } from '@/lib/payments/entitlements'
 import { createBatchRun, findActiveBatchProjectIds, listBatchRuns, mapBatchRunRow } from '@/lib/batch-workflow/service'
 import {
   BATCH_RUN_MODE_VALUES,
@@ -19,6 +21,11 @@ import {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isWorkflowAdmin(session: AuthSession): boolean {
+  const role = normalizeAccountRole(session.user.role)
+  return isManagementRole(role) && hasAccountPermissions(session.user, ['admin'])
 }
 
 function normalizeSeedItem(entry: unknown, label: string): BatchRunItemSeedInput {
@@ -212,11 +219,19 @@ export const POST = apiHandler(async (request: NextRequest) => {
   if (body.stageSkillOverrides !== undefined && body.stageSkillOverrides !== null && !isPlainObject(body.stageSkillOverrides)) {
     throw new ApiError('INVALID_PARAMS', { message: 'stageSkillOverrides 必须为对象或 null。' })
   }
+  if (
+    isPlainObject(body.stageSkillOverrides)
+    && Object.values(body.stageSkillOverrides).some((val) => typeof val === 'string' && val.trim().length > 0)
+    && !isWorkflowAdmin(session)
+  ) {
+    throw new ApiError('FORBIDDEN', { message: '仅管理员可自定义工作流阶段 Skill 绑定。' })
+  }
   if (body.stageParams !== undefined && body.stageParams !== null && !isPlainObject(body.stageParams)) {
     throw new ApiError('INVALID_PARAMS', { message: 'stageParams 必须为对象或 null。' })
   }
 
   const items = normalizeRunItems(body)
+  await assertWorkspaceBatchSizeAllowed(actor.workspaceOwnerId, items.length)
 
   const input: CreateBatchRunInput = {
     projectId: project.id,

@@ -8,6 +8,7 @@ import { MpApiError } from './errors'
 import { mergeSaveState, normalizeSaveState, type SaveState } from './save-merge'
 
 export const MP_SAVE_LIMIT = { windowSeconds: 60, maxRequests: 30 }
+export const MP_RATING_LIMIT = { windowSeconds: 60, maxRequests: 20 }
 export const MP_REPORT_LIMIT = { windowSeconds: 86400, maxRequests: 10 }
 
 const REPORT_REASONS = ['vulgar', 'violence', 'politics', 'copyright', 'minor', 'other'] as const
@@ -42,8 +43,8 @@ function readProgress(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0
 }
 
-function readEndingsGot(value: unknown): number {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0
+function countEndings(profile: SaveState['profile']): number {
+  return Array.isArray(profile?.endings) ? profile.endings.length : 0
 }
 
 export async function getSave(slug: string, consumerId: string) {
@@ -57,16 +58,24 @@ export async function putSave(slug: string, consumerId: string, body: SavePutBod
   const baseRev = body.baseRev
   if (typeof baseRev !== 'number' || !Number.isInteger(baseRev) || baseRev < 0) throw new MpApiError('MP_VALIDATION', { message: '存档版本无效' })
   const releaseId = typeof body.releaseId === 'string' ? body.releaseId.trim() : ''
-  if (!releaseId) throw new MpApiError('MP_VALIDATION', { message: '缺少版本信息' })
+  if (!releaseId || releaseId.length > 191) throw new MpApiError('MP_VALIDATION', { message: '缺少版本信息' })
   const work = await workBySlug(slug)
+  if (work.status !== 'live') throw new MpApiError('MP_NOT_PLAYABLE')
+  if (releaseId !== work.liveReleaseId) {
+    const ownedRelease = await prisma.storyRelease.findFirst({
+      where: { id: releaseId, workId: work.workId },
+      select: { id: true },
+    })
+    if (!ownedRelease) throw new MpApiError('MP_VALIDATION', { message: '版本不属于当前作品' })
+  }
   const client = normalizeSaveState(body)
   const progress = readProgress(body.progress)
-  const endingsGot = readEndingsGot(body.endingsGot)
   const where = { consumerId_mpWorkId: { consumerId, mpWorkId: work.id } }
 
   const outcome = await withCreateRetry(() => prisma.$transaction(async (tx) => {
     const row = await tx.consumerSave.findUnique({ where })
     if (!row) {
+      const endingsGot = countEndings(client.profile)
       await tx.consumerSave.create({
         data: { consumerId, mpWorkId: work.id, releaseId, profile: toJson(client.profile), saves: toJson(client.saves), permanent: toJson(client.permanent), rev: 1, progress, endingsGot },
       })
@@ -76,6 +85,7 @@ export async function putSave(slug: string, consumerId: string, body: SavePutBod
     const merged = baseRev !== row.rev
     const state = merged ? mergeSaveState(row, body) : client
     const rev = row.rev + 1
+    const endingsGot = countEndings(state.profile)
     await tx.consumerSave.update({
       where: { id: row.id },
       data: { releaseId, profile: toJson(state.profile), saves: toJson(state.saves), permanent: toJson(state.permanent), rev, progress, endingsGot, lastPlayedAt: new Date() },
@@ -151,26 +161,39 @@ export async function setRating(slug: string, consumerId: string, score: unknown
   if (typeof score !== 'number' || !Number.isInteger(score) || score < 1 || score > 5) throw new MpApiError('MP_VALIDATION', { message: '评分需要 1–5 分' })
   const validScore = score
   const work = await workBySlug(slug)
+  if (work.status !== 'live') throw new MpApiError('MP_INVALID_STATE', { message: '作品上线后才可评分' })
   const where = { consumerId_mpWorkId: { consumerId, mpWorkId: work.id } }
 
   await withCreateRetry(() => prisma.$transaction(async (tx) => {
-    const existing = await tx.consumerRating.findUnique({ where })
-    if (!existing) {
-      await tx.consumerRating.create({ data: { consumerId, mpWorkId: work.id, score: validScore } })
-      await tx.mpWork.update({ where: { id: work.id }, data: { ratingCount: { increment: 1 }, ratingSum: { increment: validScore } } })
-    } else {
-      await tx.consumerRating.update({ where: { id: existing.id }, data: { score: validScore } })
-      await tx.mpWork.update({ where: { id: work.id }, data: { ratingSum: { increment: validScore - existing.score } } })
+    if (typeof (tx as unknown as { $queryRaw?: unknown }).$queryRaw === 'function') {
+      await tx.$queryRaw(Prisma.sql`SELECT id FROM mp_works WHERE id = ${work.id} FOR UPDATE`)
     }
-    const totals = await tx.mpWork.findUnique({ where: { id: work.id }, select: { ratingCount: true, ratingSum: true } })
-    const site = await tx.mpWork.aggregate({ _sum: { ratingCount: true, ratingSum: true } })
-    const siteCount = site._sum.ratingCount ?? 0
-    const priorMean = siteCount > 0 ? (site._sum.ratingSum ?? 0) / siteCount : 4.0
-    const count = totals?.ratingCount ?? 0
-    const mean = count > 0 ? (totals?.ratingSum ?? 0) / count : 0
+    await tx.consumerRating.upsert({
+      where,
+      create: { consumerId, mpWorkId: work.id, score: validScore },
+      update: { score: validScore },
+    })
+    const agg = await tx.consumerRating.aggregate({
+      where: { mpWorkId: work.id },
+      _count: { _all: true },
+      _sum: { score: true },
+    })
+    const count = agg._count._all ?? 0
+    const sum = agg._sum.score ?? 0
+    const site = await tx.mpWork.aggregate({
+      where: { id: { not: work.id } },
+      _sum: { ratingCount: true, ratingSum: true },
+    })
+    const siteCount = (site._sum.ratingCount ?? 0) + count
+    const siteSum = (site._sum.ratingSum ?? 0) + sum
+    const priorMean = siteCount > 0 ? siteSum / siteCount : 4.0
+    const mean = count > 0 ? sum / count : 0
     const m = MP_RATING_PRIOR_M
     const ratingScore = (count / (count + m)) * mean + (m / (count + m)) * priorMean
-    await tx.mpWork.update({ where: { id: work.id }, data: { ratingScore } })
+    await tx.mpWork.update({
+      where: { id: work.id },
+      data: { ratingCount: count, ratingSum: sum, ratingScore },
+    })
   }))
 
   return { score: validScore }

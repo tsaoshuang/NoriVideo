@@ -146,7 +146,7 @@ export async function creatorStats(workId: string, range: string | null): Promis
         orderBy: { _count: { nodeId: 'desc' } },
         take: 10,
       }),
-      prisma.mpChannel.findMany({ where: { mpWorkId: work.id, archived: false }, orderBy: { createdAt: 'desc' } }),
+      prisma.mpChannel.findMany({ where: { mpWorkId: work.id, kind: 'creator', archived: false }, orderBy: { createdAt: 'desc' } }),
     ])
     const players = Number(playersRaw[0]?.players ?? 0)
     const sums = dailyRows.reduce((acc, row) => ({

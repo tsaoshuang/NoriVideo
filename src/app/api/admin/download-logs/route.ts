@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server'
-import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
+import { requireSuperAdminAuth, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler } from '@/lib/api-errors'
 import { readAllLogs } from '@/lib/logging/file-writer'
 
 export const dynamic = 'force-dynamic'
 
-// GET - 下载所有日志
+// GET - 下载所有日志（仅超级管理员）
 export const GET = apiHandler(async () => {
-    const authResult = await requireUserAuth()
+    const authResult = await requireSuperAdminAuth()
     if (isErrorResponse(authResult)) return authResult
 
     const logs = await readAllLogs()

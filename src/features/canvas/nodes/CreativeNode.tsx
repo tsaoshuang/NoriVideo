@@ -104,16 +104,39 @@ function EmptyMedia({ type }: { type: string }) {
   return <div className="nori-canvas-empty-media"><Icon /><span>（空{type === 'video' ? '视频' : type === 'audio' ? '音频' : type === 'model3d' ? '3D 模型' : '图片'}节点）</span></div>
 }
 
-function ReferencePreview({ reference }: { reference: CanvasGenerationReferenceSummary }) {
-  const src = toDisplayImageUrl(reference.previewUrl || null)
-  if (src && reference.type === 'image') {
-    return <CanvasPreviewImage src={src} alt="" fill sizes="34px" style={{ objectFit: 'cover' }} />
+export function ReferencePreview({ reference }: { reference: CanvasGenerationReferenceSummary }) {
+  const thumbnailUrl = reference.type === 'image'
+    ? toCanvasDisplayImageUrl(reference.previewUrl || null, 480)
+    : null
+  const fallbackUrl = toDisplayImageUrl(reference.previewUrl || null)
+  const [failedThumbnailUrl, setFailedThumbnailUrl] = useState<string | null>(null)
+  useEffect(() => {
+    setFailedThumbnailUrl(null)
+  }, [reference.previewUrl])
+
+  if (thumbnailUrl && reference.type === 'image') {
+    const src = failedThumbnailUrl === thumbnailUrl && fallbackUrl ? fallbackUrl : thumbnailUrl
+    return (
+      <CanvasPreviewImage
+        priority
+        src={src}
+        alt=""
+        fill
+        sizes="34px"
+        style={{ objectFit: 'cover' }}
+        onError={() => {
+          if (fallbackUrl && fallbackUrl !== thumbnailUrl) {
+            setFailedThumbnailUrl(thumbnailUrl)
+          }
+        }}
+      />
+    )
   }
-  if (src && reference.type === 'video') {
+  if (fallbackUrl && reference.type === 'video') {
     const poster = toVideoPosterUrl(reference.previewUrl, 480)
     return poster
-      ? <CanvasPosterImage src={poster} alt="" loading="lazy" decoding="async" />
-      : <video src={toPlayableVideoUrl(reference.previewUrl) || src} muted playsInline preload="none" />
+      ? <CanvasPosterImage priority src={poster} alt="" decoding="async" />
+      : <video src={toPlayableVideoUrl(reference.previewUrl) || fallbackUrl} muted playsInline preload="none" />
   }
   const Icon = reference.type === 'audio' ? Music2 : reference.type === 'video' ? Film : ImageIcon
   return <Icon />
@@ -152,6 +175,11 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
   const [imageUrl, setImageUrl] = useState(() => toCanvasDisplayImageUrl(imageSource, 480))
   const imageContainerRef = useRef<HTMLDivElement>(null)
   const videoUrl = toPlayableVideoUrl(data.videoUrl || data.contentUrl || null)
+  const generatedVideoPoster = mediaType === 'video' ? toVideoPosterUrl(data.videoUrl || data.contentUrl, 480) : null
+  const videoPoster = (data.origin === 'generate' ? generatedVideoPoster || imageUrl : imageUrl || generatedVideoPoster) || undefined
+  const versionCount = Math.max(data.historyCount || 0, data.history?.length || 0)
+  const currentVideoIndex = data.history?.findIndex((item) => item.url && (item.url === data.videoUrl || item.url === data.contentUrl)) ?? -1
+  const videoVersionLabel = currentVideoIndex >= 0 && versionCount < 40 ? `当前 V${versionCount - currentVideoIndex}` : '当前版本'
   const audioUrl = toDisplayImageUrl(data.audioUrl || data.contentUrl || null)
   const hasContent = mediaType === 'text'
     ? Boolean(data.text?.trim())
@@ -273,7 +301,7 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
     scheduleImageWidthRef.current?.()
   }, [zoomBucket])
   useLayoutEffect(() => {
-    if (!chromeVisible || mediaType !== 'image') return
+    if (!chromeVisible || (mediaType !== 'image' && mediaType !== 'video')) return
     const toolbar = toolbarRef.current?.parentElement
     if (!toolbar) return
     const surface = toolbar.closest('.nori-canvas-workspace')
@@ -281,12 +309,14 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
     const node = surface.querySelector(`.react-flow__node[data-id="${id}"]`)
     const flowViewport = surface.querySelector('.react-flow__viewport')
     const chrome = surface.querySelector('.nori-canvas-chrome')
+    const rail = surface.querySelector('.nori-canvas-tool-rail')
     if (!(node instanceof HTMLElement)) return
     let frame = 0
     let lastLeft = Number.parseFloat(toolbar.style.left) || 0
     let lastTop = Number.parseFloat(toolbar.style.top) || 0
     let cachedSurfaceBounds: DOMRect | null = null
     let cachedTopBoundary = 0
+    let cachedRailBounds: DOMRect | null = null
     const refreshStaticBounds = () => {
       const bounds = surface.getBoundingClientRect()
       cachedSurfaceBounds = bounds
@@ -294,6 +324,10 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
       cachedTopBoundary = chromeBounds && chromeBounds.bottom > bounds.top
         ? chromeBounds.bottom
         : bounds.top
+      const railBounds = rail?.getBoundingClientRect()
+      cachedRailBounds = railBounds && railBounds.width > 0 && railBounds.height > 0
+        ? railBounds
+        : null
     }
     refreshStaticBounds()
     const keepVisible = () => {
@@ -321,17 +355,39 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
       // NodeToolbar's internal measurements can lag behind the real node DOM.
       const naturalLeft = toolbarBounds.left - currentLeft / parentScaleX
       const naturalTop = toolbarBounds.top - currentTop / parentScaleY
-      const desiredCenter = Math.min(
-        Math.max(nodeBounds.left + nodeBounds.width / 2, bounds.left + margin + toolbarBounds.width / 2),
-        bounds.right - margin - toolbarBounds.width / 2,
-      )
       const topBoundary = cachedTopBoundary || bounds.top
       let desiredTop = nodeBounds.top - 26 - toolbarBounds.height
       if (desiredTop < topBoundary + margin) {
-        desiredTop = nodeBounds.bottom + margin
+        // Video nodes anchor CanvasGenerator below nodeBounds.bottom, so keep
+        // the toolbar above unless the node itself sits behind the top chrome.
+        desiredTop = mediaType === 'video' && nodeBounds.bottom >= topBoundary + margin
+          ? topBoundary + margin
+          : nodeBounds.bottom + margin
       }
       desiredTop = Math.min(desiredTop, bounds.bottom - margin - toolbarBounds.height)
-      desiredTop = Math.max(desiredTop, bounds.top + margin)
+      desiredTop = Math.max(desiredTop, topBoundary + margin)
+      let desiredCenter = Math.min(
+        Math.max(nodeBounds.left + nodeBounds.width / 2, bounds.left + margin + toolbarBounds.width / 2),
+        bounds.right - margin - toolbarBounds.width / 2,
+      )
+      const railBounds = cachedRailBounds
+      if (railBounds) {
+        const toolbarLeft = desiredCenter - toolbarBounds.width / 2
+        const toolbarRight = desiredCenter + toolbarBounds.width / 2
+        const overlapsHorizontally = toolbarLeft < railBounds.right + margin && toolbarRight > railBounds.left - margin
+        const overlapsVertically = desiredTop < railBounds.bottom + margin && desiredTop + toolbarBounds.height > railBounds.top - margin
+        if (overlapsHorizontally && overlapsVertically) {
+          const rightShiftCenter = railBounds.right + margin + toolbarBounds.width / 2
+          if (rightShiftCenter + toolbarBounds.width / 2 <= bounds.right - margin) {
+            desiredCenter = rightShiftCenter
+          } else {
+            desiredTop = Math.min(
+              mediaType === 'video' ? railBounds.bottom + margin : nodeBounds.bottom + margin,
+              bounds.bottom - margin - toolbarBounds.height,
+            )
+          }
+        }
+      }
       const nextLeft = (desiredCenter - toolbarBounds.width / 2 - naturalLeft) * parentScaleX
       const nextTop = (desiredTop - naturalTop) * parentScaleY
       if (Math.abs(nextLeft - lastLeft) > 1) {
@@ -353,6 +409,7 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
     resizeObserver.observe(toolbar)
     resizeObserver.observe(node)
     resizeObserver.observe(surface)
+    if (rail) resizeObserver.observe(rail)
     const transformObserver = new MutationObserver(schedule)
     const renderer = toolbar.parentElement
     transformObserver.observe(toolbar, { attributes: true, attributeFilter: ['style'] })
@@ -388,7 +445,7 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
         lineClassName="nori-canvas-resize-line"
         handleClassName="nori-canvas-resize-handle"
       />
-      <NodeToolbar isVisible={chromeVisible && (actions.length > 0 || canReplaceContent)} position={Position.Top} offset={26} className={`nori-canvas-node-toolbar nori-canvas-node-toolbar--${mediaType}${mediaType === 'image' || mediaType === 'video' || mediaType === 'model_3d' ? ' nori-force-dark' : ''} nodrag nowheel`} onPointerDown={(event) => event.stopPropagation()}>
+      <NodeToolbar isVisible={chromeVisible && (actions.length > 0 || canReplaceContent)} position={Position.Top} offset={26} className={`nori-canvas-node-toolbar nori-canvas-node-toolbar--${mediaType} nodrag nowheel`} onPointerDown={(event) => event.stopPropagation()}>
         <div ref={toolbarRef} className="nori-canvas-node-toolbar-anchor" aria-hidden="true" />
         {canReplaceContent ? (
           <button
@@ -425,7 +482,7 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
               <MoreHorizontal />
             </button>
             {moreActionsOpen ? (
-              <ViewportPopover anchorRef={moreActionsRef} onClose={() => setMoreActionsOpen(false)} width={200} role="menu" aria-label="节点更多操作" className="nori-canvas-node-toolbar-menu">
+              <ViewportPopover anchorRef={moreActionsRef} onClose={() => setMoreActionsOpen(false)} width={200} role="menu" aria-label="节点更多操作" className="nori-canvas-node-toolbar-menu fos-viewport-theme">
                 {overflowActions.map(({ action, title: actionTitle, icon: ActionIcon }) => (
                   <button
                     type="button"
@@ -493,10 +550,11 @@ export const CreativeNode = memo(function CreativeNode(props: NodeProps<CanvasFl
         ) : null}
         {mediaType === 'video' && videoUrl ? (
           <>
-            {videoActive ? <CanvasNodeVideo key={`${videoUrl}:${videoAttempt}`} src={videoUrl} poster={imageUrl || undefined} autoPlay onExpand={() => editor.runNodeAction(id, 'preview')} onLoadedData={() => setVideoFailed(false)} onError={() => setVideoFailed(true)} onPlayingChange={(isPlaying) => { videoPlayingRef.current = isPlaying }} onOffscreenPause={() => setVideoActive(false)} /> : <CanvasNodeVideoPoster posterUrl={imageUrl || toVideoPosterUrl(data.videoUrl || data.contentUrl, 480)} onPlay={() => setVideoActive(true)} />}
+            {videoActive ? <CanvasNodeVideo key={`${videoUrl}:${videoAttempt}`} src={videoUrl} poster={imageUrl || undefined} autoPlay onExpand={() => editor.runNodeAction(id, 'preview')} onLoadedData={() => setVideoFailed(false)} onError={() => setVideoFailed(true)} onPlayingChange={(isPlaying) => { videoPlayingRef.current = isPlaying }} onOffscreenPause={() => setVideoActive(false)} /> : <CanvasNodeVideoPoster posterUrl={videoPoster || null} onPlay={() => setVideoActive(true)} />}
             {videoFailed ? <div className="nori-canvas-video-load-error nodrag nowheel" role="status"><Film /><span>视频已生成，播放加载失败</span><button type="button" onClick={(event) => { event.stopPropagation(); setVideoFailed(false); setVideoAttempt((value) => value + 1) }}><RefreshCw />重新加载</button><button type="button" onClick={() => editor.runNodeAction(id, 'preview')}>打开预览</button></div> : null}
           </>
         ) : null}
+        {mediaType === 'video' && videoUrl && versionCount > 0 ? <small className="canvas-workspace-video-version">{videoVersionLabel}</small> : null}
         {mediaType === 'video' && references.length > 0 ? (
           <div className="nori-canvas-reference-strip nowheel" aria-label={`视频引用素材，共 ${references.length} 项`}>
             <div className="nori-canvas-reference-thumbnails">

@@ -71,6 +71,7 @@
 .lm-eyebrow { display: flex; align-items: center; gap: 10px; margin: 0 0 28px; }
 .lm-eyebrow > i { width: 7px; height: 7px; border-radius: 50%; background: var(--lm-pink); }
 .lm-headline { margin: 0; font-size: 104px; line-height: 1.04; font-weight: 800; letter-spacing: -.03em; }
+.lm-headline.fos-display { font-family: var(--fos-font-display, "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", ui-serif, Georgia, serif); font-weight: 600; letter-spacing: -.01em; }
 .lm-english .lm-headline { font-size: 88px; }
 .lm-headline-line { display: block; white-space: nowrap; }
 .lm-ch { display: inline-block; position: relative; transform-origin: 50% 100%; }

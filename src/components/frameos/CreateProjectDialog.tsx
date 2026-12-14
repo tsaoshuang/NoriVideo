@@ -10,26 +10,53 @@ import { readApiErrorMessage } from '@/lib/api/read-error-message'
 import type { ProjectStyleReferenceDraftFile } from '@/lib/projects/style-reference-contract'
 import type { ProjectStyleReferenceProgressUpdate } from '@/lib/projects/create-project-request'
 import {
+  CREATE_WORKFLOW_DEFAULT_VIDEO_RESOLUTION,
   DEFAULT_WORKFLOW_MODEL_CONFIG,
+  PREFERRED_CREATE_WORKFLOW_VIDEO_MODEL_KEYS,
   VIDEO_UNDERSTANDING_MODEL_OPTIONS,
-  WORKFLOW_STAGES,
-  WORKFLOW_STAGE_META,
-  WORKFLOW_TRACK_DRAMA_REMAKE,
-  WORKFLOW_TRACK_FILM_STYLE_REMAKE,
-  WORKFLOW_TRACK_LABELS,
   WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE,
   normalizeVideoUnderstandingModel,
+  pickCreateWorkflowDefaultImageModelKey,
+  pickCreateWorkflowDefaultTextModelKey,
+  pickCreateWorkflowDefaultVideoModelKey,
   type BatchRunItemSeedInput,
   type BatchRunMode,
+  type ImageAspectRatio,
   type VideoAspectRatio,
-  type VideoUnderstandingModelId,
   type WorkflowModelConfig,
   type WorkflowSkillDTO,
   type WorkflowTemplateDTO,
 } from '@/lib/batch-workflow/types'
+import {
+  WORKFLOW_IMAGE_RATIO_LABELS,
+  WORKFLOW_VIDEO_RATIO_LABELS,
+  normalizeImageAspectRatioForOptions,
+  normalizeVideoAspectRatioForOptions,
+  normalizeVideoDraftForModel,
+  normalizeVideoResolutionForOptions,
+  resolveImageAspectRatioOptions,
+} from '@/components/batch-workflow/model-config-normalize'
+import {
+  resolveVideoModelMeta,
+  resolveVideoSupportGenerateAudio,
+} from '@/components/batch-workflow/workflow-client-utils'
 import type { GenerationConfigOption } from '@/components/batch-workflow/ModelConfigPopover'
-import { MaterialPickerDialog } from './materials/MaterialPickerDialog'
+import { VisualStylePickerModal } from '@/components/batch-workflow/VisualStylePickerModal'
+import { WorkflowSourceInput } from '@/components/batch-workflow/WorkflowSourceInput'
+import {
+  getFeaturedWorkflowVisualStyles,
+  mapVisualStyleToProjectStyle,
+  resolveEffectiveWorkflowVisualStyle,
+} from '@/lib/batch-workflow/visual-styles'
+import { CREATE_COPY, SIMPLE_RUN_MODE_LABEL, SOURCE_COPY } from '@/components/batch-workflow/stage-copy'
+import { readMaterialDurationSec } from '@/components/batch-workflow/source-seed'
+import { ViewportDialogLayer } from './ViewportDialogLayer'
 import type { FrameosMaterialItem } from './materials/contracts'
+import {
+  isUploadCancelledError,
+  uploadVideoMaterialWithMultipart,
+  type VideoMultipartUploadProgress,
+} from '@/lib/frameos/multipart-upload-client'
 import {
   ProjectStyleReferencePicker,
   toProjectStyleReferenceDraftFiles,
@@ -57,7 +84,7 @@ import {
 } from './works/create-project-dialog-focus'
 
 type ScriptSource = 'blank' | 'writer' | 'local' | 'range'
-type WorkflowFirstInputMode = 'video' | 'pasted_script' | 'empty'
+type WorkflowFirstInputMode = 'video' | 'pasted_script'
 
 interface WriterScript {
   id: string
@@ -89,6 +116,7 @@ export interface CreateProjectBatchWorkflowInitialItem {
   sourceVideoFileName?: string | null
   sourceVideoDurationSec?: number | null
   skipVideoAnalysis?: boolean
+  skipScriptRewrite?: boolean
   pastedScript?: string | null
 }
 
@@ -101,6 +129,7 @@ export interface CreateProjectBatchWorkflowPayload {
   initialItem?: CreateProjectBatchWorkflowInitialItem | null
   items?: BatchRunItemSeedInput[]
   pastedScript?: string | null
+  skipScriptRewrite?: boolean
   sourceVideoMaterialId?: string | null
   sourceVideoStorageKey?: string | null
   sourceVideoUrl?: string | null
@@ -203,7 +232,7 @@ const DEFAULT_DRAFT: CreateProjectFormDraft = {
   targetEpisodeCount: 0,
   targetAudience: 'zh-platform',
   videoRatio: '9:16',
-  videoResolution: '720p',
+  videoResolution: CREATE_WORKFLOW_DEFAULT_VIDEO_RESOLUTION,
   episodeDurationMode: 'per-episode',
   episodeDurationValue: 120,
   artStylePrompt: '',
@@ -249,54 +278,16 @@ const FALLBACK_TEMPLATES: readonly WorkflowTemplateDTO[] = [
     userId: null,
     isBuiltin: true,
     slug: 'short-drama-commerce-v2',
-    name: '漫剧 / 短剧带货（5步全能产线）',
+    name: '短剧带货',
     track: WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE,
-    description: '拆解爆款带货视频或剧本 → 爽文反转/闺蜜种草洗稿 → 角色/场景/商品定妆出图 → @资产快节奏分镜 → 批量多 Take 出片。',
+    description: '拆解爆款带货视频或剧本 → 洗稿改编 → 角色/场景/商品定妆出图 → 分镜提示词 → 批量多 Take 出片。',
     isDefault: true,
     stages: [
       { stage: 'script_analysis', label: 'S1 解析', skillSlug: 'sa-commerce-viral-deconstruct', gateMode: 'manual_review', enabled: true },
       { stage: 'script_rewrite', label: 'S2 洗稿', skillSlug: 'rw-commerce-twist-hook', gateMode: 'manual_review', enabled: true },
       { stage: 'asset_extraction', label: 'S3 资产', skillSlug: 'ae-commerce-product-cast', gateMode: 'manual_review', enabled: true },
       { stage: 'storyboard', label: 'S4 分镜', skillSlug: 'sb-seedance-fast-commerce', gateMode: 'manual_review', enabled: true },
-      { stage: 'video_gen', label: 'S5 视频', skillSlug: 'vg-seedance-25-default', gateMode: 'auto', enabled: true },
-    ],
-    createdAt: '',
-    updatedAt: '',
-  },
-  {
-    id: 'builtin-template:drama-remake-v1',
-    userId: null,
-    isBuiltin: true,
-    slug: 'drama-remake-v1',
-    name: '爆款短剧二创',
-    track: WORKFLOW_TRACK_DRAMA_REMAKE,
-    description: '拉片拆解爆款剧作节拍 → 高能二创人设换皮与反转加码 → 漫剧/国漫资产出图 → 高张力正反打分镜 → 批量出片选片。',
-    isDefault: false,
-    stages: [
-      { stage: 'script_analysis', label: 'S1 解析', skillSlug: 'sa-drama-beat-extract', gateMode: 'manual_review', enabled: true },
-      { stage: 'script_rewrite', label: 'S2 洗稿', skillSlug: 'rw-drama-plot-remake', gateMode: 'manual_review', enabled: true },
-      { stage: 'asset_extraction', label: 'S3 资产', skillSlug: 'ae-anime-manhua-assets', gateMode: 'manual_review', enabled: true },
-      { stage: 'storyboard', label: 'S4 分镜', skillSlug: 'sb-drama-cinematic-cuts', gateMode: 'manual_review', enabled: true },
-      { stage: 'video_gen', label: 'S5 视频', skillSlug: 'vg-seedance-25-default', gateMode: 'auto', enabled: true },
-    ],
-    createdAt: '',
-    updatedAt: '',
-  },
-  {
-    id: 'builtin-template:film-style-remake-v1',
-    userId: null,
-    isBuiltin: true,
-    slug: 'film-style-remake-v1',
-    name: '影视风格翻拍',
-    track: WORKFLOW_TRACK_FILM_STYLE_REMAKE,
-    description: '精细解析原片视听调度与影调 → 电影美学迁移重构 → 35mm 电影级定妆与置景出图 → 长镜头推轨分镜 → 高清出片。',
-    isDefault: false,
-    stages: [
-      { stage: 'script_analysis', label: 'S1 解析', skillSlug: 'sa-film-cinematography-parse', gateMode: 'manual_review', enabled: true },
-      { stage: 'script_rewrite', label: 'S2 洗稿', skillSlug: 'rw-film-style-transfer', gateMode: 'manual_review', enabled: true },
-      { stage: 'asset_extraction', label: 'S3 资产', skillSlug: 'ae-cinematic-realism-assets', gateMode: 'manual_review', enabled: true },
-      { stage: 'storyboard', label: 'S4 分镜', skillSlug: 'sb-film-longtake-grammar', gateMode: 'manual_review', enabled: true },
-      { stage: 'video_gen', label: 'S5 视频', skillSlug: 'vg-seedance-25-default', gateMode: 'auto', enabled: true },
+      { stage: 'video_gen', label: 'S5 视频', skillSlug: '', gateMode: 'auto', enabled: true },
     ],
     createdAt: '',
     updatedAt: '',
@@ -304,24 +295,75 @@ const FALLBACK_TEMPLATES: readonly WorkflowTemplateDTO[] = [
 ]
 
 const FALLBACK_SKILL_NAMES: Readonly<Record<string, string>> = {
-  'sa-commerce-viral-deconstruct': '爆款带货拉片拆解',
-  'sa-drama-beat-extract': '短剧剧作节拍拆解',
-  'sa-film-cinematography-parse': '影视视听影调拆解',
-  'rw-commerce-twist-hook': '爽文反转带货洗稿',
-  'rw-commerce-bestie-talk': '闺蜜种草对话洗稿',
-  'rw-drama-plot-remake': '爆款短剧高能二创',
-  'rw-film-style-transfer': '电影美学风格迁移',
-  'ae-commerce-product-cast': '商业短剧人设与商品定妆',
-  'ae-anime-manhua-assets': '国漫/漫剧角色场景资产',
-  'ae-cinematic-realism-assets': '35mm 电影实拍资产',
-  'sb-seedance-fast-commerce': '快节奏带货 @资产分镜',
-  'sb-drama-cinematic-cuts': '强冲突正反打分镜',
-  'sb-film-longtake-grammar': '电影感推轨长镜头分镜',
-  'vg-seedance-25-default': '批量多 Take 视频生成',
+  'sa-commerce-viral-deconstruct': 'S1-视频剧本分析与台词说话人校正',
+  'sa-drama-beat-extract': 'S1-视频剧本分析与台词说话人校正',
+  'sa-film-cinematography-parse': 'S1-视频剧本分析与台词说话人校正',
+  'skill-s1-fui894': 'S1-视频剧本分析与台词说话人校正',
+  'rw-commerce-twist-hook': 'S2-带货短剧洗稿',
+  'rw-commerce-bestie-talk': 'S2-带货短剧洗稿',
+  'rw-drama-plot-remake': 'S2-带货短剧洗稿',
+  'rw-film-style-transfer': 'S2-带货短剧洗稿',
+  'skill-s2-ockr9r': 'S2-带货短剧洗稿',
+  'ae-commerce-product-cast': 'S3-实体归并与无限数量视觉资产提取',
+  'ae-anime-manhua-assets': 'S3-实体归并与无限数量视觉资产提取',
+  'ae-cinematic-realism-assets': 'S3-实体归并与无限数量视觉资产提取',
+  'skill-s3-cplsdu': 'S3-实体归并与无限数量视觉资产提取',
+  'ae-commerce-product-cast-custom-juhq': 'S3-实体归并与无限数量视觉资产提取',
+  'ae-commerce-product-cast-custom-iau6': 'S3-实体归并与无限数量视觉资产提取',
+  'sb-seedance-fast-commerce': '标准分镜与视频提示词（场景景别融合版）',
+  'sb-drama-cinematic-cuts': '标准分镜与视频提示词（场景景别融合版）',
+  'sb-film-longtake-grammar': '标准分镜与视频提示词（场景景别融合版）',
+  'skill-s4-sdn2je': '标准分镜与视频提示词（场景景别融合版）',
 }
 
-const WORKFLOW_ASPECT_RATIOS: readonly VideoAspectRatio[] = ['9:16', '16:9', '3:4', '4:3', '1:1']
-const WORKFLOW_VIDEO_RESOLUTIONS: readonly ('480p' | '720p' | '1080p')[] = ['480p', '720p', '1080p']
+const WORKFLOW_IMAGE_RESOLUTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'auto', label: '智能默认（推荐）' },
+  { value: '1K', label: '1K 标准高清' },
+  { value: '2K', label: '2K 细腻超清' },
+  { value: '4K', label: '4K 极致细节' },
+]
+
+function formatWorkflowVideoResolutionLabel(resolution: string): string {
+  const lower = resolution.trim().toLowerCase()
+  if (lower === '480p') return '480P 极速试片（推荐）'
+  if (lower === '720p') return '720P 高清'
+  if (lower === '1080p') return '1080P 全高清'
+  if (lower === '4k') return '4K 超清'
+  if (lower === '2k') return '2K 超清'
+  return resolution.toUpperCase()
+}
+
+function mapToProjectVideoResolution(
+  resolution: string | null | undefined,
+): CreateProjectDraft['videoResolution'] | null {
+  const lower = (resolution || '').trim().toLowerCase()
+  if (lower === '480p') return '480p'
+  if (lower === '720p') return '720p'
+  if (lower === '1080p') return '1080p'
+  if (lower === '4k') return '4K'
+  return null
+}
+
+function toVideoDraftCaps(model?: GenerationConfigOption | { modelKey: string } | null) {
+  const caps = resolveVideoModelMeta(model)
+  const supportGenerateAudio = resolveVideoSupportGenerateAudio(model, model?.modelKey)
+  return {
+    caps: {
+      ...caps,
+      supportGenerateAudio,
+    },
+    normalizeCaps: {
+      resolutionOptions: caps.resolutionOptions,
+      aspectRatioOptions: caps.aspectRatioOptions,
+      durationOptions: caps.durationOptions,
+      minDurationSec: caps.minDurationSec,
+      maxDurationSec: caps.maxDurationSec,
+      firstLastFrame: caps.supportsFirstLastFrame,
+      firstFrame: caps.supportsFirstFrame,
+      supportGenerateAudio,
+    },
+  }
+}
 
 function scriptExtension(file: File) {
   return file.name.split('.').pop()?.toLocaleLowerCase() || ''
@@ -333,32 +375,20 @@ function validateScriptFile(file: File): string | null {
   return null
 }
 
-function formatDurationBadge(seconds?: number | null): string {
-  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return ''
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.round(seconds % 60)
-  return mins > 0 ? `${mins}:${String(secs).padStart(2, '0')}` : `${secs}s`
-}
-
-function readMaterialDurationSec(material: FrameosMaterialItem): number | null {
-  const meta = material.metadata
-  if (!meta || typeof meta !== 'object') return null
-  const raw = Number(meta.durationSec ?? meta.duration ?? meta.durationSeconds)
-  return Number.isFinite(raw) && raw > 0 ? raw : null
-}
-
 const NO_INHERIT_SOURCES: readonly InheritSourceOption[] = []
 
 export function CreateProjectDialog({
   workName,
   currentWorkId = '',
   inheritSources = NO_INHERIT_SOURCES,
+  canManageSkills: canManageSkillsProp,
   onClose,
   onCreate,
 }: {
   workName?: string
   currentWorkId?: string
   inheritSources?: readonly InheritSourceOption[]
+  canManageSkills?: boolean
   onClose: () => void
   onCreate: (
     draft: CreateProjectDraft,
@@ -366,30 +396,44 @@ export function CreateProjectDialog({
     onStyleReferenceProgress: (update: ProjectStyleReferenceProgressUpdate) => void,
   ) => Promise<boolean> | boolean
 }) {
-  const [draft, setDraft] = useState<CreateProjectFormDraft>(DEFAULT_DRAFT)
-  const [batchStep, setBatchStep] = useState<1 | 2>(1)
+  const [draft, setDraft] = useState<CreateProjectFormDraft>(() => ({
+    ...DEFAULT_DRAFT,
+    name: '',
+  }))
+  const [moreOpen, setMoreOpen] = useState(false)
 
   // Step 1: Templates, Skills & Work-level Model Defaults
   const [templates, setTemplates] = useState<WorkflowTemplateDTO[]>([])
   const [allSkills, setAllSkills] = useState<WorkflowSkillDTO[]>([])
+  const [apiCanManageSkills, setApiCanManageSkills] = useState(false)
   const [batchMetaLoading, setBatchMetaLoading] = useState(false)
   const [selectedTemplateId, setSelectedTemplateId] = useState('')
   const [s2SkillOverrideSlug, setS2SkillOverrideSlug] = useState('')
+  const effectiveCanManageSkills = canManageSkillsProp ?? apiCanManageSkills
   const [batchRunMode, setBatchRunMode] = useState<BatchRunMode>('gated')
   const [videoUnderstandingModels, setVideoUnderstandingModels] = useState<GenerationConfigOption[]>([])
   const [textModels, setTextModels] = useState<GenerationConfigOption[]>([])
   const [imageModels, setImageModels] = useState<GenerationConfigOption[]>([])
   const [videoModels, setVideoModels] = useState<GenerationConfigOption[]>([])
-  const [workflowModelConfig, setWorkflowModelConfig] = useState<WorkflowModelConfig>(DEFAULT_WORKFLOW_MODEL_CONFIG)
+  const [workflowModelConfig, setWorkflowModelConfig] = useState<WorkflowModelConfig>(() => ({
+    ...DEFAULT_WORKFLOW_MODEL_CONFIG,
+    imageResolution: '1K',
+    videoModelKey: PREFERRED_CREATE_WORKFLOW_VIDEO_MODEL_KEYS[0],
+    videoResolution: CREATE_WORKFLOW_DEFAULT_VIDEO_RESOLUTION,
+  }))
+  const [workflowDescription, setWorkflowDescription] = useState('')
+  const [stylePickerOpen, setStylePickerOpen] = useState(false)
 
   // Step 2: Optional First Input (Reference Video / Pasted Script / Empty)
   const [firstInputMode, setFirstInputMode] = useState<WorkflowFirstInputMode>('video')
   const [selectedVideoMaterial, setSelectedVideoMaterial] = useState<FrameosMaterialItem | null>(null)
-  const [videoPickerOpen, setVideoPickerOpen] = useState(false)
   const [uploadingVideo, setUploadingVideo] = useState(false)
+  const [videoUploadProgress, setVideoUploadProgress] = useState<VideoMultipartUploadProgress | null>(null)
+  const [uploadingVideoName, setUploadingVideoName] = useState<string | null>(null)
+  const videoUploadAbortRef = useRef<AbortController | null>(null)
   const [pastedScriptText, setPastedScriptText] = useState('')
-  const [firstItemTitle, setFirstItemTitle] = useState('')
-  const videoUploadInputRef = useRef<HTMLInputElement>(null)
+  const [skipScriptRewrite, setSkipScriptRewrite] = useState(false)
+  const [sourceError, setSourceError] = useState<string | null>(null)
 
   // Legacy Episodic Workbench states (preserved intact)
   const [source, setSource] = useState<ScriptSource>('writer')
@@ -439,28 +483,30 @@ export function CreateProjectDialog({
         .then((res) => (res.ok ? res.json() : { templates: [] }))
         .catch(() => ({ templates: [] })),
       apiFetch('/api/batch-workflow/skills', { cache: 'no-store' })
-        .then((res) => (res.ok ? res.json() : { skills: [] }))
-        .catch(() => ({ skills: [] })),
+        .then((res) => (res.ok ? res.json() : { skills: [], canManageSkills: false }))
+        .catch(() => ({ skills: [], canManageSkills: false })),
       apiFetch('/api/frameos/generation-config', { cache: 'no-store' })
         .then((res) => (res.ok ? res.json() : {}))
         .catch(() => ({})),
     ])
       .then(([tplPayload, skillPayload, genConfig]: [
         { templates?: WorkflowTemplateDTO[] },
-        { skills?: WorkflowSkillDTO[] },
+        { skills?: WorkflowSkillDTO[]; canManageSkills?: boolean },
         GenerationConfigResponse,
       ]) => {
         if (!active) return
-        const nextTemplates = Array.isArray(tplPayload.templates) && tplPayload.templates.length > 0
+        const liveTemplates = Array.isArray(tplPayload.templates) && tplPayload.templates.length > 0
           ? tplPayload.templates
-          : [...FALLBACK_TEMPLATES]
+          : []
+        const candidateTemplates = liveTemplates.length > 0 ? liveTemplates : FALLBACK_TEMPLATES
         const nextSkills = Array.isArray(skillPayload.skills) ? skillPayload.skills : []
-        setTemplates(nextTemplates)
+        setTemplates(liveTemplates)
         setAllSkills(nextSkills)
+        setApiCanManageSkills(Boolean(skillPayload.canManageSkills))
         setSelectedTemplateId((curr) => (
-          nextTemplates.some((t) => t.id === curr)
+          candidateTemplates.some((t) => t.id === curr)
             ? curr
-            : nextTemplates.find((t) => t.isDefault)?.id || nextTemplates[0]?.id || ''
+            : candidateTemplates.find((t) => t.isDefault)?.id || candidateTemplates[0]?.id || ''
         ))
 
         const nextVideoUnderstanding = Array.isArray(genConfig.videoUnderstandingModels)
@@ -474,26 +520,32 @@ export function CreateProjectDialog({
         setImageModels(nextImage)
         setVideoModels(nextVideo)
 
-        const pickKey = (list: GenerationConfigOption[], preferred?: string | null, fallback?: string) => {
-          if (preferred && list.some((m) => m.modelKey === preferred && m.available !== false)) return preferred
-          const firstAvail = list.find((m) => m.available !== false)
-          return firstAvail?.modelKey || list[0]?.modelKey || preferred || fallback || ''
-        }
+        const resolvedText = pickCreateWorkflowDefaultTextModelKey(nextText, genConfig.defaults?.textModel)
+        const resolvedImage = pickCreateWorkflowDefaultImageModelKey(nextImage, genConfig.defaults?.imageModel)
+        const resolvedVideo = pickCreateWorkflowDefaultVideoModelKey(nextVideo, genConfig.defaults?.videoModel)
+        const resolvedImageOption = nextImage.find((m) => m.modelKey === resolvedImage) ?? (resolvedImage ? { modelKey: resolvedImage } : null)
+        const resolvedVideoOption = nextVideo.find((m) => m.modelKey === resolvedVideo) ?? (resolvedVideo ? { modelKey: resolvedVideo } : null)
+        const nextImageRatioOptions = resolveImageAspectRatioOptions(resolvedImageOption)
+        const { normalizeCaps: nextVideoNormalizeCaps } = toVideoDraftCaps(resolvedVideoOption)
 
-        const resolvedText = pickKey(nextText, genConfig.defaults?.textModel, DEFAULT_WORKFLOW_MODEL_CONFIG.textModelKey)
-        const resolvedImage = pickKey(nextImage, genConfig.defaults?.imageModel, DEFAULT_WORKFLOW_MODEL_CONFIG.imageModelKey)
-        const resolvedVideo = pickKey(nextVideo, genConfig.defaults?.videoModel, DEFAULT_WORKFLOW_MODEL_CONFIG.videoModelKey)
-        const resolvedRes = genConfig.defaults?.resolution && WORKFLOW_VIDEO_RESOLUTIONS.includes(genConfig.defaults.resolution as '480p' | '720p' | '1080p')
-          ? genConfig.defaults.resolution
-          : DEFAULT_WORKFLOW_MODEL_CONFIG.videoResolution
-
-        setWorkflowModelConfig((prev) => ({
-          ...prev,
-          textModelKey: resolvedText || prev.textModelKey,
-          imageModelKey: resolvedImage || prev.imageModelKey,
-          videoModelKey: resolvedVideo || prev.videoModelKey,
-          videoResolution: resolvedRes,
-        }))
+        setWorkflowModelConfig((prev) => {
+          const normalizedVideo = normalizeVideoDraftForModel(
+            {
+              ...prev,
+              videoResolution: CREATE_WORKFLOW_DEFAULT_VIDEO_RESOLUTION,
+            },
+            nextVideoNormalizeCaps,
+            { resetAudioToDefault: true },
+          )
+          return {
+            ...prev,
+            textModelKey: resolvedText || prev.textModelKey,
+            imageModelKey: resolvedImage || prev.imageModelKey,
+            imageAspectRatio: normalizeImageAspectRatioForOptions(prev.imageAspectRatio, nextImageRatioOptions, { allowAuto: false }),
+            videoModelKey: resolvedVideo || prev.videoModelKey,
+            ...normalizedVideo,
+          }
+        })
       })
       .finally(() => {
         if (active) setBatchMetaLoading(false)
@@ -565,76 +617,151 @@ export function CreateProjectDialog({
       : null
     const dialog = dialogRef.current
     if (dialog) focusCreateProjectDialogInitial(initialFocusRef.current, dialog)
+    initialFocusRef.current?.select()
     return () => {
       restoreCreateProjectDialogFocus(restoreFocusRef.current)
       restoreFocusRef.current = null
     }
   }, [])
 
-  const displayTemplates = templates.length > 0 ? templates : FALLBACK_TEMPLATES
+  const hasLiveTemplates = templates.length > 0
+  const displayTemplates = hasLiveTemplates ? templates : FALLBACK_TEMPLATES
   const selectedTemplate = useMemo(
     () => displayTemplates.find((item) => item.id === selectedTemplateId) || displayTemplates[0],
     [displayTemplates, selectedTemplateId],
   )
-
-  const skillNameBySlugOrId = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const [slug, label] of Object.entries(FALLBACK_SKILL_NAMES)) {
-      map.set(slug, label)
-    }
-    for (const sk of allSkills) {
-      map.set(sk.id, sk.name)
-      map.set(sk.slug, sk.name)
-    }
-    return map
-  }, [allSkills])
 
   const s2Skills = useMemo(
     () => allSkills.filter((sk) => sk.stage === 'script_rewrite'),
     [allSkills],
   )
 
-  // Keep S2 override synced cleanly when switching templates
+  const activeImageModel = useMemo(
+    () => imageModels.find((m) => m.modelKey === workflowModelConfig.imageModelKey) ?? { modelKey: workflowModelConfig.imageModelKey },
+    [imageModels, workflowModelConfig.imageModelKey],
+  )
+  const activeVideoModel = useMemo(
+    () => videoModels.find((m) => m.modelKey === workflowModelConfig.videoModelKey) ?? { modelKey: workflowModelConfig.videoModelKey },
+    [videoModels, workflowModelConfig.videoModelKey],
+  )
+  const imageAspectRatioOptions = useMemo(
+    () => resolveImageAspectRatioOptions(activeImageModel),
+    [activeImageModel],
+  )
+  const { caps: activeVideoCapabilities, normalizeCaps: activeVideoNormalizeCaps } = useMemo(
+    () => toVideoDraftCaps(activeVideoModel),
+    [activeVideoModel],
+  )
+  const videoAspectRatioOptions = activeVideoCapabilities.aspectRatioOptions
+  const videoResolutionOptions = activeVideoCapabilities.resolutionOptions
+  const safeImageAspectRatio = useMemo(
+    () => normalizeImageAspectRatioForOptions(workflowModelConfig.imageAspectRatio, imageAspectRatioOptions, { allowAuto: false }),
+    [imageAspectRatioOptions, workflowModelConfig.imageAspectRatio],
+  )
+  const safeVideoAspectRatio = useMemo(
+    () => normalizeVideoAspectRatioForOptions(workflowModelConfig.videoAspectRatio, videoAspectRatioOptions),
+    [videoAspectRatioOptions, workflowModelConfig.videoAspectRatio],
+  )
+  const safeVideoResolution = useMemo(
+    () => normalizeVideoResolutionForOptions(workflowModelConfig.videoResolution, videoResolutionOptions),
+    [videoResolutionOptions, workflowModelConfig.videoResolution],
+  )
+
+  const appliedTemplateKeyRef = useRef<string | null>(null)
+  const appliedTemplateIdRef = useRef<string | null>(null)
+  const s2SkillUserSelectedRef = useRef(false)
+  // Keep S2 override synced cleanly when upgrading from fallback -> live templates or switching templates
   useEffect(() => {
     if (!selectedTemplate) return
-    const defaultS2 = selectedTemplate.stages.find((st) => st.stage === 'script_rewrite')?.skillSlug || ''
-    setS2SkillOverrideSlug(defaultS2)
-    // Apply template's S5 default aspect ratio if specified (e.g. Film Style Remake -> 16:9)
-    const s5Opts = selectedTemplate.stages.find((st) => st.stage === 'video_gen')?.options
-    const tplRatio = typeof s5Opts?.aspectRatio === 'string' ? s5Opts.aspectRatio : null
-    if (tplRatio && WORKFLOW_ASPECT_RATIOS.includes(tplRatio as VideoAspectRatio)) {
-      setWorkflowModelConfig((prev) => ({ ...prev, videoAspectRatio: tplRatio as VideoAspectRatio }))
-      if (tplRatio === '9:16' || tplRatio === '16:9') {
-        setDraft((prev) => ({ ...prev, videoRatio: tplRatio }))
-      }
+    const templateKey = `${hasLiveTemplates ? 'live' : 'fallback'}:${selectedTemplate.id}`
+    if (appliedTemplateKeyRef.current === templateKey) return
+    const previousTemplateKey = appliedTemplateKeyRef.current
+    const previousTemplateId = appliedTemplateIdRef.current
+    appliedTemplateKeyRef.current = templateKey
+    appliedTemplateIdRef.current = selectedTemplate.id
+
+    const transitionedFallbackToLive =
+      hasLiveTemplates && (!previousTemplateKey || previousTemplateKey.startsWith('fallback:'))
+    const switchedTemplate = previousTemplateId !== null && previousTemplateId !== selectedTemplate.id
+    if (transitionedFallbackToLive || switchedTemplate || !s2SkillUserSelectedRef.current) {
+      s2SkillUserSelectedRef.current = false
+      const defaultS2 = selectedTemplate.stages.find((st) => st.stage === 'script_rewrite')?.skillSlug || ''
+      setS2SkillOverrideSlug(defaultS2)
     }
-  }, [selectedTemplate?.id])
+    // Apply template's S5 video ratio and S3 image ratio independently when explicitly configured
+    const s5Opts = selectedTemplate.stages.find((st) => st.stage === 'video_gen')?.options
+    const tplVideoRatio = typeof s5Opts?.aspectRatio === 'string' ? s5Opts.aspectRatio : null
+    const s3Opts = selectedTemplate.stages.find((st) => st.stage === 'asset_extraction')?.options
+    const tplImageRatio = typeof s3Opts?.imageAspectRatio === 'string'
+      ? s3Opts.imageAspectRatio
+      : typeof s3Opts?.aspectRatio === 'string'
+        ? s3Opts.aspectRatio
+        : null
+    setWorkflowModelConfig((prev) => {
+      const nextVideoAspectRatio = tplVideoRatio && videoAspectRatioOptions.includes(tplVideoRatio as VideoAspectRatio)
+        ? tplVideoRatio as VideoAspectRatio
+        : prev.videoAspectRatio
+      const nextImageAspectRatio = tplImageRatio && (imageAspectRatioOptions as readonly string[]).includes(tplImageRatio)
+        ? tplImageRatio as ImageAspectRatio
+        : prev.imageAspectRatio
+      if (nextVideoAspectRatio === prev.videoAspectRatio && nextImageAspectRatio === prev.imageAspectRatio) {
+        return prev
+      }
+      return {
+        ...prev,
+        imageAspectRatio: nextImageAspectRatio,
+        videoAspectRatio: nextVideoAspectRatio,
+      }
+    })
+    if (tplVideoRatio === '9:16' || tplVideoRatio === '16:9') {
+      setDraft((prev) => ({ ...prev, videoRatio: tplVideoRatio }))
+    }
+  }, [hasLiveTemplates, imageAspectRatioOptions, selectedTemplate, videoAspectRatioOptions])
+
+    // Focus the project name input without auto-populating any timestamp placeholder text.
+
+  const handleCancelVideoUpload = useCallback(() => {
+    videoUploadAbortRef.current?.abort()
+    videoUploadAbortRef.current = null
+  }, [])
+
+  useEffect(() => () => {
+    videoUploadAbortRef.current?.abort()
+  }, [])
 
   const handleUploadLocalVideo = async (file: File | null) => {
     if (!file || uploadingVideo || submittingRef.current) return
-    if (!file.type.startsWith('video/')) {
-      setError('请选择视频文件（MP4 / MOV / WebM）。')
+    if (!file.type.startsWith('video/') && !/\.(mp4|mov|webm|avi|mkv)$/i.test(file.name)) {
+      setSourceError(SOURCE_COPY.invalidFile)
       return
     }
+    videoUploadAbortRef.current?.abort()
+    const controller = new AbortController()
+    videoUploadAbortRef.current = controller
     setUploadingVideo(true)
+    setVideoUploadProgress(null)
+    setUploadingVideoName(file.name)
+    setSourceError(null)
     setError(null)
     try {
-      const form = new FormData()
-      form.set('file', file)
-      form.set('title', file.name.replace(/\.[^.]+$/, '').slice(0, 60) || '参考视频')
-      form.set('projectId', 'personal')
-      const response = await apiFetch('/api/frameos/materials', { method: 'POST', body: form })
-      if (!response.ok) throw new Error(await readApiErrorMessage(response, '上传参考视频失败'))
-      const payload = await response.json() as { material?: FrameosMaterialItem }
-      if (!payload.material) throw new Error('上传成功但未返回视频素材信息。')
-      setSelectedVideoMaterial(payload.material)
-      if (!firstItemTitle.trim()) {
-        setFirstItemTitle(payload.material.title || file.name.replace(/\.[^.]+$/, ''))
-      }
+      const material = await uploadVideoMaterialWithMultipart(file, {
+        title: file.name.replace(/\.[^.]+$/, '').slice(0, 60) || '参考视频',
+        projectId: 'personal',
+        signal: controller.signal,
+        onProgress: setVideoUploadProgress,
+      })
+      setSelectedVideoMaterial(material)
     } catch (uploadError) {
-      setError(uploadError instanceof Error ? uploadError.message : '上传参考视频失败')
+      if (!isUploadCancelledError(uploadError)) {
+        setSourceError(uploadError instanceof Error && uploadError.message ? uploadError.message : SOURCE_COPY.uploadFailed)
+      }
     } finally {
+      if (videoUploadAbortRef.current === controller) {
+        videoUploadAbortRef.current = null
+      }
       setUploadingVideo(false)
+      setVideoUploadProgress(null)
+      setUploadingVideoName(null)
     }
   }
 
@@ -703,31 +830,39 @@ export function CreateProjectDialog({
     }
   }
 
-  const hasInitialInput = (
-    (firstInputMode === 'video' && Boolean(selectedVideoMaterial))
-    || (firstInputMode === 'pasted_script' && Boolean(pastedScriptText.trim()))
-  )
-
   const buildBatchWorkflowPayload = (skipInitialInput: boolean): CreateProjectBatchWorkflowPayload => {
     const defaultS2Slug = selectedTemplate?.stages.find((st) => st.stage === 'script_rewrite')?.skillSlug || ''
     const overrides: Record<string, string> = {}
-    if (s2SkillOverrideSlug && s2SkillOverrideSlug !== defaultS2Slug) {
+    if (
+      effectiveCanManageSkills
+      && templates.length > 0
+      && s2SkillUserSelectedRef.current
+      && s2SkillOverrideSlug
+      && s2SkillOverrideSlug !== defaultS2Slug
+    ) {
       overrides.script_rewrite = s2SkillOverrideSlug
     }
 
+    const normalizedVideo = normalizeVideoDraftForModel(workflowModelConfig, activeVideoNormalizeCaps)
+    const trimmedDesc = workflowDescription.trim()
     const base: CreateProjectBatchWorkflowPayload = {
       ...(selectedTemplate?.id ? { templateId: selectedTemplate.id } : {}),
       track: selectedTemplate?.track || WORKFLOW_TRACK_SHORT_DRAMA_COMMERCE,
       runMode: batchRunMode,
       modelConfig: {
         ...workflowModelConfig,
+        ...normalizedVideo,
+        imageAspectRatio: safeImageAspectRatio,
+        videoAspectRatio: safeVideoAspectRatio,
+        videoResolution: safeVideoResolution,
       },
       ...(Object.keys(overrides).length > 0 ? { stageSkillOverrides: overrides } : {}),
+      ...(trimmedDesc ? { initialProduct: { sellingPoints: [trimmedDesc] } } : {}),
     }
 
     if (!skipInitialInput && firstInputMode === 'video' && selectedVideoMaterial) {
       const durationSec = readMaterialDurationSec(selectedVideoMaterial)
-      const videoTitle = firstItemTitle.trim() || selectedVideoMaterial.title || draft.name.trim() || '参考视频 1'
+      const videoTitle = selectedVideoMaterial.title || draft.name.trim() || '参考视频 1'
       const initialItem: CreateProjectBatchWorkflowInitialItem = {
         sourceType: 'video',
         title: videoTitle,
@@ -753,27 +888,32 @@ export function CreateProjectDialog({
           sourceVideoFileName: selectedVideoMaterial.title || videoTitle,
           sourceVideoDurationSec: durationSec,
           skipVideoAnalysis: false,
-          aspectRatio: workflowModelConfig.videoAspectRatio,
+          aspectRatio: safeVideoAspectRatio,
         },
       }]
     } else if (!skipInitialInput && firstInputMode === 'pasted_script' && pastedScriptText.trim()) {
       const script = pastedScriptText.trim()
-      const scriptTitle = firstItemTitle.trim() || draft.name.trim() || '粘贴剧本 1'
+      const scriptTitle = draft.name.trim() || '粘贴剧本 1'
       const initialItem: CreateProjectBatchWorkflowInitialItem = {
         sourceType: 'pasted_script',
         title: scriptTitle,
         skipVideoAnalysis: true,
+        ...(skipScriptRewrite ? { skipScriptRewrite: true } : {}),
         pastedScript: script,
       }
       base.initialItem = initialItem
       base.pastedScript = script
+      if (skipScriptRewrite) {
+        base.skipScriptRewrite = true
+      }
       base.items = [{
         title: scriptTitle,
         input: {
           sourceType: 'pasted_script',
           skipVideoAnalysis: true,
+          ...(skipScriptRewrite ? { skipScriptRewrite: true } : {}),
           pastedScript: script,
-          aspectRatio: workflowModelConfig.videoAspectRatio,
+          aspectRatio: safeVideoAspectRatio,
         },
       }]
     }
@@ -783,9 +923,15 @@ export function CreateProjectDialog({
 
   const runCreate = async (skipInitialInput = false) => {
     if (submittingRef.current) return
-    if (!draft.name.trim()) { setError('作品名称必填'); return }
+    const effectiveName = draft.name.trim()
+    if (!effectiveName) {
+      setError('请输入作品名称')
+      initialFocusRef.current?.focus()
+      return
+    }
     if (uploadingVideo) { setError('参考视频仍在上传中，请稍候。'); return }
     if ((draft.creationMode === 'canvas' || draft.creationMode === 'batch_workflow') && inherit.issue) {
+      if (draft.creationMode === 'batch_workflow') setMoreOpen(true)
       setError(inherit.issue)
       return
     }
@@ -799,6 +945,7 @@ export function CreateProjectDialog({
       || draft.assetAssigneeUserId
       || draft.storyboardAssigneeUserId
     )) {
+      if (draft.creationMode === 'batch_workflow') setMoreOpen(true)
       setError('任务分工模式至少需要选择一名编剧、资产师或分镜师。')
       return
     }
@@ -839,14 +986,17 @@ export function CreateProjectDialog({
       const styleReferenceFiles = draft.creationMode === 'workflow' && variant.showStyleReferences
         ? toProjectStyleReferenceDraftFiles(styleReferenceItems)
         : []
+      const useBatchWorkflowVideoConfig = draft.creationMode === 'batch_workflow'
+      const mappedProjectVideoResolution = useBatchWorkflowVideoConfig
+        ? mapToProjectVideoResolution(safeVideoResolution)
+        : null
       const normalizedDraft: CreateProjectDraft = {
         ...draft,
-        videoRatio: workflowModelConfig.videoAspectRatio === '16:9' ? '16:9' : draft.videoRatio,
-        videoResolution: (workflowModelConfig.videoResolution === '480p'
-          || workflowModelConfig.videoResolution === '720p'
-          || workflowModelConfig.videoResolution === '1080p')
-          ? workflowModelConfig.videoResolution
-          : draft.videoResolution,
+        name: effectiveName,
+        videoRatio: useBatchWorkflowVideoConfig
+          ? (safeVideoAspectRatio === '16:9' ? '16:9' : '9:16')
+          : draft.videoRatio,
+        videoResolution: mappedProjectVideoResolution ?? draft.videoResolution,
         episodeDurationValue: durationValue,
       }
       const inheritFields = inherit.request
@@ -905,6 +1055,7 @@ export function CreateProjectDialog({
   const filteredScripts = scripts.filter((script) => script.title.toLocaleLowerCase().includes(scriptSearch.trim().toLocaleLowerCase()))
   const hasUnsavedInput = Boolean(
     draft.name.trim()
+    || workflowDescription.trim()
     || selectedVideoMaterial
     || pastedScriptText.trim()
     || draft.scriptFile
@@ -929,273 +1080,619 @@ export function CreateProjectDialog({
     event.stopPropagation()
   }
 
+  const effectiveVisualStyle = useMemo(
+    () => resolveEffectiveWorkflowVisualStyle(workflowModelConfig),
+    [workflowModelConfig],
+  )
+  const quickVisualStyleCards = useMemo(() => {
+    const featured = getFeaturedWorkflowVisualStyles().slice(0, 4)
+    if (!effectiveVisualStyle.id || effectiveVisualStyle.isCustom) return featured
+    if (featured.some((item) => item.id === effectiveVisualStyle.id)) return featured
+    return [
+      {
+        id: effectiveVisualStyle.id,
+        name: effectiveVisualStyle.name || '已选画风',
+        description: '当前已选',
+        prompt: effectiveVisualStyle.prompt || '',
+        thumbnailUrl: effectiveVisualStyle.thumbnailUrl || '/images/workflow-styles/realistic-modern.webp',
+        category: 'live_action' as const,
+      },
+      ...featured.slice(0, 3),
+    ]
+  }, [effectiveVisualStyle])
+
+  const resolutionValue = safeVideoResolution
+  const activeTextModelLabel = useMemo(() => {
+    const matched = textModels.find((m) => m.modelKey === workflowModelConfig.textModelKey)
+    if (matched?.name) return matched.name
+    if (workflowModelConfig.textModelKey.includes('deepseek')) return 'DeepSeek Flash'
+    return workflowModelConfig.textModelKey || 'DeepSeek Flash'
+  }, [textModels, workflowModelConfig.textModelKey])
+  const moreSummary = [
+    selectedTemplate?.name || '短剧带货',
+    activeTextModelLabel,
+    draft.collaborationMode === 'team' ? '团队分工' : '',
+  ].filter(Boolean).join(' · ')
+  const isBatchMode = draft.creationMode === 'batch_workflow'
+  const nameField = isBatchMode ? (
+    <div className="cpd-identity-grid">
+      <label className="cpd-field">
+        <span className="cpd-label">
+          <span>项目名称</span>
+          <em className="cpd-req">*</em>
+          <small className="cpd-counter">{draft.name.length}/40</small>
+        </span>
+        <input
+          ref={initialFocusRef}
+          className="cpd-input"
+          aria-label="作品名称"
+          placeholder="请输入项目名称，如：山药棒带货第 1 期"
+          required
+          maxLength={40}
+          value={draft.name}
+          onChange={(event) => { set('name', event.target.value); setError(null) }}
+        />
+      </label>
+      <label className="cpd-field">
+        <span className="cpd-label">
+          <span>项目描述</span>
+          <small className="cpd-opt">可选</small>
+        </span>
+        <input
+          className="cpd-input"
+          aria-label="项目描述"
+          placeholder="一句话卖点、剧情反转或氛围要求"
+          maxLength={120}
+          value={workflowDescription}
+          onChange={(event) => setWorkflowDescription(event.target.value)}
+        />
+      </label>
+    </div>
+  ) : (
+    <label className="cpd-field">
+      <span className="cpd-label">
+        <span>作品名称</span>
+        <em className="cpd-req">*</em>
+        <small className="cpd-counter">{draft.name.length} / 40</small>
+      </span>
+      <input
+        ref={initialFocusRef}
+        className="cpd-input"
+        placeholder="请输入作品名称"
+        required
+        maxLength={40}
+        value={draft.name}
+        onChange={(event) => { set('name', event.target.value); setError(null) }}
+      />
+    </label>
+  )
+
   return (
-    <div className="fos-overlay create-project-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) void requestClose() }}>
-      <form
-        ref={dialogRef}
-        className="fos-dialog create-project-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="创建作品"
-        aria-busy={submitting}
-        tabIndex={-1}
-        noValidate
-        onSubmit={(event) => void submit(event)}
-        onKeyDown={(event) => {
-          if (event.key === 'Tab') {
-            const dialog = dialogRef.current
-            if (dialog && trapCreateProjectDialogTab(dialog, document.activeElement, event.shiftKey)) {
-              event.preventDefault()
-              event.stopPropagation()
+    <ViewportDialogLayer>
+      <div className="fos-overlay create-project-overlay cpd-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) void requestClose() }}>
+        <form
+          ref={dialogRef}
+          className={`fos-dialog create-project-dialog${draft.creationMode === 'workflow' ? '' : ' is-compact cpd-studio'}`}
+          role="dialog"
+          aria-modal="true"
+          aria-label="创建作品"
+          aria-busy={submitting}
+          tabIndex={-1}
+          noValidate
+          onSubmit={(event) => void submit(event)}
+          onKeyDown={(event) => {
+            if (event.key === 'Tab') {
+              const dialog = dialogRef.current
+              if (dialog && trapCreateProjectDialogTab(dialog, document.activeElement, event.shiftKey)) {
+                event.preventDefault()
+                event.stopPropagation()
+              }
+              return
             }
-            return
-          }
-          if (event.key !== 'Escape') return
-          event.preventDefault()
-          event.stopPropagation()
-          void requestClose()
-        }}
-      >
-        <header className="fos-dialog-head">
-          <div>
-            <div className="fos-dialog-title">创建作品</div>
-            {workName ? <div className="create-project-work-name">所属项目 · {workName}</div> : null}
-          </div>
-          <button type="button" className="fos-dialog-x" disabled={submitting} onClick={() => void requestClose()} aria-label="关闭创建作品">
-            <AppIcon name="close" className="h-4 w-4" />
-          </button>
-        </header>
-
-        <div className="fos-dialog-body create-project-body" onClick={stopWhileSubmitting}>
-          <fieldset className="create-project-payload-fields" disabled={submitting}>
-            {/* Visual 2-Mode Production Selector */}
-            <section className="create-project-section">
-              <div className="create-project-label">制作方式</div>
-              <div className="bw-cp-mode-cards" role="radiogroup" aria-label="制作方式">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={draft.creationMode === 'batch_workflow'}
-                  data-testid="creation-mode-batch-workflow"
-                  className={`bw-cp-mode-card${draft.creationMode === 'batch_workflow' ? ' is-selected' : ''}`}
-                  onClick={() => {
-                    set('creationMode', 'batch_workflow')
-                    setBatchStep(1)
-                    setError(null)
-                  }}
-                >
-                  <div className="bw-cp-mode-head">
-                    <span className="bw-cp-mode-title">
-                      <AppIcon name="sparkles" className="h-4 w-4" />
-                      视频工作流（推荐）
-                    </span>
-                    <span className="bw-cp-mode-badge">5 步全能</span>
-                  </div>
-                  <p className="bw-cp-mode-desc">
-                    从参考视频或粘贴剧本出发，经由解析 → 洗稿 → 资产出图 → @资产分镜 → 批量生视频，并支持一键展开至无限画布精修。
-                  </p>
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={draft.creationMode === 'canvas'}
-                  data-testid="creation-mode-canvas"
-                  className={`bw-cp-mode-card${draft.creationMode === 'canvas' ? ' is-selected' : ''}`}
-                  onClick={() => {
-                    set('creationMode', 'canvas')
-                    setError(null)
-                  }}
-                >
-                  <div className="bw-cp-mode-head">
-                    <span className="bw-cp-mode-title">
-                      <AppIcon name="monitor" className="h-4 w-4" />
-                      无限画布
-                    </span>
-                  </div>
-                  <p className="bw-cp-mode-desc">
-                    自由连线文/图/视频/3D 节点，适合单条精细化创作与导演台布景。
-                  </p>
-                </button>
+            if (event.key !== 'Escape') return
+            event.preventDefault()
+            event.stopPropagation()
+            void requestClose()
+          }}
+        >
+          <header className="fos-dialog-head cpd-head">
+            <div className="cpd-head-copy">
+              <div className="cpd-head-title-row">
+                <div className="fos-dialog-title">创建作品</div>
+                {isBatchMode ? (
+                  <span className="cpd-head-pill">{selectedTemplate?.name || '短剧带货'}</span>
+                ) : null}
               </div>
-              <div className="bw-cp-legacy-toggle">
-                <button
-                  type="button"
-                  className="bw-cp-legacy-btn"
-                  onClick={() => {
-                    set('creationMode', draft.creationMode === 'workflow' ? 'batch_workflow' : 'workflow')
-                    setError(null)
-                  }}
-                >
-                  {draft.creationMode === 'workflow' ? '返回视频工作流 / 无限画布' : '需要使用传统剧集工作台？点此切换'}
-                </button>
-              </div>
-            </section>
+              {workName ? <div className="create-project-work-name cpd-work-sub">所属项目 · {workName}</div> : null}
+            </div>
+            <button type="button" className="fos-dialog-x cpd-close-btn" disabled={submitting} onClick={() => void requestClose()} aria-label="关闭创建作品">
+              <AppIcon name="close" className="h-4 w-4" />
+            </button>
+          </header>
 
-            {/* Shared Work Name */}
-            <label className="create-project-field">
-              <span className="create-project-label">作品名称 <small>{draft.name.length} / 40</small></span>
-              <input
-                ref={initialFocusRef}
-                className="fos-input"
-                placeholder={draft.creationMode === 'batch_workflow' ? '例如：春季漫剧带货爆款翻拍第 1 批' : '请输入作品名称'}
-                required
-                maxLength={40}
-                value={draft.name}
-                onChange={(event) => { set('name', event.target.value); setError(null) }}
-              />
-            </label>
+          <div className="fos-dialog-body create-project-body cpd-body" onClick={stopWhileSubmitting}>
+            <fieldset className="create-project-payload-fields" disabled={submitting}>
+              {draft.creationMode === 'workflow' ? (
+                <section className="create-project-section">
+                  <div className="bw-cp-legacy-bar">
+                    <span>{CREATE_COPY.legacy}</span>
+                    <button
+                      type="button"
+                      className="bw-cp-legacy-btn"
+                      onClick={() => {
+                        set('creationMode', 'batch_workflow')
+                        setError(null)
+                      }}
+                    >
+                      {CREATE_COPY.backToModern}
+                    </button>
+                  </div>
+                </section>
+              ) : (
+                <section className="cpd-mode-section">
+                  <div className="cpd-mode-strip" role="radiogroup" aria-label="制作方式">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={draft.creationMode === 'batch_workflow'}
+                      className={`cpd-mode-card${draft.creationMode === 'batch_workflow' ? ' is-selected' : ''}`}
+                      data-testid="creation-mode-batch-workflow"
+                      onClick={() => {
+                        set('creationMode', 'batch_workflow')
+                        setError(null)
+                      }}
+                    >
+                      <span className="cpd-mode-icon">
+                        <AppIcon name="clapperboard" className="h-4 w-4" />
+                      </span>
+                      <span className="cpd-mode-copy">
+                        <span className="cpd-mode-title">
+                          <strong>{CREATE_COPY.modeWorkflow}</strong>
+                          <span className="cpd-rec-pill">推荐</span>
+                        </span>
+                        <small>定好画风和参数，5 步自动生成成片</small>
+                      </span>
+                      <span className="cpd-radio-dot" aria-hidden="true">
+                        {draft.creationMode === 'batch_workflow' ? <AppIcon name="check" className="h-3 w-3" /> : null}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={draft.creationMode === 'canvas'}
+                      className={`cpd-mode-card${draft.creationMode === 'canvas' ? ' is-selected' : ''}`}
+                      data-testid="creation-mode-canvas"
+                      onClick={() => {
+                        set('creationMode', 'canvas')
+                        setError(null)
+                      }}
+                    >
+                      <span className="cpd-mode-icon">
+                        <AppIcon name="folderCards" className="h-4 w-4" />
+                      </span>
+                      <span className="cpd-mode-copy">
+                        <span className="cpd-mode-title">
+                          <strong>{CREATE_COPY.modeCanvas}</strong>
+                        </span>
+                        <small>自由编排节点与多图参考，深度精修</small>
+                      </span>
+                      <span className="cpd-radio-dot" aria-hidden="true">
+                        {draft.creationMode === 'canvas' ? <AppIcon name="check" className="h-3 w-3" /> : null}
+                      </span>
+                    </button>
+                  </div>
+                  {draft.creationMode === 'batch_workflow' ? nameField : null}
+                </section>
+              )}
 
-            {/* Mode 1: Upgraded 5-Stage Video Workflow 2-Step Wizard */}
-            {draft.creationMode === 'batch_workflow' ? (
-              <section className="create-project-workflow-settings" data-testid="batch-workflow-wizard">
-                <div className="bw-cp-stepper" role="tablist" aria-label="视频工作流创建步骤">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={batchStep === 1}
-                    className={`bw-cp-step${batchStep === 1 ? ' is-active' : ''}`}
-                    onClick={() => setBatchStep(1)}
-                  >
-                    <span className="bw-cp-step-num">1</span>
-                    <span>赛道配方与默认模型</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={batchStep === 2}
-                    className={`bw-cp-step${batchStep === 2 ? ' is-active' : ''}`}
-                    onClick={() => setBatchStep(2)}
-                  >
-                    <span className="bw-cp-step-num">2</span>
-                    <span>
-                      首个参考输入（可选）
-                      {hasInitialInput ? ' · 已就绪' : ''}
-                    </span>
-                  </button>
-                </div>
+              {draft.creationMode !== 'batch_workflow' ? nameField : null}
 
-                {batchStep === 1 ? (
-                  <>
-                    {/* Track Presets showing composing Skills */}
-                    <section className="create-project-section">
-                      <div className="create-project-label">
-                        选择赛道预设模板
-                        <small>{batchMetaLoading ? '加载最新配方中…' : '每套预设由 5 个可插拔 Skill 组合而成，进入工作流后仍可随时热切换'}</small>
+              {draft.creationMode === 'batch_workflow' ? (
+                <section className="create-project-workflow-settings cpd-batch" data-testid="batch-workflow-wizard">
+                  {/* 1. Visual Style Preset Strip */}
+                  <div className="cpd-section" data-testid="bw-cp-style-section">
+                    <div className="cpd-section-head">
+                      <div className="cpd-section-title">
+                        <AppIcon name="sparklesAlt" className="h-3.5 w-3.5 cpd-section-ico" />
+                        <span>画面风格</span>
+                        {effectiveVisualStyle.name ? (
+                          <span className="cpd-style-active-pill">{effectiveVisualStyle.name}</span>
+                        ) : (
+                          <span className="cpd-section-muted">跟随原片</span>
+                        )}
                       </div>
-                      <div style={{ display: 'grid', gap: 10 }}>
-                        {displayTemplates.map((tpl) => {
-                          const active = selectedTemplate?.id === tpl.id
-                          return (
-                            <button
-                              key={tpl.id}
-                              type="button"
-                              className={`bw-cp-template-card${active ? ' is-selected' : ''}`}
-                              onClick={() => setSelectedTemplateId(tpl.id)}
-                            >
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                                <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--fos-text-1)' }}>{tpl.name}</span>
-                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                                  <span className="bw-track-pill">{WORKFLOW_TRACK_LABELS[tpl.track] || tpl.track}</span>
-                                  <span className="wf-badge is-muted">{tpl.isBuiltin ? '官方' : '自定义'}</span>
-                                </span>
-                              </div>
-                              {tpl.description ? (
-                                <p style={{ marginTop: 4, fontSize: 11.5, lineHeight: 1.5, color: 'var(--fos-text-3)' }}>
-                                  {tpl.description}
-                                </p>
-                              ) : null}
-                              <div className="bw-cp-mini-flow">
-                                {WORKFLOW_STAGES.map((stage, idx) => {
-                                  const st = tpl.stages.find((item) => item.stage === stage)
-                                  const meta = WORKFLOW_STAGE_META[stage]
-                                  const skillLabel = (st?.skillId && skillNameBySlugOrId.get(st.skillId))
-                                    || (st?.skillSlug && skillNameBySlugOrId.get(st.skillSlug))
-                                    || meta.label
-                                  return (
-                                    <span key={stage} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                                      <span
-                                        className={`bw-cp-mini-node${st?.gateMode === 'manual_review' ? ' is-gate' : ''}`}
-                                        title={`${meta.label} · ${skillLabel}`}
-                                      >
-                                        <span>{meta.code}</span>
-                                        <span>{skillLabel}</span>
-                                      </span>
-                                      {idx < WORKFLOW_STAGES.length - 1 ? (
-                                        <span style={{ fontSize: 10, color: 'var(--fos-text-4)' }}>→</span>
-                                      ) : null}
-                                    </span>
-                                  )
-                                })}
-                              </div>
-                            </button>
-                          )
-                        })}
+                      <div className="cpd-section-actions">
+                        {effectiveVisualStyle.id ? (
+                          <button
+                            type="button"
+                            className="cpd-text-action"
+                            onClick={() => setWorkflowModelConfig((prev) => ({
+                              ...prev,
+                              visualStyleId: null,
+                              visualStyleName: null,
+                              visualStylePrompt: null,
+                            }))}
+                          >
+                            清除
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="cpd-style-all-btn"
+                          data-testid="bw-cp-open-style-picker"
+                          onClick={() => setStylePickerOpen(true)}
+                        >
+                          <span>全部 20 种画风</span>
+                          <AppIcon name="chevronRight" className="h-3.5 w-3.5" />
+                        </button>
                       </div>
-                    </section>
-
-                    {/* Optional S2 Style Skill Quick Pick */}
-                    {s2Skills.length > 1 ? (
-                      <section className="create-project-section">
-                        <div className="create-project-label">
-                          S2 洗稿风格快选
-                          <small>快速覆盖本作品的默认剧本改写风格</small>
-                        </div>
-                        <div className="bw-cp-skill-pills" role="radiogroup" aria-label="S2 洗稿风格快选">
-                          {s2Skills.map((skill) => {
-                            const selected = s2SkillOverrideSlug === skill.slug
-                            return (
-                              <button
-                                key={skill.id}
-                                type="button"
-                                role="radio"
-                                aria-checked={selected}
-                                className={`bw-cp-skill-pill${selected ? ' is-selected' : ''}`}
-                                title={skill.description || skill.name}
-                                onClick={() => setS2SkillOverrideSlug(skill.slug)}
-                              >
-                                <AppIcon name={selected ? 'check' : 'sparkles'} className="h-3.5 w-3.5" />
-                                <span>{skill.name}</span>
-                              </button>
-                            )
-                          })}
-                        </div>
-                      </section>
+                    </div>
+                    <div className="cpd-style-strip">
+                      {quickVisualStyleCards.map((preset) => {
+                        const active = effectiveVisualStyle.id === preset.id
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`cpd-style-card${active ? ' is-selected' : ''}`}
+                            aria-pressed={active}
+                            title={preset.prompt}
+                            onClick={() => {
+                              setWorkflowModelConfig((prev) => ({
+                                ...prev,
+                                visualStyleId: preset.id,
+                                visualStyleName: preset.name,
+                                visualStylePrompt: preset.prompt,
+                              }))
+                              set('projectStyle', mapVisualStyleToProjectStyle(preset.id))
+                            }}
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={preset.thumbnailUrl} alt={preset.name} loading="lazy" />
+                            <span className="cpd-style-card-scrim" aria-hidden="true" />
+                            {active ? (
+                              <span className="cpd-style-check" aria-hidden="true">
+                                <AppIcon name="check" className="h-2.5 w-2.5" />
+                              </span>
+                            ) : null}
+                            <span className="cpd-style-card-name">{preset.name}</span>
+                          </button>
+                        )
+                      })}
+                      <button
+                        type="button"
+                        className={`cpd-style-card is-more${effectiveVisualStyle.isCustom ? ' is-selected' : ''}`}
+                        onClick={() => setStylePickerOpen(true)}
+                      >
+                        <AppIcon name="sparkles" className="h-3.5 w-3.5" />
+                        <span>{effectiveVisualStyle.isCustom ? effectiveVisualStyle.name : '更多 / 自定义'}</span>
+                      </button>
+                    </div>
+                    {effectiveVisualStyle.prompt ? (
+                      <div className="cpd-style-preview" title={effectiveVisualStyle.prompt}>
+                        <span className="cpd-style-preview-tag">画风词</span>
+                        <span className="cpd-style-preview-text">{effectiveVisualStyle.prompt}</span>
+                      </div>
                     ) : null}
+                  </div>
 
-                    {/* Execution Mode */}
-                    <section className="create-project-section">
-                      <div className="create-project-label">运行模式</div>
-                      <div className="create-project-mode-grid">
-                        <button
-                          type="button"
-                          className={batchRunMode === 'gated' ? 'is-selected' : ''}
-                          onClick={() => setBatchRunMode('gated')}
+                  {/* 2. Unified Core Generation Parameters Card (Image row + Video row) */}
+                  <div className="cpd-params-card">
+                    <div className="cpd-params-row-3">
+                      <label className="cpd-field">
+                        <span className="cpd-label">
+                          <AppIcon name="image" className="h-3.5 w-3.5 cpd-field-ico" />
+                          <span>图片模型</span>
+                          <span className="cpd-rec-pill">推荐</span>
+                        </span>
+                        <select
+                          className="cpd-select"
+                          aria-label="默认生图模型"
+                          data-testid="cpd-image-model"
+                          value={workflowModelConfig.imageModelKey}
+                          onChange={(event) => {
+                            const nextModelKey = event.target.value
+                            const nextModel = imageModels.find((m) => m.modelKey === nextModelKey) ?? { modelKey: nextModelKey }
+                            const nextOptions = resolveImageAspectRatioOptions(nextModel)
+                            setWorkflowModelConfig((prev) => ({
+                              ...prev,
+                              imageModelKey: nextModelKey,
+                              imageAspectRatio: normalizeImageAspectRatioForOptions(prev.imageAspectRatio, nextOptions, { allowAuto: false }),
+                            }))
+                          }}
                         >
-                          <span><AppIcon name="clipboardCheck" />分阶段审阅（推荐）</span>
-                          <small>每完成关键阶段自动停靠，可在线微调剧本/资产/分镜后再消耗下阶段算力</small>
-                        </button>
-                        <button
-                          type="button"
-                          className={batchRunMode === 'auto' ? 'is-selected' : ''}
-                          onClick={() => setBatchRunMode('auto')}
-                        >
-                          <span><AppIcon name="bolt" />一键全流程</span>
-                          <small>导入参考视频或剧本后自动贯通 S1–S5 全链路直出成片，适合成熟配方批量跑量</small>
-                        </button>
-                      </div>
-                    </section>
+                          {imageModels.length === 0 ? (
+                            <option value={workflowModelConfig.imageModelKey}>系统默认生图模型</option>
+                          ) : (
+                            imageModels.map((model) => (
+                              <option key={model.modelKey} value={model.modelKey} disabled={model.available === false}>
+                                {model.name}{model.available === false ? '（不可用）' : ''}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </label>
 
-                    {/* Work-Level Model Defaults fetched live from /api/frameos/generation-config */}
-                    <section className="create-project-section">
-                      <div className="create-project-label">
-                        作品默认模型与规格
-                        <small>自动加载当前账号可用模型，进入工作流后可随时在顶栏调整</small>
-                      </div>
-                      <div style={{ display: 'grid', gap: 10, gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
-                        <label>
-                          <span className="bw-label">视频理解模型（S1）</span>
+                      <label className="cpd-field">
+                        <span className="cpd-label">
+                          <AppIcon name="monitor" className="h-3.5 w-3.5 cpd-field-ico" />
+                          <span>图片比例</span>
+                        </span>
+                        <select
+                          className="cpd-select"
+                          aria-label="图片比例"
+                          data-testid="cpd-image-aspect-ratio"
+                          value={safeImageAspectRatio}
+                          onChange={(event) => {
+                            const value = event.target.value as ImageAspectRatio
+                            setWorkflowModelConfig((prev) => ({ ...prev, imageAspectRatio: value }))
+                          }}
+                        >
+                          {imageAspectRatioOptions.map((ratio) => (
+                            <option key={ratio} value={ratio}>{WORKFLOW_IMAGE_RATIO_LABELS[ratio] || ratio}</option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="cpd-field">
+                        <span className="cpd-label">
+                          <AppIcon name="sparkles" className="h-3.5 w-3.5 cpd-field-ico" />
+                          <span>图片分辨率</span>
+                        </span>
+                        <select
+                          className="cpd-select"
+                          aria-label="图片分辨率"
+                          value={workflowModelConfig.imageResolution}
+                          onChange={(event) => setWorkflowModelConfig((prev) => ({ ...prev, imageResolution: event.target.value }))}
+                        >
+                          {WORKFLOW_IMAGE_RESOLUTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>{opt.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+
+                    <div className="cpd-params-row-3">
+                      <label className="cpd-field">
+                        <span className="cpd-label">
+                          <AppIcon name="clapperboard" className="h-3.5 w-3.5 cpd-field-ico" />
+                          <span>视频模型</span>
+                          <span className="cpd-rec-pill">推荐</span>
+                        </span>
+                        <select
+                          className="cpd-select"
+                          aria-label="默认视频模型"
+                          data-testid="cpd-video-model"
+                          value={workflowModelConfig.videoModelKey}
+                          onChange={(event) => {
+                            const nextModelKey = event.target.value
+                            const nextModel = videoModels.find((m) => m.modelKey === nextModelKey) ?? { modelKey: nextModelKey }
+                            const { normalizeCaps } = toVideoDraftCaps(nextModel)
+                            const nextNormalized = normalizeVideoDraftForModel(
+                              workflowModelConfig,
+                              normalizeCaps,
+                              { resetAudioToDefault: true },
+                            )
+                            setWorkflowModelConfig((prev) => ({
+                              ...prev,
+                              videoModelKey: nextModelKey,
+                              ...normalizeVideoDraftForModel(prev, normalizeCaps, { resetAudioToDefault: true }),
+                            }))
+                            if (nextNormalized.videoAspectRatio === '9:16' || nextNormalized.videoAspectRatio === '16:9') {
+                              set('videoRatio', nextNormalized.videoAspectRatio)
+                            }
+                            const mappedRes = mapToProjectVideoResolution(nextNormalized.videoResolution)
+                            if (mappedRes) {
+                              set('videoResolution', mappedRes)
+                            }
+                          }}
+                        >
+                          {videoModels.length === 0 ? (
+                            <option value={workflowModelConfig.videoModelKey}>系统默认视频模型</option>
+                          ) : (
+                            videoModels.map((model) => (
+                              <option key={model.modelKey} value={model.modelKey} disabled={model.available === false}>
+                                {model.name}{model.available === false ? '（不可用）' : ''}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </label>
+
+                      <label className="cpd-field">
+                        <span className="cpd-label">
+                          <AppIcon name="film" className="h-3.5 w-3.5 cpd-field-ico" />
+                          <span>视频比例</span>
+                        </span>
+                        <select
+                          className="cpd-select"
+                          aria-label="视频比例"
+                          data-testid="cpd-video-aspect-ratio"
+                          value={safeVideoAspectRatio}
+                          onChange={(event) => {
+                            const value = event.target.value as VideoAspectRatio
+                            setWorkflowModelConfig((prev) => ({ ...prev, videoAspectRatio: value }))
+                            if (value === '9:16' || value === '16:9') set('videoRatio', value)
+                          }}
+                        >
+                          {videoAspectRatioOptions.map((ratio) => (
+                            <option key={ratio} value={ratio}>{WORKFLOW_VIDEO_RATIO_LABELS[ratio] || ratio}</option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="cpd-field">
+                        <span className="cpd-label">
+                          <AppIcon name="video" className="h-3.5 w-3.5 cpd-field-ico" />
+                          <span>视频分辨率</span>
+                        </span>
+                        <select
+                          className="cpd-select"
+                          aria-label="视频分辨率"
+                          data-testid="cpd-video-resolution"
+                          value={resolutionValue}
+                          onChange={(event) => {
+                            const value = event.target.value
+                            setWorkflowModelConfig((prev) => ({ ...prev, videoResolution: value }))
+                            const mappedRes = mapToProjectVideoResolution(value)
+                            if (mappedRes) set('videoResolution', mappedRes)
+                          }}
+                        >
+                          {videoResolutionOptions.map((res) => (
+                            <option key={res} value={res}>{formatWorkflowVideoResolutionLabel(res)}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* 3. Execution Mode (Equal-width studio cards: 分段进行 / 一键成片) */}
+                  <div className="cpd-section">
+                    <div className="cpd-section-title">
+                      <AppIcon name="playCircle" className="h-3.5 w-3.5 cpd-section-ico" />
+                      <span>{CREATE_COPY.runMode}</span>
+                    </div>
+                    <div className="cpd-runmode-grid" role="radiogroup" aria-label={CREATE_COPY.runMode}>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={batchRunMode === 'gated'}
+                        data-testid="cpd-runmode-gated"
+                        className={`cpd-runmode-card${batchRunMode === 'gated' ? ' is-selected' : ''}`}
+                        onClick={() => setBatchRunMode('gated')}
+                      >
+                        <span className="cpd-runmode-ico">
+                          <AppIcon name="playCircle" className="h-4 w-4" />
+                        </span>
+                        <span className="cpd-runmode-copy">
+                          <strong>{SIMPLE_RUN_MODE_LABEL.gated}</strong>
+                          <small>每步审阅结果后再继续，随时微调</small>
+                        </span>
+                        <span className="cpd-radio-dot" aria-hidden="true">
+                          {batchRunMode === 'gated' ? <AppIcon name="check" className="h-3 w-3" /> : null}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={batchRunMode === 'auto'}
+                        data-testid="cpd-runmode-auto"
+                        className={`cpd-runmode-card${batchRunMode === 'auto' ? ' is-selected' : ''}`}
+                        onClick={() => setBatchRunMode('auto')}
+                      >
+                        <span className="cpd-runmode-ico">
+                          <AppIcon name="bolt" className="h-4 w-4" />
+                        </span>
+                        <span className="cpd-runmode-copy">
+                          <strong>{SIMPLE_RUN_MODE_LABEL.auto}</strong>
+                          <small>5 步全流程自动连续生成成片</small>
+                        </span>
+                        <span className="cpd-radio-dot" aria-hidden="true">
+                          {batchRunMode === 'auto' ? <AppIcon name="check" className="h-3 w-3" /> : null}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 4. Compact Optional Reference Video / Script */}
+                  <div className="cpd-section cpd-source-wrap">
+                    <div className="cpd-section-title">
+                      <AppIcon name="upload" className="h-3.5 w-3.5 cpd-section-ico" />
+                      <span>参考视频或剧本</span>
+                      <span className="cpd-section-muted">可选，创建后也可再传</span>
+                    </div>
+                    <WorkflowSourceInput
+                      mode={firstInputMode === 'pasted_script' ? 'script' : 'video'}
+                      video={selectedVideoMaterial
+                        ? {
+                            title: selectedVideoMaterial.title || '未命名视频',
+                            durationSec: readMaterialDurationSec(selectedVideoMaterial),
+                          }
+                        : null}
+                      script={pastedScriptText}
+                      uploading={uploadingVideo}
+                      uploadProgress={videoUploadProgress}
+                      uploadingFileName={uploadingVideoName}
+                      error={sourceError}
+                      disabled={submitting}
+                      onModeChange={(mode) => {
+                        setFirstInputMode(mode === 'script' ? 'pasted_script' : 'video')
+                        setSourceError(null)
+                      }}
+                      onPickFile={(file) => void handleUploadLocalVideo(file)}
+                      onClearVideo={() => {
+                        setSelectedVideoMaterial(null)
+                        setSourceError(null)
+                      }}
+                      onCancelUpload={uploadingVideo ? handleCancelVideoUpload : undefined}
+                      onScriptChange={setPastedScriptText}
+                      skipScriptRewrite={skipScriptRewrite}
+                      onSkipScriptRewriteChange={setSkipScriptRewrite}
+                    />
+                  </div>
+
+                  {/* 5. Collapsible Advanced Options (Single Track, Models, Team, Inherit) */}
+                  <details
+                    className="cpd-advanced"
+                    data-testid="bw-cp-more"
+                    open={moreOpen}
+                    onToggle={(event) => setMoreOpen(event.currentTarget.open)}
+                  >
+                    <summary className="cpd-advanced-summary">
+                      <span className="cpd-advanced-title">
+                        <AppIcon name="settingsHex" className="h-3.5 w-3.5 cpd-section-ico" />
+                        <span>{CREATE_COPY.more}</span>
+                      </span>
+                      <span className="cpd-advanced-meta">{moreSummary}</span>
+                      <AppIcon name={moreOpen ? 'chevronUp' : 'chevronDown'} className="h-3.5 w-3.5 cpd-advanced-chevron" />
+                    </summary>
+                    <div className="cpd-advanced-body">
+                      <div className="cpd-track-row">
+                        <span className="cpd-row-label">{CREATE_COPY.template}</span>
+                        {displayTemplates.length > 1 ? (
                           <select
-                            className="bw-select"
+                            className="cpd-select"
+                            aria-label={CREATE_COPY.template}
+                            value={selectedTemplate?.id || ''}
+                            onChange={(event) => setSelectedTemplateId(event.target.value)}
+                          >
+                            {displayTemplates.map((tpl) => (
+                              <option key={tpl.id} value={tpl.id}>{tpl.name}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div className="cpd-track-pill" data-testid="cpd-unified-track">
+                            <span className="cpd-track-dot" aria-hidden="true" />
+                            <strong>{selectedTemplate?.name || '短剧带货'}</strong>
+                            <small>统一 5 步工作流 · 实时同步平台默认 Skill</small>
+                          </div>
+                        )}
+                      </div>
+
+                      {effectiveCanManageSkills && s2Skills.length > 1 ? (
+                        <label className="cpd-track-row">
+                          <span className="cpd-row-label">{CREATE_COPY.rewriteStyle}</span>
+                          <select
+                            className="cpd-select"
+                            aria-label={CREATE_COPY.rewriteStyle}
+                            value={s2SkillOverrideSlug}
+                            onChange={(event) => {
+                              s2SkillUserSelectedRef.current = true
+                              setS2SkillOverrideSlug(event.target.value)
+                            }}
+                          >
+                            {s2Skills.map((skill) => (
+                              <option key={skill.id} value={skill.slug}>{skill.name}</option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : null}
+
+                      <div className="cpd-params-row-2">
+                        <label className="cpd-field">
+                          <span className="cpd-label">视频理解模型</span>
+                          <select
+                            className="cpd-select"
                             aria-label="默认视频理解模型"
                             value={workflowModelConfig.videoUnderstandingModel}
                             onChange={(event) => setWorkflowModelConfig((prev) => ({
@@ -1214,16 +1711,19 @@ export function CreateProjectDialog({
                             })}
                           </select>
                         </label>
-                        <label>
-                          <span className="bw-label">文本模型</span>
+                        <label className="cpd-field">
+                          <span className="cpd-label">
+                            <span>文本模型</span>
+                            <span className="cpd-rec-pill">默认 DeepSeek Flash</span>
+                          </span>
                           <select
-                            className="bw-select"
+                            className="cpd-select"
                             aria-label="默认文本模型"
                             value={workflowModelConfig.textModelKey}
                             onChange={(event) => setWorkflowModelConfig((prev) => ({ ...prev, textModelKey: event.target.value }))}
                           >
                             {textModels.length === 0 ? (
-                              <option value={workflowModelConfig.textModelKey}>系统默认文本模型</option>
+                              <option value={workflowModelConfig.textModelKey}>DeepSeek Flash（系统默认）</option>
                             ) : (
                               textModels.map((model) => (
                                 <option key={model.modelKey} value={model.modelKey} disabled={model.available === false}>
@@ -1233,258 +1733,56 @@ export function CreateProjectDialog({
                             )}
                           </select>
                         </label>
-                        <label>
-                          <span className="bw-label">生图模型</span>
-                          <select
-                            className="bw-select"
-                            aria-label="默认生图模型"
-                            value={workflowModelConfig.imageModelKey}
-                            onChange={(event) => setWorkflowModelConfig((prev) => ({ ...prev, imageModelKey: event.target.value }))}
-                          >
-                            {imageModels.length === 0 ? (
-                              <option value={workflowModelConfig.imageModelKey}>系统默认生图模型</option>
-                            ) : (
-                              imageModels.map((model) => (
-                                <option key={model.modelKey} value={model.modelKey} disabled={model.available === false}>
-                                  {model.name}{model.available === false ? '（不可用）' : ''}
-                                </option>
-                              ))
-                            )}
-                          </select>
-                        </label>
-                        <label>
-                          <span className="bw-label">视频模型</span>
-                          <select
-                            className="bw-select"
-                            aria-label="默认视频模型"
-                            value={workflowModelConfig.videoModelKey}
-                            onChange={(event) => setWorkflowModelConfig((prev) => ({ ...prev, videoModelKey: event.target.value }))}
-                          >
-                            {videoModels.length === 0 ? (
-                              <option value={workflowModelConfig.videoModelKey}>系统默认视频模型</option>
-                            ) : (
-                              videoModels.map((model) => (
-                                <option key={model.modelKey} value={model.modelKey} disabled={model.available === false}>
-                                  {model.name}{model.available === false ? '（不可用）' : ''}
-                                </option>
-                              ))
-                            )}
-                          </select>
-                        </label>
                       </div>
 
-                      <div className="create-project-config-grid" style={{ marginTop: 10 }}>
-                        <ProjectPillGroup
-                          label="画幅比例"
-                          value={workflowModelConfig.videoAspectRatio}
-                          options={WORKFLOW_ASPECT_RATIOS.map((ratio) => ({ value: ratio, label: ratio }))}
-                          onChange={(value) => {
-                            setWorkflowModelConfig((prev) => ({ ...prev, videoAspectRatio: value }))
-                            if (value === '9:16' || value === '16:9') set('videoRatio', value)
-                          }}
+                      <div className="cpd-switch-row" data-testid="nori-collaboration-mode">
+                        <span className="cpd-switch-copy">
+                          <strong>{CREATE_COPY.team}</strong>
+                          <small>开启后可按剧本、资产、分镜指派子账号协作</small>
+                        </span>
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          className="bw-cp-switch"
+                          aria-label={CREATE_COPY.team}
+                          checked={draft.collaborationMode === 'team'}
+                          onChange={(event) => set('collaborationMode', event.target.checked ? 'team' : 'solo')}
                         />
-                        <ProjectPillGroup
-                          label="视频清晰度"
-                          value={(WORKFLOW_VIDEO_RESOLUTIONS.includes(workflowModelConfig.videoResolution as '480p' | '720p' | '1080p')
-                            ? workflowModelConfig.videoResolution
-                            : '720p') as '480p' | '720p' | '1080p'}
-                          options={WORKFLOW_VIDEO_RESOLUTIONS.map((res) => ({ value: res, label: res }))}
-                          onChange={(value) => {
-                            setWorkflowModelConfig((prev) => ({ ...prev, videoResolution: value }))
-                            set('videoResolution', value)
-                          }}
-                        />
-                      </div>
-                    </section>
-                  </>
-                ) : (
-                  <>
-                    {/* Step 2: Optional First Input */}
-                    <section className="create-project-section">
-                      <div className="create-project-label">
-                        首个输入来源（可选）
-                        <small>支持导入参考视频拆解、跳过视频直接粘贴剧本，或先建空工作流进入后再导入</small>
-                      </div>
-                      <div className="create-project-source-tabs" role="tablist" aria-label="首个输入方式">
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={firstInputMode === 'video'}
-                          className={firstInputMode === 'video' ? 'is-active' : ''}
-                          onClick={() => setFirstInputMode('video')}
-                        >
-                          选择 / 上传参考视频
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={firstInputMode === 'pasted_script'}
-                          className={firstInputMode === 'pasted_script' ? 'is-active' : ''}
-                          onClick={() => setFirstInputMode('pasted_script')}
-                        >
-                          跳过视频，直接粘贴剧本
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={firstInputMode === 'empty'}
-                          className={firstInputMode === 'empty' ? 'is-active' : ''}
-                          onClick={() => setFirstInputMode('empty')}
-                        >
-                          先建空工作流再导入
-                        </button>
                       </div>
 
-                      {firstInputMode === 'video' ? (
-                        <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                          <input
-                            ref={videoUploadInputRef}
-                            type="file"
-                            accept="video/mp4,video/quicktime,video/webm,video/*"
-                            hidden
-                            onChange={(event) => {
-                              void handleUploadLocalVideo(event.currentTarget.files?.[0] || null)
-                              event.currentTarget.value = ''
-                            }}
-                          />
-                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                            <button
-                              type="button"
-                              className="bw-btn"
-                              disabled={uploadingVideo}
-                              onClick={() => setVideoPickerOpen(true)}
-                            >
-                              <AppIcon name="video" className="h-3.5 w-3.5" />
-                              <span>从资产库选择参考视频</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="bw-btn"
-                              disabled={uploadingVideo}
-                              onClick={() => videoUploadInputRef.current?.click()}
-                            >
-                              <AppIcon name={uploadingVideo ? 'loader' : 'upload'} className={uploadingVideo ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'} />
-                              <span>{uploadingVideo ? '正在上传视频…' : '上传本地视频'}</span>
-                            </button>
+                      {draft.collaborationMode === 'team' ? (
+                        <section className="create-project-section create-project-assignment-section" data-testid="project-role-assignees">
+                          <div className="create-project-label">任务负责人</div>
+                          <div className="create-project-assignment-grid">
+                            {ASSIGNMENT_ROLE_OPTIONS.map((option) => (
+                              <label key={option.role}>
+                                <span className={`create-project-assignment-icon is-${option.role}`}><AppIcon name="user" /></span>
+                                <span className="create-project-assignment-copy"><strong>{option.label}</strong><small>{option.description}</small></span>
+                                <select
+                                  className="fos-input"
+                                  aria-label={`${option.label}负责人`}
+                                  value={draft[option.field]}
+                                  onChange={(event) => { set(option.field, event.target.value); setError(null) }}
+                                >
+                                  <option value="">暂不分配</option>
+                                  {memberCandidates.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name}{candidate.roleLabel ? ` · ${candidate.roleLabel}` : ''}</option>)}
+                                </select>
+                              </label>
+                            ))}
                           </div>
+                          {membersLoading ? <div className="create-project-assignment-state"><AppIcon name="loader" className="animate-spin" />正在读取子账号…</div> : null}
+                          {!membersLoading && membersError ? <div className="create-project-assignment-state is-error">{membersError}</div> : null}
+                        </section>
+                      ) : null}
 
-                          {selectedVideoMaterial ? (
-                            <div className="bw-cp-summary-bar">
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                                <AppIcon name="film" className="h-4 w-4 shrink-0" />
-                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                  已选参考视频：{selectedVideoMaterial.title || '未命名视频'}
-                                  {formatDurationBadge(readMaterialDurationSec(selectedVideoMaterial))
-                                    ? ` · ${formatDurationBadge(readMaterialDurationSec(selectedVideoMaterial))}`
-                                    : ''}
-                                </span>
-                              </span>
-                              <button
-                                type="button"
-                                className="bw-btn bw-btn-sm"
-                                onClick={() => setSelectedVideoMaterial(null)}
-                              >
-                                移除
-                              </button>
-                            </div>
-                          ) : (
-                            <div className="create-project-empty-range">
-                              <p>未选择视频也可直接创建；创建后可在 S1 剧本解析工作台随时拖拽上传参考视频。</p>
-                            </div>
-                          )}
+                      <InheritAssetsSection inherit={inherit} sources={inheritSources} />
+                    </div>
+                  </details>
+                </section>
+              ) : null}
 
-                          {selectedVideoMaterial ? (
-                            <label>
-                              <span className="bw-label">条目名称（选填）</span>
-                              <input
-                                className="bw-input"
-                                value={firstItemTitle}
-                                onChange={(event) => setFirstItemTitle(event.target.value)}
-                                placeholder={selectedVideoMaterial.title || '例如：爆款参考视频 1'}
-                              />
-                            </label>
-                          ) : null}
-                        </div>
-                      ) : firstInputMode === 'pasted_script' ? (
-                        <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                          <label>
-                            <span className="bw-label">条目名称（选填）</span>
-                            <input
-                              className="bw-input"
-                              value={firstItemTitle}
-                              onChange={(event) => setFirstItemTitle(event.target.value)}
-                              placeholder="例如：第 1 集初稿剧本"
-                            />
-                          </label>
-                          <label>
-                            <span className="bw-label">
-                              粘贴已有剧本 / 故事大纲（{pastedScriptText.length} 字 · 自动跳过 S1 视频解析）
-                            </span>
-                            <textarea
-                              className="bw-textarea"
-                              rows={6}
-                              value={pastedScriptText}
-                              onChange={(event) => setPastedScriptText(event.target.value)}
-                              placeholder={'例如：\n场次 1：办公室深夜\n林晚盯着屏幕叹气，同事嘲讽她熬夜脸色差。\n林晚微笑反击，从包里拿出修护精华……'}
-                            />
-                          </label>
-                        </div>
-                      ) : (
-                        <div className="create-project-empty-range" style={{ marginTop: 10 }}>
-                          <p>将直接创建已配置好赛道模板与默认模型的空工作流。进入后可随时批量导入参考视频或粘贴剧本。</p>
-                        </div>
-                      )}
-                    </section>
-
-                    <section className="create-project-section" data-testid="nori-collaboration-mode">
-                      <div className="create-project-label">协作与资产继承（可选）</div>
-                      <div className="create-project-mode-grid">
-                        <button type="button" className={draft.collaborationMode === 'solo' ? 'is-selected' : ''} onClick={() => set('collaborationMode', 'solo')}>
-                          <span><AppIcon name="link" />自由协作</span><small>所有协作者均可使用创作功能（默认）</small>
-                        </button>
-                        <button type="button" className={draft.collaborationMode === 'team' ? 'is-selected' : ''} onClick={() => set('collaborationMode', 'team')}>
-                          <span><AppIcon name="usersRound" />任务分工</span><small>按剧本、资产、分镜分派负责人</small>
-                        </button>
-                      </div>
-                    </section>
-
-                    {draft.collaborationMode === 'team' ? (
-                      <section className="create-project-section create-project-assignment-section" data-testid="project-role-assignees">
-                        <div className="create-project-label">任务负责人</div>
-                        <div className="create-project-assignment-grid">
-                          {ASSIGNMENT_ROLE_OPTIONS.map((option) => (
-                            <label key={option.role}>
-                              <span className={`create-project-assignment-icon is-${option.role}`}><AppIcon name="user" /></span>
-                              <span className="create-project-assignment-copy"><strong>{option.label}</strong><small>{option.description}</small></span>
-                              <select
-                                className="fos-input"
-                                aria-label={`${option.label}负责人`}
-                                value={draft[option.field]}
-                                onChange={(event) => { set(option.field, event.target.value); setError(null) }}
-                              >
-                                <option value="">暂不分配</option>
-                                {memberCandidates.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name}{candidate.roleLabel ? ` · ${candidate.roleLabel}` : ''}</option>)}
-                              </select>
-                            </label>
-                          ))}
-                        </div>
-                        {membersLoading ? <div className="create-project-assignment-state"><AppIcon name="loader" className="animate-spin" />正在读取子账号…</div> : null}
-                        {!membersLoading && membersError ? <div className="create-project-assignment-state is-error">{membersError}</div> : null}
-                      </section>
-                    ) : null}
-
-                    <InheritAssetsSection inherit={inherit} sources={inheritSources} />
-                  </>
-                )}
-              </section>
-            ) : null}
-
-            {/* Mode 2: Infinite Canvas */}
             {draft.creationMode === 'canvas' ? (
-              <>
-                <p className="works-dialog-intro">创建作品与空白无限画布，支持文/图/视频/3D 节点自由连线与精细化导演布景。</p>
-                <InheritAssetsSection inherit={inherit} sources={inheritSources} />
-              </>
+              <InheritAssetsSection inherit={inherit} sources={inheritSources} />
             ) : null}
 
             {/* Legacy Mode 3: Structured Workbench */}
@@ -1741,100 +2039,64 @@ export function CreateProjectDialog({
         </div>
 
         <footer className="fos-dialog-foot">
-          {!submitting && !draft.name.trim() ? <span className="create-project-foot-hint"><AppIcon name="info" />填写作品名称后即可创建</span> : null}
-          <button type="button" className="fos-btn fos-btn-ghost" disabled={submitting} onClick={() => void requestClose()}>取消</button>
-          {draft.creationMode === 'batch_workflow' && batchStep === 1 ? (
+          {draft.creationMode === 'workflow' ? (
             <>
-              <button
-                type="button"
-                className="fos-btn fos-btn-ghost"
-                disabled={submitting || !draft.name.trim()}
-                onClick={() => void runCreate(true)}
-              >
-                跳过，先建空工作流
-              </button>
-              <button
-                type="button"
-                className="fos-btn fos-btn-primary fos-btn-lg"
-                disabled={submitting || !draft.name.trim()}
-                onClick={() => setBatchStep(2)}
-              >
-                下一步：导入参考视频或剧本
-              </button>
-            </>
-          ) : draft.creationMode === 'batch_workflow' && batchStep === 2 ? (
-            <>
-              <button
-                type="button"
-                className="fos-btn fos-btn-ghost"
-                disabled={submitting}
-                onClick={() => setBatchStep(1)}
-              >
-                上一步
-              </button>
-              {hasInitialInput ? (
-                <button
-                  type="button"
-                  className="fos-btn fos-btn-ghost"
-                  disabled={submitting || !draft.name.trim()}
-                  onClick={() => void runCreate(true)}
-                >
-                  跳过输入，先建空工作流
-                </button>
-              ) : null}
-              <button
-                type="submit"
-                className="fos-btn fos-btn-primary fos-btn-lg"
-                disabled={submitting || uploadingVideo || !draft.name.trim()}
-              >
+              {!submitting && !draft.name.trim() ? <span className="create-project-foot-hint"><AppIcon name="info" />填写作品名称后即可创建</span> : null}
+              <button type="button" className="fos-btn fos-btn-ghost" disabled={submitting} onClick={() => void requestClose()}>取消</button>
+              <button type="submit" className="fos-btn fos-btn-primary fos-btn-lg" disabled={submitting || !draft.name.trim()}>
                 {submitting
                   ? <><AppIcon name="loader" className="animate-spin" />{submitStatus}</>
-                  : firstInputMode === 'video' && selectedVideoMaterial
-                    ? '创建并导入参考视频'
-                    : firstInputMode === 'pasted_script' && pastedScriptText.trim()
-                      ? '创建并导入剧本'
-                      : '创建并进入视频工作流'}
+                  : '确认创建并进入工作台'}
               </button>
             </>
           ) : (
-            <button type="submit" className="fos-btn fos-btn-primary fos-btn-lg" disabled={submitting || !draft.name.trim()}>
-              {submitting
-                ? <><AppIcon name="loader" className="animate-spin" />{submitStatus}</>
-                : draft.creationMode === 'canvas'
-                  ? '创建并进入画布'
-                  : '确认创建并进入工作台'}
-            </button>
+            <>
+              <button
+                type="button"
+                className="bw-cp-legacy-btn bw-cp-foot-link"
+                disabled={submitting}
+                onClick={() => {
+                  set('creationMode', 'workflow')
+                  setError(null)
+                }}
+              >
+                {CREATE_COPY.legacy}
+              </button>
+              {isBatchMode && uploadingVideo ? <span className="bw-cp-foot-note">{CREATE_COPY.uploadingHint}</span> : null}
+              <button type="button" className="fos-btn fos-btn-ghost" disabled={submitting} onClick={() => void requestClose()}>{CREATE_COPY.cancel}</button>
+              <button
+                type="submit"
+                className="fos-btn fos-btn-primary fos-btn-lg"
+                disabled={submitting || (isBatchMode && uploadingVideo) || (!isBatchMode && !draft.name.trim())}
+              >
+                {submitting
+                  ? <><AppIcon name="loader" className="animate-spin" />{submitStatus}</>
+                  : isBatchMode ? CREATE_COPY.submit : CREATE_COPY.submitCanvas}
+              </button>
+            </>
           )}
         </footer>
       </form>
 
-      {videoPickerOpen ? (
-        <MaterialPickerDialog
-          type="video"
-          multiple={false}
-          selectedIds={selectedVideoMaterial ? [selectedVideoMaterial.id] : []}
-          title="选择参考视频"
-          confirmLabel="确认选用"
-          onSelect={(picked) => {
-            setSelectedVideoMaterial(picked)
-            if (!firstItemTitle.trim() && picked.title) {
-              setFirstItemTitle(picked.title)
-            }
-            setVideoPickerOpen(false)
-          }}
-          onConfirm={(picked) => {
-            const first = picked[0] || null
-            if (first) {
-              setSelectedVideoMaterial(first)
-              if (!firstItemTitle.trim() && first.title) {
-                setFirstItemTitle(first.title)
-              }
-            }
-            setVideoPickerOpen(false)
-          }}
-          onClose={() => setVideoPickerOpen(false)}
-        />
-      ) : null}
-    </div>
+      <VisualStylePickerModal
+        open={stylePickerOpen}
+        selectedStyleId={workflowModelConfig.visualStyleId}
+        selectedStyleName={workflowModelConfig.visualStyleName}
+        selectedStylePrompt={workflowModelConfig.visualStylePrompt}
+        onSelect={(selection) => {
+          setWorkflowModelConfig((prev) => ({
+            ...prev,
+            visualStyleId: selection.visualStyleId,
+            visualStyleName: selection.visualStyleName,
+            visualStylePrompt: selection.visualStylePrompt,
+          }))
+          if (selection.visualStyleId) {
+            set('projectStyle', mapVisualStyleToProjectStyle(selection.visualStyleId))
+          }
+        }}
+        onClose={() => setStylePickerOpen(false)}
+      />
+      </div>
+    </ViewportDialogLayer>
   )
 }

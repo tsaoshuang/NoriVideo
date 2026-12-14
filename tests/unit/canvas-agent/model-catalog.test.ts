@@ -2,10 +2,10 @@ import { expect, it } from 'vitest'
 import { buildCanvasAgentModelCatalog, selectCanvasAgentModel, type CanvasAgentCandidate } from '@/lib/canvas-agent/model-catalog'
 
 const model = {
-  providerId: 'deepseek', modelId: 'fixture-chat', displayName: 'Fixture Chat',
+  providerId: 'openlux', modelId: 'fixture-chat', displayName: 'Fixture Chat',
   protocol: 'chat-completions', toolStreamingVerified: true,
 } satisfies CanvasAgentCandidate
-const key = 'deepseek::fixture-chat'
+const key = 'openlux::fixture-chat'
 
 const state = {
   candidates: [model],
@@ -34,14 +34,14 @@ it('requires keys, input/output prices, and verified tool streaming before use',
   expect(() => selectCanvasAgentModel(unverified)).toThrow(/CANVAS_AGENT_MODEL_NOT_CONFIGURED/)
 })
 
-it('will not route an OpenAI candidate through Chat Completions or a Kimi candidate through Responses', () => {
+it('will not route an OpenAI candidate through Chat Completions or an OpenLux candidate through Responses', () => {
   const candidates: CanvasAgentCandidate[] = [
     { ...model, providerId: 'openai', modelId: 'fixture-openai', protocol: 'chat-completions' },
-    { ...model, providerId: 'kimi', modelId: 'fixture-kimi', protocol: 'responses' },
+    { ...model, providerId: 'openlux', modelId: 'fixture-openlux', protocol: 'responses' },
   ]
   const catalog = buildCanvasAgentModelCatalog({ ...state, candidates, settings: {
     'openai::fixture-openai': { canvasAgent: true },
-    'kimi::fixture-kimi': { canvasAgent: true },
+    'openlux::fixture-openlux': { canvasAgent: true },
   } })
   expect(catalog.models.map((item) => item.unavailableReason)).toEqual(['MODEL_PROTOCOL_UNSUPPORTED', 'MODEL_PROTOCOL_UNSUPPORTED'])
 })

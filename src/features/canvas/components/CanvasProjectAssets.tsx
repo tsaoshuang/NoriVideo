@@ -135,12 +135,13 @@ export function CanvasProjectAssetContextMenu({
 }
 
 export const CanvasProjectAssets = memo(function CanvasProjectAssets({
-  projectId,
+  projectId, canvasId,
   onInsert,
   onInsertWorkflow,
   onClose,
   refreshKey = 0,
 }: {
+  canvasId: string
   projectId: string
   onInsert: (material: FrameosMaterialItem) => void
   onInsertWorkflow: (template: CanvasWorkflowTemplate) => void
@@ -209,7 +210,7 @@ export const CanvasProjectAssets = memo(function CanvasProjectAssets({
 
   useEffect(() => {
     let active = true
-    void apiFetch('/api/projects?limit=100', { cache: 'no-store' }).then(async (response) => {
+    void apiFetch(`/api/frameos/materials?projectId=${encodeURIComponent(projectId)}&forCanvas=${encodeURIComponent(canvasId)}&limit=1`, { cache: 'no-store' }).then(async (response) => {
       if (!response.ok) return
       const payload = await response.json() as { projects?: Array<{ id: string; name: string }> }
       if (active) setProjectOptions(Array.isArray(payload.projects) ? payload.projects : [])
@@ -233,8 +234,9 @@ export const CanvasProjectAssets = memo(function CanvasProjectAssets({
     try {
       const sharedProject = projectFilter === 'project'
       const params = new URLSearchParams({
-        ...(sharedProject ? { workId: currentWorkId! } : projectFilter === 'all' ? {} : { projectId: projectFilter }),
-        available: sharedProject || projectFilter === 'all' ? '1' : '0',
+        projectId, forCanvas:canvasId,
+        scope:projectFilter==='all'?'all':'project',
+        ...(!sharedProject && projectFilter!=='all'?{onlyWork:projectFilter}:{}),
         limit: String(MATERIAL_PAGE_SIZE),
         pageVersion: '1',
         deduplicate: '1',
@@ -387,7 +389,7 @@ export const CanvasProjectAssets = memo(function CanvasProjectAssets({
   const materialProjects = useMemo(() => Array.from(new Map([
     { id: projectId, name: '当前作品' },
     ...projectOptions,
-    ...materials.map((material) => ({ id: material.projectId, name: material.projectName || '作品素材' })),
+    ...materials.filter(m=>!m.personal).map((material) => ({ id: material.projectId, name: material.projectName || '作品素材' })),
   ].map((project) => [project.id, project])).values()).sort((left, right) => left.name.localeCompare(right.name, 'zh-CN')), [materials, projectId, projectOptions])
 
   const visibleTemplates = useMemo(() => {
@@ -483,7 +485,7 @@ export const CanvasProjectAssets = memo(function CanvasProjectAssets({
       <div className="nori-canvas-project-assets-sections"><button type="button" className={section === 'assets' ? 'is-active' : ''} onClick={() => { setContextMenu(null); setDeleteConfirmId(null); setSection('assets'); setQuery(''); void load() }}><Boxes />作品资产</button><button type="button" className={section === 'workflows' ? 'is-active' : ''} onClick={() => { setContextMenu(null); setDeleteConfirmId(null); setSection('workflows'); setQuery('') }}><GitBranch />工作流</button></div>
       <div className="nori-canvas-project-assets-search"><Search /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={section === 'assets' ? '搜索资产…' : '搜索工作流…'} /><button type="button" title="刷新" aria-label="刷新资产列表" disabled={loading} onClick={() => void (section === 'assets' ? load(true) : loadTemplates())}><RefreshCw className={loading ? 'animate-spin' : ''} /></button></div>
       {section === 'assets' ? <div className="nori-canvas-project-assets-tabs">{FILTERS.map((item) => <button type="button" key={item.value} className={filter === item.value ? 'is-active' : ''} onClick={() => setFilter(item.value)}>{item.label}</button>)}</div> : null}
-      {section === 'assets' ? <label className="nori-canvas-project-assets-project"><span>资产范围（默认当前项目）</span><select aria-label="来源作品" value={projectFilter} onChange={(event) => { setProjectFilter(event.target.value); setSelectedIds([]) }}><option value="project">当前项目共享</option>{materialProjects.map((project) => <option key={project.id} value={project.id}>{project.id === projectId ? '仅当前作品' : project.name}</option>)}<option value="all">全部可访问资产</option></select></label> : null}
+      {section === 'assets' ? <label className="nori-canvas-project-assets-project"><span>资产范围（默认当前项目）</span><select aria-label="来源作品" value={projectFilter} onChange={(event) => { setProjectFilter(event.target.value); setSelectedIds([]) }}><option value="project">当前项目共享</option>{materialProjects.map((project) => <option key={project.id} value={project.id}>{project.id === projectId ? '仅当前作品' : project.name}</option>)}<option value="all">当前项目与个人库</option></select></label> : null}
       {section === 'assets' ? <div className="nori-canvas-project-assets-tabs" aria-label="资产归类"><button type="button" className={categoryFilter === 'all' ? 'is-active' : ''} onClick={() => setCategoryFilter('all')}>全部归类</button>{FRAMEOS_ASSET_CATEGORIES.map((category) => <button type="button" key={category} className={categoryFilter === category ? 'is-active' : ''} onClick={() => setCategoryFilter(category)}>{FRAMEOS_ASSET_CATEGORY_LABELS[category]}</button>)}<button type="button" className={categoryFilter === 'voice' ? 'is-active' : ''} onClick={() => { setCategoryFilter('voice'); setFilter('all') }}>音色</button><button type="button" className={categoryFilter === 'missingVoice' ? 'is-active' : ''} onClick={() => { setCategoryFilter('missingVoice'); setFilter('all') }}>缺音色{missingVoiceCount > 0 ? ` (${missingVoiceCount})` : ''}</button></div> : null}
       {section === 'assets' ? (
         <div className="nori-canvas-project-assets-select">
@@ -524,7 +526,7 @@ export const CanvasProjectAssets = memo(function CanvasProjectAssets({
               }}
               onDoubleClick={() => onInsert(material)}
               onContextMenu={(event) => {
-                if (isUserManagedMaterial(material) && canEditAssets) openContextMenu(event, 'material', material.id)
+                if (material.canEdit!==false && isUserManagedMaterial(material) && canEditAssets) openContextMenu(event, 'material', material.id)
               }}
             >
               <div className="nori-canvas-project-assets-thumb">
@@ -539,8 +541,8 @@ export const CanvasProjectAssets = memo(function CanvasProjectAssets({
                 aria-pressed={selectedIds.includes(material.id)}
                 onClick={(event) => { event.stopPropagation(); toggleSelected(material) }}
               ><Check /></button>
-              <div>{canEditAssets && renamingId === material.id ? <input autoFocus value={renameValue} onChange={(event) => setRenameValue(event.target.value)} onBlur={() => void renameMaterial(material.id)} onKeyDown={(event) => { if (event.key === 'Enter') void renameMaterial(material.id); if (event.key === 'Escape') setRenamingId(null) }} onDoubleClick={(event) => event.stopPropagation()} /> : <strong>{material.title || '未命名素材'}</strong>}<small>{material.projectName} · {materialOriginText(material)}</small>{canEditAssets ? <select className="nori-canvas-project-assets-category" aria-label={`${material.title || '未命名素材'}资产归类`} value={frameosAssetCategoryFromMetadata(material.metadata)} onPointerDown={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()} onChange={(event) => { event.stopPropagation(); void updateMaterialCategory(material, event.target.value as FrameosAssetCategory) }}>{FRAMEOS_ASSET_CATEGORIES.map((category) => <option key={category} value={category}>{FRAMEOS_ASSET_CATEGORY_LABELS[category]}</option>)}</select> : <small>{FRAMEOS_ASSET_CATEGORY_LABELS[frameosAssetCategoryFromMetadata(material.metadata)]}</small>}</div>
-              {isUserManagedMaterial(material) && canEditAssets ? <div className="nori-canvas-workflow-actions"><button type="button" title="重命名" onClick={(event) => { event.stopPropagation(); startMaterialRename(material) }}><Pencil /></button><button type="button" className={deleteConfirmId === material.id ? 'is-confirm' : ''} title={deleteConfirmId === material.id ? '再次点击确认删除' : material.source === 'upload' ? '删除本地上传' : '删除继承资产'} onClick={(event) => { event.stopPropagation(); void deleteMaterial(material.id) }}>{deleteConfirmId === material.id ? <span>确认</span> : <Trash2 />}</button><button type="button" onClick={(event) => { event.stopPropagation(); onInsert(material) }}>添加</button></div> : <button type="button" onClick={() => onInsert(material)}>添加</button>}
+              <div>{canEditAssets && renamingId === material.id ? <input autoFocus value={renameValue} onChange={(event) => setRenameValue(event.target.value)} onBlur={() => void renameMaterial(material.id)} onKeyDown={(event) => { if (event.key === 'Enter') void renameMaterial(material.id); if (event.key === 'Escape') setRenamingId(null) }} onDoubleClick={(event) => event.stopPropagation()} /> : <strong>{material.title || '未命名素材'}</strong>}<small>{material.projectName} · {materialOriginText(material)}</small>{canEditAssets && material.canEdit!==false ? <select className="nori-canvas-project-assets-category" aria-label={`${material.title || '未命名素材'}资产归类`} value={frameosAssetCategoryFromMetadata(material.metadata)} onPointerDown={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()} onChange={(event) => { event.stopPropagation(); void updateMaterialCategory(material, event.target.value as FrameosAssetCategory) }}>{FRAMEOS_ASSET_CATEGORIES.map((category) => <option key={category} value={category}>{FRAMEOS_ASSET_CATEGORY_LABELS[category]}</option>)}</select> : <small>{FRAMEOS_ASSET_CATEGORY_LABELS[frameosAssetCategoryFromMetadata(material.metadata)]}</small>}</div>
+              {material.canEdit!==false && isUserManagedMaterial(material) && canEditAssets ? <div className="nori-canvas-workflow-actions"><button type="button" title="重命名" onClick={(event) => { event.stopPropagation(); startMaterialRename(material) }}><Pencil /></button><button type="button" className={deleteConfirmId === material.id ? 'is-confirm' : ''} title={deleteConfirmId === material.id ? '再次点击确认删除' : material.source === 'upload' ? '删除本地上传' : '删除继承资产'} onClick={(event) => { event.stopPropagation(); void deleteMaterial(material.id) }}>{deleteConfirmId === material.id ? <span>确认</span> : <Trash2 />}</button><button type="button" onClick={(event) => { event.stopPropagation(); onInsert(material) }}>添加</button></div> : <button type="button" onClick={() => onInsert(material)}>添加</button>}
             </article>
           )
         })}</div> : null}

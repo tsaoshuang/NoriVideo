@@ -4,6 +4,7 @@ import mammoth from 'mammoth'
 import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
+import { hasAccountPermissions, isManagementRole, normalizeAccountRole } from '@/lib/account/permissions'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { toMoneyNumber } from '@/lib/billing/money'
 import { isArtStyleValue, isCustomArtStyleValue } from '@/lib/constants'
@@ -57,6 +58,8 @@ import { setAccountActorContext } from '@/lib/account/request-context'
 import { createInitialBatchRunForProject } from '@/lib/batch-workflow/service'
 import {
   BATCH_RUN_MODE_VALUES,
+  isValidImageAspectRatioInput,
+  isValidVideoAspectRatioInput,
   normalizeBatchItemInputPayload,
   type BatchRunItemSeedInput,
   type BatchRunMode,
@@ -76,6 +79,15 @@ function normalizeProjectBatchSeedItem(raw: unknown, label: string): BatchRunIte
   const rawInput = (obj.input && typeof obj.input === 'object' && !Array.isArray(obj.input)
     ? obj.input
     : obj) as Record<string, unknown>
+  if (
+    rawInput.aspectRatio !== undefined
+    && rawInput.aspectRatio !== null
+    && !isValidVideoAspectRatioInput(rawInput.aspectRatio)
+  ) {
+    throw new ApiError('INVALID_PARAMS', {
+      message: `${label}.aspectRatio 不受支持（支持 9:16、16:9、3:4、4:3、1:1、21:9、adaptive）。`,
+    })
+  }
   const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : undefined
   return {
     ...(title ? { title } : {}),
@@ -130,6 +142,19 @@ function parseBatchWorkflowProjectConfig(rawValue: unknown): CreateInitialBatchR
   ) {
     throw new ApiError('INVALID_PARAMS', { message: 'batchWorkflow.modelConfig 必须为对象。' })
   }
+  if (obj.modelConfig && typeof obj.modelConfig === 'object' && !Array.isArray(obj.modelConfig)) {
+    const mc = obj.modelConfig as Record<string, unknown>
+    if (mc.imageAspectRatio !== undefined && !isValidImageAspectRatioInput(mc.imageAspectRatio)) {
+      throw new ApiError('INVALID_PARAMS', {
+        message: 'batchWorkflow.modelConfig.imageAspectRatio 不受支持（支持 16:9、9:16、1:1、4:3、3:4、3:2、2:3、21:9、auto）。',
+      })
+    }
+    if (mc.videoAspectRatio !== undefined && !isValidVideoAspectRatioInput(mc.videoAspectRatio)) {
+      throw new ApiError('INVALID_PARAMS', {
+        message: 'batchWorkflow.modelConfig.videoAspectRatio 不受支持（支持 9:16、16:9、3:4、4:3、1:1、21:9、adaptive）。',
+      })
+    }
+  }
   if (
     obj.stageSkillOverrides !== undefined
     && obj.stageSkillOverrides !== null
@@ -175,6 +200,9 @@ function parseBatchWorkflowProjectConfig(rawValue: unknown): CreateInitialBatchR
       throw new ApiError('INVALID_PARAMS', { message: `batchWorkflow.${field} 必须为字符串。` })
     }
   }
+  if (obj.skipScriptRewrite !== undefined && typeof obj.skipScriptRewrite !== 'boolean') {
+    throw new ApiError('INVALID_PARAMS', { message: 'batchWorkflow.skipScriptRewrite 必须为布尔值。' })
+  }
 
   let normalizedItems: BatchRunItemSeedInput[] | null = null
   if (Array.isArray(obj.items) && obj.items.length > 0) {
@@ -204,6 +232,7 @@ function parseBatchWorkflowProjectConfig(rawValue: unknown): CreateInitialBatchR
       : {}),
     ...(normalizedItems ? { items: normalizedItems } : {}),
     ...(obj.pastedScript !== undefined ? { pastedScript: obj.pastedScript as string | null } : {}),
+    ...(obj.skipScriptRewrite === true ? { skipScriptRewrite: true } : {}),
     ...(obj.sourceVideoMaterialId !== undefined ? { sourceVideoMaterialId: obj.sourceVideoMaterialId as string | null } : {}),
     ...(obj.sourceVideoStorageKey !== undefined ? { sourceVideoStorageKey: obj.sourceVideoStorageKey as string | null } : {}),
     ...(obj.sourceVideoUrl !== undefined ? { sourceVideoUrl: obj.sourceVideoUrl as string | null } : {}),
@@ -530,10 +559,12 @@ export const GET = apiHandler(async (request: NextRequest) => {
   if (isErrorResponse(authResult)) return authResult
   const { session } = authResult
 
-  // 获取查询参数
+  // 获取查询参数并钳制分页边界（防 NaN / 负页 / 超大拖库）
   const { searchParams } = new URL(request.url)
-  const page = parseInt(searchParams.get('page') || '1', 10)
-  const pageSize = parseInt(searchParams.get('pageSize') || '12', 10)
+  const rawPage = Number.parseInt(searchParams.get('page') || '1', 10)
+  const rawPageSize = Number.parseInt(searchParams.get('pageSize') || '12', 10)
+  const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.min(10_000, rawPage) : 1
+  const pageSize = Number.isFinite(rawPageSize) && rawPageSize > 0 ? Math.min(100, rawPageSize) : 12
   const search = searchParams.get('search') || ''
 
   // 构建查询条件
@@ -1014,6 +1045,15 @@ export const POST = apiHandler(async (request: NextRequest) => {
   if (creationMode === 'batch_workflow') {
     setAccountActorContext(actor.actorId, actor.workspaceOwnerId)
     try {
+      const isWorkflowAdmin =
+        isManagementRole(normalizeAccountRole(session.user.role))
+        && hasAccountPermissions(session.user, ['admin'])
+      const hasNonEmptyStageSkillOverrides = Object.values(batchWorkflowConfig?.stageSkillOverrides ?? {}).some(
+        (v) => typeof v === 'string' && v.trim().length > 0,
+      )
+      if (hasNonEmptyStageSkillOverrides && !isWorkflowAdmin) {
+        throw new ApiError('FORBIDDEN', { message: '仅工作区管理员可指定阶段 Skill 覆盖配置。' })
+      }
       batchRun = await createInitialBatchRunForProject({
         workspaceOwnerId: actor.workspaceOwnerId,
         actorId: actor.actorId,

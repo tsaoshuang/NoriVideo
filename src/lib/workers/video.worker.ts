@@ -3,6 +3,7 @@ import { prisma } from '@/lib/prisma'
 import { queueRedis } from '@/lib/redis'
 import { QUEUE_NAME } from '@/lib/task/queues'
 import { TASK_TYPE, type TaskJobData } from '@/lib/task/types'
+import { resolveTaskActorId } from '@/lib/account/request-context'
 import { getUserWorkflowConcurrencyConfig } from '@/lib/config-service'
 import { reportTaskProgress, withTaskLifecycle } from './shared'
 import { withUserConcurrencyGate } from './user-concurrency-gate'
@@ -21,7 +22,11 @@ import { ensureStorageObjectAvailable } from '@/lib/storage/ensure-object'
 import { resolveBuiltinCapabilitiesByModelKey } from '@/lib/model-capabilities/lookup'
 import { parseModelKeyStrict } from '@/lib/model-config-contract'
 import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveEffectiveRoute } from '@/lib/platform-services/model-selection'
+import { isBopbopModelKey, isBopbopSeedanceVideoModelKey } from '@/lib/canvas/generator-options'
 import { withRecommendedVideoDurationOptions } from '@/lib/video/recommended-duration'
+import { readExplicitPromptExtend, resolveWanPromptExtend } from '@/lib/video/wan-prompt-extend'
 import { handleCanvasVideoOperationTask } from './handlers/canvas-operation-task-handler'
 import {
   buildPanelSeedanceReferenceAssets,
@@ -38,6 +43,7 @@ import {
 import { readPanelFrameOSMetadataFromActingNotes } from '@/lib/novel-promotion/panel-frameos-metadata'
 import { registerFrameosMaterial } from '@/lib/frameos/material-service'
 import { handleToolboxVideoTask } from './handlers/toolbox-video-task-handler'
+import { handleWorkflowExportTask } from './handlers/workflow-export-task-handler'
 import { warmVideoPoster } from './video-poster-warmup'
 import { appendProjectArtStyleConstraint } from '@/lib/projects/creation-config'
 
@@ -74,15 +80,39 @@ function extractGenerationOptions(payload: AnyObj): VideoOptionMap {
   return next
 }
 
+function resolveWorkerRuntimeVideoModelKey(userId: string, modelKey: string): string {
+  try {
+    const routed = resolveEffectiveRoute(getPlatformServiceConfigResponse(), modelKey, { userId })
+    if (routed?.targetModelKey) return routed.targetModelKey
+  } catch {
+    // Fallback to static runtime key mapping in isolated unit tests without platform service config.
+  }
+  return resolveRuntimeModelKey(modelKey) || modelKey
+}
+
 function readVideoModelId(modelKey: string): string {
   const runtimeModelKey = resolveRuntimeModelKey(modelKey) || modelKey
   return parseModelKeyStrict(runtimeModelKey)?.modelId || runtimeModelKey
 }
 
 function supportsSeedanceReferenceMode(modelKey: string): boolean {
-  // The Seedance reference protocol applies to every Seedance 2.x model,
-  // including the Kuaizi routing used by new tasks.
-  return /^doubao-seedance-2-(?:0|5)(?:-|$)/i.test(readVideoModelId(modelKey))
+  const runtimeKey = resolveRuntimeModelKey(modelKey) || modelKey
+  if (isBopbopSeedanceVideoModelKey(runtimeKey)) {
+    return true
+  }
+  const modelId = readVideoModelId(runtimeKey)
+  // Unified reference compilation applies to Seedance 2.x, Wan 3.0, and any
+  // video model whose capabilities accept multi-image omni references (excluding
+  // 1-2 frame-only models like Seedance 1.x).
+  if (/^(?:doubao-)?seedance[-.]?2(?:[.-](?:0|5))?(?:-|$)/i.test(modelId)) {
+    return true
+  }
+  if (/^wan3(?:\.0)?(?:-|$)/i.test(modelId)) {
+    return true
+  }
+  const capabilities = resolveBuiltinCapabilitiesByModelKey('video', runtimeKey)
+  const maxImages = capabilities?.video?.inputSchema?.image?.max
+  return typeof maxImages === 'number' && maxImages > 1 && !/^(?:doubao-)?seedance-1(?:[.-]|$)/i.test(modelId)
 }
 
 function extractStorageKeyFromPossiblySignedRoute(value: string): string | null {
@@ -397,8 +427,9 @@ async function generateVideoForPanel(
       typeof firstLastFramePayload.flModel === 'string' && firstLastFramePayload.flModel
         ? firstLastFramePayload.flModel
         : modelId
-    const firstLastFrameCapabilities = resolveBuiltinCapabilitiesByModelKey('video', model)
-    if (firstLastFrameCapabilities?.video?.firstlastframe !== true) {
+    const firstLastFrameRuntimeKey = resolveWorkerRuntimeVideoModelKey(job.data.userId, model)
+    const firstLastFrameCapabilities = resolveBuiltinCapabilitiesByModelKey('video', firstLastFrameRuntimeKey)
+    if (isBopbopModelKey(firstLastFrameRuntimeKey) || firstLastFrameCapabilities?.video?.firstlastframe !== true) {
       throw new Error(`VIDEO_FIRSTLASTFRAME_MODEL_UNSUPPORTED: ${model}`)
     }
     if (
@@ -418,16 +449,18 @@ async function generateVideoForPanel(
       }
     }
   }
-  const seedanceReferenceMode = supportsSeedanceReferenceMode(model) && generationMode === 'normal'
+  const runtimeVideoModelKey = resolveWorkerRuntimeVideoModelKey(job.data.userId, model)
+  const isBopbopTarget = isBopbopModelKey(runtimeVideoModelKey)
+  const seedanceReferenceMode = supportsSeedanceReferenceMode(runtimeVideoModelKey) && generationMode === 'normal'
   const inputImage = await resolvePanelVideoInputImage(panel)
-  if (!inputImage.sourceImageBase64 && !supportsSeedanceReferenceMode(model)) {
+  if (!inputImage.sourceImageBase64 && !supportsSeedanceReferenceMode(runtimeVideoModelKey)) {
     throw new Error(`Panel ${panel.id} has no imageUrl`)
   }
   if (generationMode === 'firstlastframe' && !inputImage.sourceImageBase64) {
     throw new Error(`Panel ${panel.id} has no first frame image for first/last frame generation`)
   }
 
-  const selectedCapabilities = resolveBuiltinCapabilitiesByModelKey('video', model)
+  const selectedCapabilities = resolveBuiltinCapabilitiesByModelKey('video', runtimeVideoModelKey)
   const durationOptions = selectedCapabilities?.video?.durationOptions
   const recommendedGenerationOptionsRaw = withRecommendedVideoDurationOptions({
     duration: panel.duration,
@@ -442,46 +475,78 @@ async function generateVideoForPanel(
   const recommendedGenerationOptions = canonicalResolution
     ? { ...recommendedGenerationOptionsRaw, resolution: canonicalResolution }
     : recommendedGenerationOptionsRaw
-  const panelReferenceAssets = seedanceReferenceMode
-    ? await resolvePanelAssetReferenceImagesForVideo(job.data.projectId, panel)
+  const videoInputSchema = selectedCapabilities?.video?.inputSchema
+  const maxRefImages = typeof videoInputSchema?.image?.max === 'number' ? videoInputSchema.image.max : 9
+  const maxRefAudios = videoInputSchema
+    ? (typeof videoInputSchema.audio?.max === 'number' ? videoInputSchema.audio.max : 0)
+    : 3
+  const panelReferenceAssets = seedanceReferenceMode && maxRefImages > 0
+    ? (await resolvePanelAssetReferenceImagesForVideo(job.data.projectId, panel)).slice(0, maxRefImages)
     : []
   const panelReferenceImages = panelReferenceAssets.map((asset) => asset.imageUrl)
   const usesSeedanceReferenceImageMode = seedanceReferenceMode && panelReferenceAssets.length > 0
-  const panelAudioReferences = seedanceReferenceMode
-    ? await resolvePanelAudioReferencesForVideo(job.data.projectId, panel)
+  const panelAudioReferences = seedanceReferenceMode && maxRefAudios > 0
+    ? (await resolvePanelAudioReferencesForVideo(job.data.projectId, panel)).slice(0, maxRefAudios)
     : []
   const panelAudioUrls = panelAudioReferences.map((reference) => reference.url)
   const usesSeedanceReferenceMediaMode = seedanceReferenceMode
     && (panelReferenceAssets.length > 0 || panelAudioReferences.length > 0)
-  const effectiveReferenceImages = usesSeedanceReferenceMediaMode
+  const effectiveReferenceImages = (isBopbopTarget || usesSeedanceReferenceMediaMode)
     && panelReferenceImages.length === 0
     && inputImage.sourceImageUrl
     ? [inputImage.sourceImageUrl]
     : panelReferenceImages
   const providerBasePrompt = usesSeedanceReferenceImageMode
     ? compileSeedancePromptForSubmission(editorPrompt, panelReferenceAssets, panelAudioReferences.map((reference) => reference.name))
-    : seedanceReferenceMode
-      ? stripSeedancePromptAssetMentions(editorPrompt, panelReferenceAssets)
-      : editorPrompt
+    : usesSeedanceReferenceMediaMode
+      ? compileSeedancePromptForSubmission(editorPrompt, [], panelAudioReferences.map((reference) => reference.name))
+      : (seedanceReferenceMode || generationMode === 'firstlastframe')
+        ? stripSeedancePromptAssetMentions(editorPrompt, panelReferenceAssets)
+        : editorPrompt
   const prompt = shouldAppendFrameOSEvidence
     ? buildPanelVideoPromptWithFrameOSEvidence(panel, providerBasePrompt)
     : providerBasePrompt
 
+  const explicitPromptExtend = readExplicitPromptExtend(recommendedGenerationOptions, payload)
+  const resolvedPromptExtend = resolveWanPromptExtend({
+    modelKey: runtimeVideoModelKey,
+    sources: [recommendedGenerationOptions, payload],
+  }) ?? explicitPromptExtend
+
+  const supportsGenerateAudio = !isBopbopTarget && selectedCapabilities?.video?.supportGenerateAudio === true
+  const cleanedGenerationOptions: VideoOptionMap = { ...recommendedGenerationOptions }
+  if (isBopbopTarget) {
+    delete cleanedGenerationOptions.generateAudio
+    if (typeof cleanedGenerationOptions.duration === 'number' && cleanedGenerationOptions.duration <= 0) {
+      delete cleanedGenerationOptions.duration
+    }
+    if (typeof cleanedGenerationOptions.aspectRatio === 'string' && cleanedGenerationOptions.aspectRatio.trim().toLowerCase() === 'adaptive') {
+      delete cleanedGenerationOptions.aspectRatio
+    }
+  }
+  const safeProjectVideoRatio =
+    isBopbopTarget && typeof projectVideoRatio === 'string' && projectVideoRatio.trim().toLowerCase() === 'adaptive'
+      ? ''
+      : projectVideoRatio
+
   const videoRequestOptions = {
     prompt,
-    ...(projectVideoRatio ? { aspectRatio: projectVideoRatio } : {}),
-    ...recommendedGenerationOptions,
-    ...(panelAudioReferences.length > 0 ? { generateAudio: true } : {}),
+    ...(safeProjectVideoRatio ? { aspectRatio: safeProjectVideoRatio } : {}),
+    ...cleanedGenerationOptions,
+    ...(typeof resolvedPromptExtend === 'boolean' ? { promptExtend: resolvedPromptExtend } : {}),
+    ...(supportsGenerateAudio
+      ? { generateAudio: panelAudioReferences.length > 0 || cleanedGenerationOptions.generateAudio !== false }
+      : {}),
     generationMode,
     ...(effectiveReferenceImages.length > 0 ? { referenceImages: effectiveReferenceImages } : {}),
     ...(panelAudioUrls.length > 0 ? { audios: panelAudioUrls } : {}),
-    ...(lastFrameImageBase64 ? { lastFrameImageUrl: lastFrameImageBase64 } : {}),
+    ...(!isBopbopTarget && lastFrameImageBase64 ? { lastFrameImageUrl: lastFrameImageBase64 } : {}),
   }
 
   const generatedVideo = await resolveVideoSourceFromGeneration(job, {
     userId: job.data.userId,
     modelId: model,
-    imageUrl: usesSeedanceReferenceMediaMode
+    imageUrl: (isBopbopTarget || usesSeedanceReferenceMediaMode)
       ? ''
       : inputImage.sourceImageBase64 || panelReferenceImages[0] || '',
     options: videoRequestOptions,
@@ -642,6 +707,8 @@ async function processVideoTask(job: Job<TaskJobData>) {
       return await handleToolboxVideoTask(job)
     case TASK_TYPE.CANVAS_VIDEO_OPERATION:
       return await handleCanvasVideoOperationTask(job)
+    case TASK_TYPE.WORKFLOW_EXPORT:
+      return await handleWorkflowExportTask(job)
     default:
       throw new Error(`Unsupported video task type: ${job.data.type}`)
   }
@@ -651,10 +718,11 @@ export function createVideoWorker() {
   return new Worker<TaskJobData>(
     QUEUE_NAME.VIDEO,
     async (job) => await withTaskLifecycle(job, async (taskJob) => {
-      const workflowConcurrency = await getUserWorkflowConcurrencyConfig(taskJob.data.userId)
+      const concurrencyUserId = resolveTaskActorId(taskJob.data.userId, taskJob.data.payload)
+      const workflowConcurrency = await getUserWorkflowConcurrencyConfig(concurrencyUserId)
       return await withUserConcurrencyGate({
         scope: 'video',
-        userId: taskJob.data.userId,
+        userId: concurrencyUserId,
         limit: workflowConcurrency.video,
         run: async () => await processVideoTask(taskJob),
       })
@@ -662,6 +730,8 @@ export function createVideoWorker() {
     {
       connection: queueRedis,
       concurrency: Number.parseInt(process.env.QUEUE_CONCURRENCY_VIDEO || '4', 10) || 4,
+      lockDuration: 180_000,
+      stalledInterval: 60_000,
     },
   )
 }

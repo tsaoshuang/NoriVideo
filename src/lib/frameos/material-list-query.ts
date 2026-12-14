@@ -88,28 +88,32 @@ export function frameosAssetCategoryWhere(category: FrameosAssetCategory): Prism
       { metadata: { path: '$.assetCategory', equals: Prisma.AnyNull } },
       { OR: [
         { metadata: { path: '$.originType', equals: Prisma.AnyNull } },
-        ...Object.values(ORIGIN_TYPES).flat().map((value) => ({ NOT: originMatches([value])[0] })),
+        { AND: Object.values(ORIGIN_TYPES).flat().map((value) => ({ NOT: originMatches([value])[0] })) },
       ] },
     ] },
   ] }
 }
 
 export function frameosMissingVoiceWhere(voiceIds: ReadonlySet<string>): Prisma.FrameosMaterialWhereInput {
-  return { OR: [
-    { metadata: { path: '$.voiceMaterialId', equals: Prisma.AnyNull } },
-    { metadata: { path: '$.voiceMaterialId', equals: '' } },
-    ...(voiceIds.size > 0 ? [{ metadata: { path: '$.voiceMaterialId', notIn: [...voiceIds] } } as Prisma.FrameosMaterialWhereInput] : []),
-  ] }
+  if (voiceIds.size === 0) return {}
+  return {
+    OR: [
+      { metadata: { path: '$.voiceMaterialId', equals: Prisma.AnyNull } },
+      { metadata: { path: '$.voiceMaterialId', equals: '' } },
+      { AND: [...voiceIds].map((id) => ({ NOT: { metadata: { path: '$.voiceMaterialId', equals: id } } })) },
+    ],
+  }
 }
 
 
 export async function resolveFrameosVoiceIds(
   where: Prisma.FrameosMaterialWhereInput,
   findMany: (args: { where: Prisma.FrameosMaterialWhereInput; select: { id: true; metadata: true } }) => Promise<Array<{ id: string; metadata?: unknown }>>,
+  voiceScopeWhere: Prisma.FrameosMaterialWhereInput = where,
 ) {
   const characters = await findMany({ where, select: { id: true, metadata: true } })
   const ids = [...new Set(characters.map((row) => characterVoiceMaterialId(row.metadata)).filter((id): id is string => Boolean(id)))]
   if (ids.length === 0) return new Set<string>()
-  const voices = await findMany({ where: { ...where, id: { in: ids }, type: 'audio', status: 'ready', deletedAt: null }, select: { id: true, metadata: true } })
+  const voices = await findMany({ where: { ...voiceScopeWhere, id: { in: ids }, type: 'audio', status: 'ready', deletedAt: null }, select: { id: true, metadata: true } })
   return new Set(voices.map((voice) => voice.id))
 }

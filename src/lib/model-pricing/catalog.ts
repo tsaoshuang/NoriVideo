@@ -15,8 +15,11 @@ export interface BuiltinPricingTier {
   amount: number
 }
 
+export type BuiltinPricingUnit = 'second' | 'request'
+
 export interface BuiltinPricingDefinition {
   mode: 'flat' | 'capability'
+  unit?: BuiltinPricingUnit
   flatAmount?: number
   tiers?: BuiltinPricingTier[]
 }
@@ -92,7 +95,12 @@ function normalizePricingTier(raw: unknown, filePath: string, index: number, tie
   }
 }
 
-function normalizePricing(raw: unknown, filePath: string, index: number): BuiltinPricingDefinition {
+function normalizePricing(
+  raw: unknown,
+  filePath: string,
+  index: number,
+  apiType?: PricingApiType,
+): BuiltinPricingDefinition {
   if (!isRecord(raw)) {
     throw new Error(`PRICING_CATALOG_INVALID: ${filePath}#${index}.pricing must be object`)
   }
@@ -100,6 +108,14 @@ function normalizePricing(raw: unknown, filePath: string, index: number): Builti
   const modeRaw = raw.mode
   if (modeRaw !== 'flat' && modeRaw !== 'capability') {
     throw new Error(`PRICING_CATALOG_INVALID: ${filePath}#${index}.pricing.mode must be flat or capability`)
+  }
+
+  let unit: BuiltinPricingUnit | undefined
+  if (raw.unit !== undefined) {
+    if (raw.unit !== 'second' && raw.unit !== 'request') {
+      throw new Error(`PRICING_CATALOG_INVALID: ${filePath}#${index}.pricing.unit must be second or request`)
+    }
+    unit = raw.unit
   }
 
   if (modeRaw === 'flat') {
@@ -110,6 +126,7 @@ function normalizePricing(raw: unknown, filePath: string, index: number): Builti
 
     return {
       mode: 'flat',
+      ...(unit ? { unit } : {}),
       flatAmount,
     }
   }
@@ -120,9 +137,11 @@ function normalizePricing(raw: unknown, filePath: string, index: number): Builti
   }
 
   const tiers = tiersRaw.map((tier, tierIndex) => normalizePricingTier(tier, filePath, index, tierIndex))
+  const resolvedUnit = unit ?? (apiType === 'video' ? 'second' : undefined)
 
   return {
     mode: 'capability',
+    ...(resolvedUnit ? { unit: resolvedUnit } : {}),
     tiers,
   }
 }
@@ -143,7 +162,7 @@ function normalizePricingEntry(raw: unknown, filePath: string, index: number): B
     throw new Error(`PRICING_CATALOG_INVALID: ${filePath}#${index}.provider/modelId are required`)
   }
 
-  const pricing = normalizePricing(raw.pricing, filePath, index)
+  const pricing = normalizePricing(raw.pricing, filePath, index, apiTypeRaw)
 
   return {
     apiType: apiTypeRaw,

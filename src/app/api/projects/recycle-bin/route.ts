@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { apiHandler } from '@/lib/api-errors'
 import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
-import { getWorkspaceActor } from '@/lib/collaboration/access'
+import { getWorkspaceActor, workParticipantWhere } from '@/lib/collaboration/access'
 import { canAccessWork } from '@/lib/permissions/resolve'
 import { prisma } from '@/lib/prisma'
 import { projectRestoreDeadline } from '@/lib/projects/recycle-bin'
@@ -16,6 +16,8 @@ export const GET = apiHandler(async () => {
       where: {
         userId: actor.workspaceOwnerId,
         deletedAt: { not: null },
+        ...(actor.isManagement ? {} : { createdById: actor.actorId }),
+        ...(actor.storyCanvasRestricted ? { work: { productLine: { not: 'story' } } } : {}),
       },
       orderBy: { deletedAt: 'desc' },
       take: 100,
@@ -40,7 +42,12 @@ export const GET = apiHandler(async () => {
       },
     }),
     prisma.work.findMany({
-      where: { workspaceOwnerId: actor.workspaceOwnerId, deletedAt: { not: null } },
+      where: {
+        workspaceOwnerId: actor.workspaceOwnerId,
+        deletedAt: { not: null },
+        ...(actor.storyCanvasRestricted ? { productLine: { not: 'story' } } : {}),
+        ...(actor.isManagement ? {} : workParticipantWhere(actor.actorId)),
+      },
       orderBy: { deletedAt: 'desc' },
       take: 100,
       select: {

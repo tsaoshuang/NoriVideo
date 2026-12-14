@@ -98,6 +98,39 @@ describe('POST step async contract', () => {
     expect(res.status).toBe(400)
     expect(executor.runBatchItemStage).not.toHaveBeenCalled()
   })
+
+  it('rejects non-admin skill overrides with 403 FORBIDDEN', async () => {
+    auth.requireUserAuth.mockResolvedValueOnce({ session: { user: { id: 'u-2', role: 'user', permissions: [] } } })
+    const res = await stepPOST(request('/api/batch-workflow/runs/run-1/items/item-1/step', {
+      stage: 'script_rewrite',
+      skillIdOverride: 'skill-override',
+    }), stepContext)
+    expect(res.status).toBe(403)
+    expect(executor.runBatchItemStage).not.toHaveBeenCalled()
+  })
+
+  it('forwards explicit targetDurationSec: null (follow source) and custom positive values, and rejects non-positive values', async () => {
+    const resFollow = await stepPOST(request('/api/batch-workflow/runs/run-1/items/item-1/step', {
+      stage: 'script_rewrite',
+      stageParamsOverride: { rewriteIntensity: 'medium', targetDurationSec: null },
+    }), stepContext)
+    expect(resFollow.status).toBe(200)
+    expect(executor.runBatchItemStage).toHaveBeenCalledWith(expect.objectContaining({
+      stageParamsOverride: { rewriteIntensity: 'medium', targetDurationSec: null },
+    }))
+
+    const resCustom = await stepPOST(request('/api/batch-workflow/runs/run-1/items/item-1/step', {
+      stage: 'script_rewrite',
+      stageParamsOverride: { rewriteIntensity: 'medium', targetDurationSec: 95 },
+    }), stepContext)
+    expect(resCustom.status).toBe(200)
+
+    const resBad = await stepPOST(request('/api/batch-workflow/runs/run-1/items/item-1/step', {
+      stage: 'script_rewrite',
+      stageParamsOverride: { rewriteIntensity: 'medium', targetDurationSec: -10 },
+    }), stepContext)
+    expect(resBad.status).toBe(400)
+  })
 })
 
 describe('POST sync write-only status reconciliation', () => {

@@ -42,15 +42,15 @@ describe('HuiMeng catalog pricing', () => {
     // 720p 16:9 at 24fps: 1280 * 720 * 24 / 1024 = 21600 tokens per second.
     expect(calcVideo('huimengi::seedance-2.5', '720p', 1, {
       resolution: '720p', duration: 5, aspectRatio: '16:9', containsVideoInput: false,
-    })).toBeCloseTo(0.108 * 66.5, 8)
+    })).toBeCloseTo(0.108 * 70, 8)
     // Quoted from the shared Seedance 2 output geometry (1080p 16:9 = 1920x1088).
     expect(calcVideo('huimengi::seedance-2.5', '1080p', 1, {
       resolution: '1080p', duration: 5, aspectRatio: '16:9', containsVideoInput: false,
-    })).toBeCloseTo((1920 * 1088 * 24 / 1024 * 5 / 1_000_000) * 73.15, 8)
+    })).toBeCloseTo((1920 * 1088 * 24 / 1024 * 5 / 1_000_000) * 77, 8)
     // 9:16 skips the video-input token floor: (2s input + 5s output) * 21600.
     expect(calcVideo('huimengi::seedance-2.5', '720p', 1, {
       resolution: '720p', duration: 5, aspectRatio: '9:16', containsVideoInput: true, inputVideoSeconds: 2,
-    })).toBeCloseTo(0.1512 * 39.9, 8)
+    })).toBeCloseTo(0.1512 * 42, 8)
     expect(calcVideo('huimengi::seedance-2.0-fast', '720p', 1, {
       resolution: '720p', duration: 5, aspectRatio: '16:9', containsVideoInput: false,
     })).toBeCloseTo(0.108 * 18.13, 8)
@@ -65,7 +65,7 @@ describe('HuiMeng catalog pricing', () => {
   it('settles Seedance 2 models by reported completion tokens', () => {
     expect(calcVideoByTokens('huimengi::seedance-2.5', 108_000, {
       resolution: '720p', containsVideoInput: false,
-    })).toBeCloseTo(0.108 * 66.5, 8)
+    })).toBeCloseTo(0.108 * 70, 8)
     expect(calcVideoByTokens('huimengi::seedance-2.0-mini', 108_000, {
       resolution: '720p', containsVideoInput: true,
     })).toBeCloseTo(0.108 * 5.46, 8)

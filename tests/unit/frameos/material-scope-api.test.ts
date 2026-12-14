@@ -268,4 +268,29 @@ describe('FrameOS material project scopes', () => {
     expect(response.status).toBe(200)
     expectFirstPageScope({ personalOwnerId: null })
   })
+
+  it('scopes category=missingVoice strictly to character images and resolves bound audio voices cleanly', async () => {
+    prismaMock.frameosMaterial.findMany
+      .mockResolvedValueOnce([
+        { id: 'char-voiced', metadata: { assetCategory: 'character', voiceMaterialId: 'voice-1' } },
+        { id: 'char-unvoiced', metadata: { assetCategory: 'character' } },
+      ])
+      .mockResolvedValueOnce([{ id: 'voice-1', metadata: null }])
+      .mockResolvedValueOnce([])
+    const { GET } = await import('@/app/api/frameos/materials/route')
+    const response = await GET(buildMockRequest({ path: '/api/frameos/materials?category=missingVoice', method: 'GET' }), { params: Promise.resolve({}) })
+    expect(response.status).toBe(200)
+    // Call 2 resolves bound audio voices without carrying type='image'
+    expect(prismaMock.frameosMaterial.findMany.mock.calls[1][0].where).toMatchObject({
+      id: { in: ['voice-1'] },
+      type: 'audio',
+      status: 'ready',
+      deletedAt: null,
+    })
+    expect(prismaMock.frameosMaterial.findMany.mock.calls[1][0].where).not.toHaveProperty('AND')
+    // Call 3 filters the main list to character images missing a valid voice
+    const mainWhereAnd = prismaMock.frameosMaterial.findMany.mock.calls[2][0].where.AND as Array<Record<string, unknown>>
+    expect(mainWhereAnd).toContainEqual({ type: 'image' })
+    expect(mainWhereAnd.some((clause) => JSON.stringify(clause).includes('"character"'))).toBe(true)
+  })
 })

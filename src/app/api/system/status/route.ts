@@ -7,5 +7,8 @@ export const GET = apiHandler(async () => {
   const authResult = await requireUserAuth()
   if (isErrorResponse(authResult)) return authResult
 
-  return NextResponse.json(await readSystemStatusSnapshot({ userId: authResult.session.user.id }))
+  return NextResponse.json(await readSystemStatusSnapshot({
+    userId: authResult.session.user.id,
+    session: authResult.session,
+  }))
 })

@@ -1,4 +1,4 @@
-import { isManagementRole, normalizeAccountRole } from './permissions'
+import { isWorkspaceOwnerRole, normalizeAccountRole } from './permissions'
 
 export type BillingAccountIdentity = {
   id: string
@@ -8,12 +8,12 @@ export type BillingAccountIdentity = {
 }
 
 /**
- * The actor pays for their own generation. `ownerUserId` is the manager
- * account a member belongs to, used only for display and funding checks.
+ * The actor pays for their own generation. `ownerUserId` is the manager or
+ * personal workspace owner account, used only for display and funding checks.
  */
 export function resolveBillingPrincipals(account: BillingAccountIdentity) {
   const actorUserId = account.actorId || account.id
-  const ownerUserId = isManagementRole(normalizeAccountRole(account.role))
+  const ownerUserId = isWorkspaceOwnerRole(normalizeAccountRole(account.role))
     ? actorUserId
     : account.workspaceOwnerId || account.id
   return {

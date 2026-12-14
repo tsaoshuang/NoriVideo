@@ -2,7 +2,7 @@ const LOCAL_ORIGIN = 'http://localhost'
 const NEXT_IMAGE_PATH = '/_next/image'
 const COS_SIGN_PATH = '/api/storage/sign'
 const MAX_NEXT_UNWRAP_DEPTH = 5
-const STORAGE_KEY_PREFIXES = ['images/', 'video/', 'voice/', 'toolbox-video-superresolved/'] as const
+const STORAGE_KEY_PREFIXES = ['images/', 'video/', 'videos/', 'voice/', 'audio/', 'toolbox-video-superresolved/'] as const
 
 function isStorageKey(value: string): boolean {
   return STORAGE_KEY_PREFIXES.some((prefix) => value.startsWith(prefix))

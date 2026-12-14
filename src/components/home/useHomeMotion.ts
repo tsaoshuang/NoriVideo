@@ -128,7 +128,10 @@ export function useEnterStudio(rootRef: RootRef): HomeEnter {
       if (navigation.current) clearTimeout(navigation.current)
     }
   }, [rootRef])
-  const prefetch = () => { router.prefetch({ pathname: '/auth/signin' }) }
+  const prefetch = () => {
+    router.prefetch({ pathname: '/auth/signin' })
+    router.prefetch({ pathname: '/auth/signup' })
+  }
   return {
     onPointerEnter: prefetch,
     onFocus: prefetch,
@@ -137,9 +140,29 @@ export function useEnterStudio(rootRef: RootRef): HomeEnter {
       event.preventDefault()
       if (leaving.current) return
       leaving.current = true
+      const rawHref = event.currentTarget.getAttribute('href') || ''
+      let targetPathname = '/auth/signin'
+      const targetQuery: Record<string, string> = {}
+      if (rawHref) {
+        try {
+          const parsed = new URL(rawHref, window.location.origin)
+          targetPathname = parsed.pathname.replace(/^\/(?:zh|en)(?=\/|$)/, '') || '/auth/signin'
+          parsed.searchParams.forEach((value, key) => {
+            targetQuery[key] = value
+          })
+        } catch {
+          targetPathname = '/auth/signin'
+        }
+      }
       rootRef.current?.setAttribute('data-lm-leaving', '')
       fallback.current = setTimeout(() => { leaving.current = false; rootRef.current?.removeAttribute('data-lm-leaving') }, 4480)
-      navigation.current = setTimeout(() => { router.push({ pathname: '/auth/signin' }) }, 480)
+      navigation.current = setTimeout(() => {
+        if (Object.keys(targetQuery).length > 0) {
+          router.push({ pathname: targetPathname as '/auth/signin' | '/auth/signup', query: targetQuery })
+        } else {
+          router.push({ pathname: targetPathname as '/auth/signin' | '/auth/signup' })
+        }
+      }, 480)
     },
   }
 }

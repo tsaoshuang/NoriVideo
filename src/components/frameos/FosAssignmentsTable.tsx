@@ -108,7 +108,7 @@ export function FosAssignmentsTable({
               <th>负责人</th>
               {timeColumns.map((column) => <th key={column.field}>{column.label}</th>)}
               <th>操作备注</th>
-              <th className="is-right is-sticky">操作</th>
+              <th className="is-sticky">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -137,7 +137,7 @@ export function FosAssignmentsTable({
                   <td><span className="fa-assignee"><AppIcon name="user" className="h-[11px] w-[11px]" />{assignmentAssigneeLabel(assignment)}</span></td>
                   {timeColumns.map((column) => <td key={column.field}><span className="fa-time-cell">{formatAssignmentDate(assignment[column.field])}</span></td>)}
                   <td><div className="fa-note-cell"><AssignmentReviewNote assignment={assignment} /></div></td>
-                  <td className="is-right is-sticky" onClick={(event) => event.stopPropagation()}>
+                  <td className="is-sticky" onClick={(event) => event.stopPropagation()}>
                     <div className="fa-row-actions">
                       {assignment.canSubmit ? (
                         <button

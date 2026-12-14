@@ -17,6 +17,8 @@ export interface BillingRecordParams {
   billingKey?: string
   requestId?: string
   metadata?: Record<string, unknown>
+  /** Optional observer invoked after wallet settlement with the exact CNY deducted. */
+  onChargedCost?: (chargedCostCny: number) => void
 }
 
 export type AnyTaskBillingInfo = TaskBillingInfo | { billable: false; source?: 'task' }

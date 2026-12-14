@@ -11,12 +11,17 @@ import {
   type CapabilityValue,
   type ModelCapabilities,
 } from '@/lib/model-config-contract'
+import { getRawProviderKey } from '@/lib/model-provider-contract'
 import {
   findBuiltinCapabilities,
   listBuiltinCapabilityCatalog,
 } from '@/lib/model-capabilities/catalog'
 import { getCapabilityOptionFields, validateCapabilitySelectionForModel } from '@/lib/model-capabilities/lookup'
-import { resolveBuiltinPricing } from '@/lib/model-pricing/lookup'
+import {
+  resolveBuiltinPricing,
+  type PricingLookupScope,
+} from '@/lib/model-pricing/lookup'
+import { extractPricingSnapshot, type PricingSnapshot } from '@/lib/model-pricing/snapshot'
 import type { PricingApiType } from '@/lib/model-pricing/catalog'
 import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
 import { getOpenLuxModelDefinition } from '@/lib/providers/openlux/catalog'
@@ -62,21 +67,22 @@ function getMarkup(category: MarkupCategory): number {
   return MARKUP[category] ?? MARKUP.global
 }
 
-function parseModelId(model: string): string {
-  const parsed = parseModelKeyStrict(resolveRuntimeModelKey(model) || model)
+function parseModelId(model: string, snapshot?: PricingSnapshot | null): string {
+  const parsed = parseModelKeyStrict(snapshot?.runtimeModelKey || resolveRuntimeModelKey(model) || model)
   return parsed?.modelId || model
 }
 
-function canonicalizeVideoResolution(value: string): string {
+export function canonicalizeResolution(value: string): string {
   const trimmed = value.trim()
   const lower = trimmed.toLowerCase()
-  if (lower === '4k' || lower === '2k') return lower
-  const matched = /^(\d+)p$/.exec(lower)
-  return matched ? `${matched[1]}p` : trimmed
+  if (/^\d+(?:\.\d+)?k$/.test(lower)) return lower
+  if (/^\d+p$/.test(lower)) return lower
+  return trimmed
 }
 
 function normalizeCapabilitySelections(
   metadata: Record<string, unknown> | undefined,
+  _apiType: 'image' | 'video' = 'video',
 ): Record<string, CapabilityValue> {
   if (!metadata) return {}
 
@@ -84,11 +90,24 @@ function normalizeCapabilitySelections(
   for (const [field, value] of Object.entries(metadata)) {
     if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
       selections[field] = field === 'resolution' && typeof value === 'string'
-        ? canonicalizeVideoResolution(value)
+        ? canonicalizeResolution(value)
         : value
     }
   }
   return selections
+}
+
+function resolveDefaultImageResolutionFromCapabilities(
+  model: string,
+  snapshot?: PricingSnapshot | null,
+): string | null {
+  const parsed = parseModelKeyStrict(snapshot?.runtimeModelKey || resolveRuntimeModelKey(model) || model)
+  if (!parsed) return null
+  const capabilities = findBuiltinCapabilities('image', parsed.provider, parsed.modelId)
+  const options = capabilities?.image?.resolutionOptions
+  if (!Array.isArray(options) || options.length === 0) return null
+  const first = options.find((item): item is string => typeof item === 'string' && item.trim().length > 0)
+  return first ? canonicalizeResolution(first) : null
 }
 
 function resolveModelPriceStrict(input: {
@@ -96,11 +115,17 @@ function resolveModelPriceStrict(input: {
   model: string
   selections?: Record<string, CapabilityValue>
   customPricingFallback?: number | null
+  pricingScope?: PricingLookupScope
+  pricingSnapshot?: PricingSnapshot | null
+  requireTokenPricing?: boolean
 }): number {
   const result = resolveBuiltinPricing({
     apiType: input.apiType,
     model: input.model,
     selections: input.selections,
+    pricingScope: input.pricingScope,
+    pricingSnapshot: input.pricingSnapshot,
+    requireTokenPricing: input.requireTokenPricing,
   })
 
   if (result.status === 'resolved') return result.amount
@@ -135,7 +160,7 @@ function resolveModelPriceStrict(input: {
     return input.customPricingFallback
   }
 
-  const modelId = parseModelId(input.model)
+  const modelId = parseModelId(input.model, input.pricingSnapshot)
   throw new BillingOperationError(
     'BILLING_UNKNOWN_MODEL',
     `Unknown ${input.apiType} model pricing: ${input.model}`,
@@ -147,17 +172,28 @@ function resolveModelPriceStrict(input: {
   )
 }
 
-function resolveTextUnitPrice(model: string, tokenType: 'input' | 'output', customPricingFallback?: number | null): number {
+function resolveTextUnitPrice(
+  model: string,
+  tokenType: 'input' | 'output',
+  customPricingFallback?: number | null,
+  pricingScope: PricingLookupScope = 'retail',
+  pricingSnapshot?: PricingSnapshot | null,
+): number {
   return resolveModelPriceStrict({
     apiType: 'text',
     model,
     selections: { tokenType },
     customPricingFallback,
+    pricingScope,
+    pricingSnapshot,
   })
 }
 
-function resolveVideoCapabilities(model: string): ModelCapabilities | undefined {
-  const parsed = parseModelKeyStrict(resolveRuntimeModelKey(model) || model)
+function resolveVideoCapabilities(
+  model: string,
+  snapshot?: PricingSnapshot | null,
+): ModelCapabilities | undefined {
+  const parsed = parseModelKeyStrict(snapshot?.runtimeModelKey || resolveRuntimeModelKey(model) || model)
   if (parsed) {
     return findBuiltinCapabilities('video', parsed.provider, parsed.modelId)
   }
@@ -172,8 +208,9 @@ function resolveVideoCapabilities(model: string): ModelCapabilities | undefined 
 function pruneUnsupportedVideoSelections(
   model: string,
   selections: Record<string, CapabilityValue>,
+  snapshot?: PricingSnapshot | null,
 ): Record<string, CapabilityValue> {
-  const capabilities = resolveVideoCapabilities(model)
+  const capabilities = resolveVideoCapabilities(model, snapshot)
   if (!capabilities) return selections
   const optionFields = getCapabilityOptionFields('video', capabilities)
   const next: Record<string, CapabilityValue> = {}
@@ -186,8 +223,9 @@ function pruneUnsupportedVideoSelections(
 function videoCapabilitySupportsField(
   model: string,
   field: 'resolution' | 'generationMode' | 'generateAudio' | 'duration',
+  snapshot?: PricingSnapshot | null,
 ): boolean {
-  const capabilities = resolveVideoCapabilities(model)
+  const capabilities = resolveVideoCapabilities(model, snapshot)
   const namespace = capabilities?.video
   if (!namespace) return false
 
@@ -202,8 +240,9 @@ function videoCapabilitySupportsField(
 
 function resolveVideoDurationRangeFromCapabilities(
   model: string,
+  snapshot?: PricingSnapshot | null,
 ): { min: number; max: number } | null {
-  const capabilities = resolveVideoCapabilities(model)
+  const capabilities = resolveVideoCapabilities(model, snapshot)
 
   const options = capabilities?.video?.durationOptions
   if (!Array.isArray(options) || options.length === 0) return null
@@ -216,23 +255,33 @@ function resolveVideoDurationRangeFromCapabilities(
   }
 }
 
-function resolveVideoDefaultGenerateAudioFromCapabilities(model: string): boolean | undefined {
-  const capabilities = resolveVideoCapabilities(model)
+function resolveVideoDefaultGenerateAudioFromCapabilities(
+  model: string,
+  snapshot?: PricingSnapshot | null,
+): boolean | undefined {
+  const capabilities = resolveVideoCapabilities(model, snapshot)
   const options = capabilities?.video?.generateAudioOptions
-  if (!Array.isArray(options) || options.length === 0) return undefined
-  const normalized = options.filter((value): value is boolean => typeof value === 'boolean')
-  if (normalized.length === 0) return undefined
-  return normalized[0]
+  if (Array.isArray(options) && options.length > 0) {
+    const normalized = options.filter((value): value is boolean => typeof value === 'boolean')
+    if (normalized.length > 0) {
+      return normalized.includes(true) ? true : normalized[0]
+    }
+  }
+  if (capabilities?.video?.supportGenerateAudio === true) {
+    return true
+  }
+  return undefined
 }
 
 function validateVideoSelectionsAgainstCapabilitiesOrThrow(
   model: string,
   selections: Record<string, CapabilityValue>,
+  snapshot?: PricingSnapshot | null,
 ) {
-  const capabilities = resolveVideoCapabilities(model)
+  const capabilities = resolveVideoCapabilities(model, snapshot)
   if (!capabilities) return
 
-  const parsed = parseModelKeyStrict(model)
+  const parsed = parseModelKeyStrict(snapshot?.runtimeModelKey || model)
   const modelKey = parsed ? `${parsed.provider}::${parsed.modelId}` : model
   const issues = validateCapabilitySelectionForModel({
     modelKey,
@@ -276,11 +325,36 @@ function validateVideoSelectionsAgainstCapabilitiesOrThrow(
   )
 }
 
+function isWan3InputPlusOutputDurationModel(
+  model: string,
+  snapshot?: PricingSnapshot | null,
+): boolean {
+  const modelId = parseModelId(model, snapshot).toLowerCase()
+  return modelId === 'wan3.0'
+    || modelId === 'wan3.0-prime'
+    || modelId === 'wan3.0-video'
+    || modelId === 'wan3.0-video-prime'
+}
+
+function resolveWan3InputVideoSeconds(
+  model: string,
+  metadata: Record<string, unknown> | undefined,
+  snapshot?: PricingSnapshot | null,
+): number {
+  if (!isWan3InputPlusOutputDurationModel(model, snapshot)) return 0
+  if (metadata?.containsVideoInput === false) return 0
+  const rawInputSec = readMetadataNumber(metadata, 'inputVideoSeconds')
+  if (rawInputSec === null || rawInputSec <= 0) return 0
+  return rawInputSec
+}
+
 function applyVideoDurationScaling(input: {
   amount: number
   model: string
   selections: Record<string, CapabilityValue>
   hasDurationTier: boolean
+  snapshot?: PricingSnapshot | null
+  extraInputSeconds?: number
 }): number {
   if (input.hasDurationTier) return input.amount
   const selectedDuration = input.selections.duration
@@ -288,7 +362,7 @@ function applyVideoDurationScaling(input: {
     return input.amount
   }
 
-  const durationRange = resolveVideoDurationRangeFromCapabilities(input.model)
+  const durationRange = resolveVideoDurationRangeFromCapabilities(input.model, input.snapshot)
   if (!durationRange) return input.amount
 
   const baseDuration = durationRange.min <= 5 && durationRange.max >= 5
@@ -296,13 +370,19 @@ function applyVideoDurationScaling(input: {
     : durationRange.min
   if (baseDuration <= 0) return input.amount
 
-  return input.amount * (selectedDuration / baseDuration)
+  const extraInput = typeof input.extraInputSeconds === 'number' && Number.isFinite(input.extraInputSeconds) && input.extraInputSeconds > 0
+    ? input.extraInputSeconds
+    : 0
+  return input.amount * ((selectedDuration + extraInput) / baseDuration)
 }
 
 type Seedance2Resolution = '480p' | '720p' | '1080p' | '4k'
 type Seedance2AspectRatio = '16:9' | '4:3' | '1:1' | '3:4' | '9:16' | '21:9'
 
 const SEEDANCE_2_TOKEN_PRICED_MODEL_IDS = new Set([
+  'doubao-seedance-2-0',
+  'doubao-seedance-2-0-fast',
+  'doubao-seedance-2-0-mini',
   'doubao-seedance-2-0-260128',
   'doubao-seedance-2-0-fast-260128',
   'doubao-seedance-2-5',
@@ -312,6 +392,8 @@ const SEEDANCE_2_TOKEN_PRICED_MODEL_IDS = new Set([
   'doubao-seedance-2-5-260628-exp',
   'norivideo2.5',
   'norivideo2.5-intl',
+  'seedance2.0',
+  'seedance2.0-fast',
   'seedance-2.0',
   'seedance-2.0-fast',
   'seedance-2.0-mini',
@@ -376,8 +458,33 @@ const SEEDANCE_2_MIN_INPUT_VIDEO_SECONDS = 2
 const SEEDANCE_2_DEFAULT_ASPECT_RATIO: Seedance2AspectRatio = '16:9'
 const SEEDANCE_2_FPS = 24
 
-export function isSeedance2TokenPricedModel(model: string): boolean {
-  return SEEDANCE_2_TOKEN_PRICED_MODEL_IDS.has(parseModelId(model))
+export function isSeedance2TokenPricedModel(
+  model: string,
+  metadata?: Record<string, unknown>,
+): boolean {
+  const snapshot = extractPricingSnapshot(metadata)
+  const runtimeKey = snapshot?.runtimeModelKey || resolveRuntimeModelKey(model) || model
+  const parsed = parseModelKeyStrict(runtimeKey)
+  if (parsed && getRawProviderKey(parsed.provider).toLowerCase() === 'bopbop') {
+    return false
+  }
+  return SEEDANCE_2_TOKEN_PRICED_MODEL_IDS.has(parsed?.modelId || model)
+}
+
+export function isPerRequestVideoModel(
+  model: string,
+  metadata?: Record<string, unknown>,
+): boolean {
+  const snapshot = extractPricingSnapshot(metadata)
+  const selections = normalizeCapabilitySelections(metadata, 'video')
+  const resolved = resolveBuiltinPricing({
+    apiType: 'video',
+    model,
+    selections,
+    pricingScope: 'retail',
+    pricingSnapshot: snapshot,
+  })
+  return 'entry' in resolved && Boolean(resolved.entry) && resolved.entry.pricing?.unit === 'request'
 }
 
 function readMetadataNumber(metadata: Record<string, unknown> | undefined, field: string): number | null {
@@ -427,6 +534,8 @@ function resolveSeedance2TokenUnitPrice(
   model: string,
   containsVideoInput: boolean,
   resolution?: string,
+  pricingScope: PricingLookupScope = 'retail',
+  pricingSnapshot?: PricingSnapshot | null,
 ): number {
   return resolveModelPriceStrict({
     apiType: 'video',
@@ -435,6 +544,9 @@ function resolveSeedance2TokenUnitPrice(
       containsVideoInput,
       ...(typeof resolution === 'string' ? { resolution } : {}),
     },
+    pricingScope,
+    pricingSnapshot,
+    requireTokenPricing: true,
   })
 }
 
@@ -466,16 +578,78 @@ function estimateSeedance2VideoTokens(
     : estimatedTokens
 }
 
+function resolveDefaultVideoResolutionFromCapabilities(
+  model: string,
+  snapshot?: PricingSnapshot | null,
+): string | undefined {
+  const capabilities = resolveVideoCapabilities(model, snapshot)
+  const options = capabilities?.video?.resolutionOptions
+  if (!Array.isArray(options) || options.length === 0) return undefined
+  const strings = options
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => canonicalizeResolution(item))
+  if (strings.length === 0) return undefined
+  return strings.includes('720p') ? '720p' : strings[0]
+}
+
 function calcSeedance2VideoCostFromTokens(
   model: string,
   totalTokens: number,
   metadata?: Record<string, unknown>,
+  pricingScope: PricingLookupScope = 'retail',
 ): number {
+  const snapshot = extractPricingSnapshot(metadata)
   const containsVideoInput = metadata?.containsVideoInput === true
-  const resolution = typeof metadata?.resolution === 'string' ? metadata.resolution : undefined
-  const unitPrice = resolveSeedance2TokenUnitPrice(model, containsVideoInput, resolution)
+  const explicitResolution = typeof metadata?.resolution === 'string'
+    ? canonicalizeResolution(metadata.resolution)
+    : undefined
+  let unitPrice: number
+  try {
+    unitPrice = resolveSeedance2TokenUnitPrice(model, containsVideoInput, explicitResolution, pricingScope, snapshot)
+  } catch (error) {
+    const fallbackResolution = explicitResolution === undefined
+      ? resolveDefaultVideoResolutionFromCapabilities(model, snapshot)
+      : undefined
+    if (
+      fallbackResolution
+      && error instanceof BillingOperationError
+      && error.code === 'BILLING_CAPABILITY_PRICE_NOT_FOUND'
+    ) {
+      unitPrice = resolveSeedance2TokenUnitPrice(model, containsVideoInput, fallbackResolution, pricingScope, snapshot)
+    } else {
+      throw error
+    }
+  }
   const normalizedTokens = Math.max(0, Number(totalTokens) || 0)
   return (normalizedTokens / 1_000_000) * unitPrice * getMarkup('video')
+}
+
+export function applyMembershipDiscount(amount: number, discountRate = 1.0): number {
+  const safeAmount = Number.isFinite(amount) ? Math.max(0, amount) : 0
+  const rawRate = typeof discountRate === 'number' && Number.isFinite(discountRate) ? discountRate : 1.0
+  const clampedRate = Math.min(1.0, Math.max(0.5, rawRate))
+  if (clampedRate === 1.0) return safeAmount
+  return Math.round(safeAmount * clampedRate * 1e10) / 1e10
+}
+
+function calcTextCore(
+  model: string,
+  inputTokens: number,
+  outputTokens: number,
+  customPricing: ModelCustomPricing | null | undefined,
+  pricingScope: PricingLookupScope,
+  metadata?: Record<string, unknown>,
+): number {
+  const snapshot = extractPricingSnapshot(metadata)
+  const normalizedInput = Math.max(0, Number(inputTokens) || 0)
+  const normalizedOutput = Math.max(0, Number(outputTokens) || 0)
+
+  const inputFallback = typeof customPricing?.llm?.inputPerMillion === 'number' ? customPricing.llm.inputPerMillion : null
+  const outputFallback = typeof customPricing?.llm?.outputPerMillion === 'number' ? customPricing.llm.outputPerMillion : null
+  const inputUnitPrice = resolveTextUnitPrice(model, 'input', inputFallback, pricingScope, snapshot)
+  const outputUnitPrice = resolveTextUnitPrice(model, 'output', outputFallback, pricingScope, snapshot)
+  const rawCost = ((normalizedInput / 1_000_000) * inputUnitPrice) + ((normalizedOutput / 1_000_000) * outputUnitPrice)
+  return rawCost * getMarkup('text')
 }
 
 export function calcText(
@@ -483,16 +657,30 @@ export function calcText(
   inputTokens: number,
   outputTokens: number,
   customPricing?: ModelCustomPricing | null,
+  metadata?: Record<string, unknown>,
 ): number {
-  const normalizedInput = Math.max(0, Number(inputTokens) || 0)
-  const normalizedOutput = Math.max(0, Number(outputTokens) || 0)
+  return calcTextCore(model, inputTokens, outputTokens, customPricing, 'retail', metadata)
+}
 
-  const inputFallback = typeof customPricing?.llm?.inputPerMillion === 'number' ? customPricing.llm.inputPerMillion : null
-  const outputFallback = typeof customPricing?.llm?.outputPerMillion === 'number' ? customPricing.llm.outputPerMillion : null
-  const inputUnitPrice = resolveTextUnitPrice(model, 'input', inputFallback)
-  const outputUnitPrice = resolveTextUnitPrice(model, 'output', outputFallback)
-  const rawCost = ((normalizedInput / 1_000_000) * inputUnitPrice) + ((normalizedOutput / 1_000_000) * outputUnitPrice)
-  return rawCost * getMarkup('text')
+export function calcUpstreamText(
+  model: string,
+  inputTokens: number,
+  outputTokens: number,
+  customPricing?: ModelCustomPricing | null,
+  metadata?: Record<string, unknown>,
+): number {
+  return calcTextCore(model, inputTokens, outputTokens, customPricing, 'upstream', metadata)
+}
+
+export function calcRetailText(
+  model: string,
+  inputTokens: number,
+  outputTokens: number,
+  discountRate = 1.0,
+  customPricing?: ModelCustomPricing | null,
+  metadata?: Record<string, unknown>,
+): number {
+  return applyMembershipDiscount(calcTextCore(model, inputTokens, outputTokens, customPricing, 'retail', metadata), discountRate)
 }
 
 function resolveCustomMediaPrice(input: {
@@ -532,17 +720,29 @@ function resolveCustomMediaPrice(input: {
   return { status: 'resolved', amount }
 }
 
-export function calcImage(
+function calcImageCore(
   model: string,
-  count = 1,
-  metadata?: Record<string, unknown>,
-  customPricing?: ModelCustomPricing | null,
+  count: number,
+  metadata: Record<string, unknown> | undefined,
+  customPricing: ModelCustomPricing | null | undefined,
+  pricingScope: PricingLookupScope,
 ): number {
-  const selections = normalizeCapabilitySelections(metadata)
+  const snapshot = extractPricingSnapshot(metadata)
+  const selections = normalizeCapabilitySelections(metadata, 'image')
+  if (!selections.resolution || String(selections.resolution).trim().toLowerCase() === 'auto') {
+    const defaultRes = resolveDefaultImageResolutionFromCapabilities(model, snapshot)
+    if (defaultRes) {
+      selections.resolution = defaultRes
+    } else if (selections.resolution && String(selections.resolution).trim().toLowerCase() === 'auto') {
+      delete selections.resolution
+    }
+  }
   const resolved = resolveBuiltinPricing({
     apiType: 'image',
     model,
     selections,
+    pricingScope,
+    pricingSnapshot: snapshot,
   })
   let unitPrice: number | null = null
   if (resolved.status === 'resolved') {
@@ -561,7 +761,7 @@ export function calcImage(
   }
 
   if (unitPrice === null) {
-    const parsedModel = parseModelKeyStrict(resolveRuntimeModelKey(model) || model)
+    const parsedModel = parseModelKeyStrict(snapshot?.runtimeModelKey || resolveRuntimeModelKey(model) || model)
     if (parsedModel?.provider === 'openlux' && !getOpenLuxModelDefinition(parsedModel.modelId, 'image').selectable) {
       throw new BillingOperationError('BILLING_UNKNOWN_MODEL', `Unknown image model pricing: ${model}`, {
         apiType: 'image',
@@ -598,7 +798,7 @@ export function calcImage(
         },
       )
     }
-    const modelId = parseModelId(model)
+    const modelId = parseModelId(model, snapshot)
     throw new BillingOperationError(
       'BILLING_UNKNOWN_MODEL',
       `Unknown image model pricing: ${model}`,
@@ -614,54 +814,99 @@ export function calcImage(
   return unitPrice * quantity * getMarkup('image')
 }
 
-export function calcVideo(
+export function calcImage(
   model: string,
-  resolution = '720p',
   count = 1,
   metadata?: Record<string, unknown>,
   customPricing?: ModelCustomPricing | null,
 ): number {
-  const selections = normalizeCapabilitySelections(metadata)
-  if (typeof selections.containsVideoInput !== 'boolean' && isSeedance2TokenPricedModel(model)) {
+  return calcImageCore(model, count, metadata, customPricing, 'retail')
+}
+
+export function calcUpstreamImage(
+  model: string,
+  count = 1,
+  metadata?: Record<string, unknown>,
+  customPricing?: ModelCustomPricing | null,
+): number {
+  return calcImageCore(model, count, metadata, customPricing, 'upstream')
+}
+
+export function calcRetailImage(
+  model: string,
+  count = 1,
+  metadata?: Record<string, unknown>,
+  discountRate = 1.0,
+  customPricing?: ModelCustomPricing | null,
+): number {
+  return applyMembershipDiscount(calcImageCore(model, count, metadata, customPricing, 'retail'), discountRate)
+}
+
+function calcVideoCore(
+  model: string,
+  resolution: string,
+  count: number,
+  metadata: Record<string, unknown> | undefined,
+  customPricing: ModelCustomPricing | null | undefined,
+  pricingScope: PricingLookupScope,
+): number {
+  const snapshot = extractPricingSnapshot(metadata)
+  const isTokenPriced = isSeedance2TokenPricedModel(model, metadata)
+  const selections = normalizeCapabilitySelections(metadata, 'video')
+  if (typeof selections.containsVideoInput !== 'boolean' && isTokenPriced) {
     selections.containsVideoInput = false
   }
+  const snapMeasuredDuration = Boolean(metadata && metadata.__measuredDuration === true)
   const capabilitySelections = { ...selections }
   delete capabilitySelections.aspectRatio
   delete capabilitySelections.containsVideoInput
   delete capabilitySelections.inputVideoSeconds
-  // Continuous measured durations (settlement paths) only bill what the
-  // request asked for: snap them to the nearest supported option instead of
-  // rejecting or inventing an off-catalog tier.
-  if (isSeedance2TokenPricedModel(model)
-    && typeof selections.duration === 'number'
-    && videoCapabilitySupportsField(model, 'duration')
-    && !Number.isInteger(selections.duration)) {
-    const range = resolveVideoDurationRangeFromCapabilities(model)
-    if (range) {
-      selections.duration = Math.min(range.max, Math.max(range.min, Math.round(selections.duration)))
-      capabilitySelections.duration = selections.duration
+  // BILL-010: Continuous or measured durations (settlement paths, float OR out-of-tier integer from providers/ffprobe)
+  // must snap capability validation to the nearest allowed durationOption for ALL duration-capable models,
+  // while keeping strict validation on user-facing quotes.
+  if (
+    typeof selections.duration === 'number'
+    && videoCapabilitySupportsField(model, 'duration', snapshot)
+  ) {
+    const capabilities = resolveVideoCapabilities(model, snapshot)
+    const allowedDurations = (capabilities?.video?.durationOptions || []).filter(
+      (value): value is number => typeof value === 'number' && Number.isFinite(value),
+    )
+    if (
+      allowedDurations.length > 0
+      && (!Number.isInteger(selections.duration) || snapMeasuredDuration)
+      && !allowedDurations.includes(selections.duration)
+    ) {
+      const target = selections.duration
+      const snapped = allowedDurations.reduce((best, candidate) =>
+        Math.abs(candidate - target) < Math.abs(best - target) ? candidate : best,
+      allowedDurations[0])
+      capabilitySelections.duration = snapped
+      if (isTokenPriced) {
+        selections.duration = snapped
+      }
     }
   }
   if (
     typeof selections.resolution !== 'string'
-    && videoCapabilitySupportsField(model, 'resolution')
+    && videoCapabilitySupportsField(model, 'resolution', snapshot)
   ) {
-    selections.resolution = resolution
+    selections.resolution = canonicalizeResolution(resolution)
   }
   if (
     typeof selections.generationMode !== 'string'
-    && videoCapabilitySupportsField(model, 'generationMode')
+    && videoCapabilitySupportsField(model, 'generationMode', snapshot)
   ) {
     selections.generationMode = 'normal'
   }
   if (typeof selections.generateAudio !== 'boolean') {
-    const defaultGenerateAudio = resolveVideoDefaultGenerateAudioFromCapabilities(model)
+    const defaultGenerateAudio = resolveVideoDefaultGenerateAudioFromCapabilities(model, snapshot)
     if (typeof defaultGenerateAudio === 'boolean') {
       selections.generateAudio = defaultGenerateAudio
     }
   }
-  if (typeof selections.duration !== 'number' && videoCapabilitySupportsField(model, 'duration')) {
-    const durationRange = resolveVideoDurationRangeFromCapabilities(model)
+  if (typeof selections.duration !== 'number' && videoCapabilitySupportsField(model, 'duration', snapshot)) {
+    const durationRange = resolveVideoDurationRangeFromCapabilities(model, snapshot)
     if (durationRange) {
       selections.duration = durationRange.min <= 5 && durationRange.max >= 5
         ? 5
@@ -670,13 +915,13 @@ export function calcVideo(
   }
   if (
     typeof capabilitySelections.resolution !== 'string'
-    && videoCapabilitySupportsField(model, 'resolution')
+    && videoCapabilitySupportsField(model, 'resolution', snapshot)
   ) {
     capabilitySelections.resolution = selections.resolution
   }
   if (
     typeof capabilitySelections.generationMode !== 'string'
-    && videoCapabilitySupportsField(model, 'generationMode')
+    && videoCapabilitySupportsField(model, 'generationMode', snapshot)
   ) {
     capabilitySelections.generationMode = selections.generationMode
   }
@@ -686,19 +931,19 @@ export function calcVideo(
   if (typeof capabilitySelections.duration !== 'number' && typeof selections.duration === 'number') {
     capabilitySelections.duration = selections.duration
   }
-  const prunedCapabilitySelections = pruneUnsupportedVideoSelections(model, capabilitySelections)
-  validateVideoSelectionsAgainstCapabilitiesOrThrow(model, prunedCapabilitySelections)
+  const prunedCapabilitySelections = pruneUnsupportedVideoSelections(model, capabilitySelections, snapshot)
+  validateVideoSelectionsAgainstCapabilitiesOrThrow(model, prunedCapabilitySelections, snapshot)
 
-  if (isSeedance2TokenPricedModel(model)) {
+  if (isTokenPriced) {
     if (typeof selections.resolution !== 'string') {
-      selections.resolution = resolution
+      selections.resolution = canonicalizeResolution(resolution)
     }
     const estimatedTokens = estimateSeedance2VideoTokens(selections, metadata)
     const unitCost = calcSeedance2VideoCostFromTokens(model, estimatedTokens, {
       ...metadata,
       containsVideoInput: selections.containsVideoInput,
       resolution: selections.resolution,
-    })
+    }, pricingScope)
     const quantity = Math.max(0, Number(count) || 0)
     return unitCost * quantity
   }
@@ -707,6 +952,8 @@ export function calcVideo(
     apiType: 'video',
     model,
     selections: prunedCapabilitySelections,
+    pricingScope,
+    pricingSnapshot: snapshot,
   })
   if (resolutionResult.status === 'ambiguous_model') {
     throw new BillingOperationError(
@@ -724,16 +971,21 @@ export function calcVideo(
   if (resolutionResult.status === 'resolved') {
     const resolvedEntry = resolutionResult.entry
     const pricing = resolvedEntry && typeof resolvedEntry === 'object'
-      ? (resolvedEntry as { pricing?: { mode?: string; tiers?: Array<{ when?: { duration?: unknown } }> } }).pricing
+      ? (resolvedEntry as { pricing?: { mode?: string; unit?: string; tiers?: Array<{ when?: { duration?: unknown } }> } }).pricing
       : undefined
     const hasDurationTier = pricing?.mode === 'capability'
       && (pricing.tiers || []).some((tier) => typeof tier.when?.duration === 'number')
-    unitPrice = applyVideoDurationScaling({
-      amount: resolutionResult.amount,
-      model,
-      selections,
-      hasDurationTier,
-    })
+    const isPerRequest = pricing?.unit === 'request'
+    unitPrice = isPerRequest
+      ? resolutionResult.amount
+      : applyVideoDurationScaling({
+          amount: resolutionResult.amount,
+          model,
+          selections,
+          hasDurationTier,
+          snapshot,
+          extraInputSeconds: resolveWan3InputVideoSeconds(model, metadata, snapshot),
+        })
   }
 
   if (unitPrice === null) {
@@ -782,7 +1034,7 @@ export function calcVideo(
         },
       )
     }
-    const modelId = parseModelId(model)
+    const modelId = parseModelId(model, snapshot)
     throw new BillingOperationError(
       'BILLING_UNKNOWN_MODEL',
       `Unknown video model pricing: ${model}`,
@@ -798,12 +1050,47 @@ export function calcVideo(
   return unitPrice * quantity * getMarkup('video')
 }
 
-export function calcVideoByTokens(
+export function calcVideo(
+  model: string,
+  resolution = '720p',
+  count = 1,
+  metadata?: Record<string, unknown>,
+  customPricing?: ModelCustomPricing | null,
+): number {
+  return calcVideoCore(model, resolution, count, metadata, customPricing, 'retail')
+}
+
+export function calcUpstreamVideo(
+  model: string,
+  resolution = '720p',
+  count = 1,
+  metadata?: Record<string, unknown>,
+  customPricing?: ModelCustomPricing | null,
+): number {
+  return calcVideoCore(model, resolution, count, metadata, customPricing, 'upstream')
+}
+
+export function calcRetailVideo(
+  model: string,
+  resolution = '720p',
+  count = 1,
+  metadata?: Record<string, unknown>,
+  discountRate = 1.0,
+  customPricing?: ModelCustomPricing | null,
+): number {
+  return applyMembershipDiscount(
+    calcVideoCore(model, resolution, count, metadata, customPricing, 'retail'),
+    discountRate,
+  )
+}
+
+function calcVideoByTokensCore(
   model: string,
   totalTokens: number,
-  metadata?: Record<string, unknown>,
+  metadata: Record<string, unknown> | undefined,
+  pricingScope: PricingLookupScope,
 ): number {
-  if (!isSeedance2TokenPricedModel(model)) {
+  if (!isSeedance2TokenPricedModel(model, metadata)) {
     throw new BillingOperationError(
       'BILLING_UNKNOWN_VIDEO_CAPABILITY_COMBINATION',
       `Video token settlement is not supported for ${model}`,
@@ -813,12 +1100,93 @@ export function calcVideoByTokens(
       },
     )
   }
-  return calcSeedance2VideoCostFromTokens(model, totalTokens, metadata)
+  return calcSeedance2VideoCostFromTokens(model, totalTokens, metadata, pricingScope)
+}
+
+export function calcVideoByTokens(
+  model: string,
+  totalTokens: number,
+  metadata?: Record<string, unknown>,
+): number {
+  return calcVideoByTokensCore(model, totalTokens, metadata, 'retail')
+}
+
+export function calcUpstreamVideoByTokens(
+  model: string,
+  totalTokens: number,
+  metadata?: Record<string, unknown>,
+): number {
+  return calcVideoByTokensCore(model, totalTokens, metadata, 'upstream')
+}
+
+export function calcRetailVideoByTokens(
+  model: string,
+  totalTokens: number,
+  metadata?: Record<string, unknown>,
+  discountRate = 1.0,
+): number {
+  return applyMembershipDiscount(calcVideoByTokensCore(model, totalTokens, metadata, 'retail'), discountRate)
 }
 
 /** Settle measured seconds, which need not be an integer request-duration option.
  * Only continuous-duration prices may be scaled; discrete duration tiers stay strict.
  */
+function calcVideoByDurationCore(
+  model: string,
+  durationSeconds: number,
+  resolution: string,
+  count: number,
+  metadata: Record<string, unknown> | undefined,
+  customPricing: ModelCustomPricing | null | undefined,
+  pricingScope: PricingLookupScope,
+): number {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    throw new BillingOperationError('BILLING_UNKNOWN_VIDEO_CAPABILITY_COMBINATION', 'Actual video duration must be positive')
+  }
+  const snapshot = extractPricingSnapshot(metadata)
+  const normalizedResolution = canonicalizeResolution(resolution)
+  const selections = {
+    ...normalizeCapabilitySelections(metadata, 'video'),
+    resolution: normalizedResolution,
+    duration: durationSeconds,
+  }
+  const pricing = resolveBuiltinPricing({
+    apiType: 'video',
+    model,
+    selections,
+    pricingScope,
+    pricingSnapshot: snapshot,
+  })
+  const entry = 'entry' in pricing ? pricing.entry : undefined
+  const durationRange = resolveVideoDurationRangeFromCapabilities(model, snapshot)
+  const hasDurationTier = entry?.pricing?.tiers?.some((tier) => typeof tier.when.duration === 'number')
+  const isPerRequest = entry?.pricing?.unit === 'request'
+  if (entry && !hasDurationTier && !isPerRequest && durationRange && !isSeedance2TokenPricedModel(model, metadata)) {
+    const baseDuration = durationRange.min <= 5 && durationRange.max >= 5 ? 5 : durationRange.min
+    const extraInputSec = resolveWan3InputVideoSeconds(model, metadata, snapshot)
+    const baseMetadata = extraInputSec > 0 && metadata
+      ? { ...metadata, resolution: normalizedResolution, duration: baseDuration, inputVideoSeconds: undefined }
+      : { ...metadata, resolution: normalizedResolution, duration: baseDuration }
+    const billedSeconds = durationSeconds + extraInputSec
+    return calcVideoCore(
+      model,
+      normalizedResolution,
+      count,
+      baseMetadata,
+      customPricing,
+      pricingScope,
+    ) * billedSeconds / baseDuration
+  }
+  return calcVideoCore(
+    model,
+    normalizedResolution,
+    count,
+    { ...metadata, ...selections, __measuredDuration: true },
+    customPricing,
+    pricingScope,
+  )
+}
+
 export function calcVideoByDuration(
   model: string,
   durationSeconds: number,
@@ -827,29 +1195,75 @@ export function calcVideoByDuration(
   metadata?: Record<string, unknown>,
   customPricing?: ModelCustomPricing | null,
 ): number {
-  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
-    throw new BillingOperationError('BILLING_UNKNOWN_VIDEO_CAPABILITY_COMBINATION', 'Actual video duration must be positive')
-  }
-  const selections = { ...normalizeCapabilitySelections(metadata), resolution, duration: durationSeconds }
-  const pricing = resolveBuiltinPricing({ apiType: 'video', model, selections })
-  const entry = 'entry' in pricing ? pricing.entry : undefined
-  const durationRange = resolveVideoDurationRangeFromCapabilities(model)
-  const hasDurationTier = entry?.pricing.tiers?.some((tier) => typeof tier.when.duration === 'number')
-  if (entry && !hasDurationTier && durationRange && !isSeedance2TokenPricedModel(model)) {
-    const baseDuration = durationRange.min <= 5 && durationRange.max >= 5 ? 5 : durationRange.min
-    return calcVideo(model, resolution, count, { ...metadata, resolution, duration: baseDuration }, customPricing)
-      * durationSeconds / baseDuration
-  }
-  return calcVideo(model, resolution, count, selections, customPricing)
+  return calcVideoByDurationCore(model, durationSeconds, resolution, count, metadata, customPricing, 'retail')
 }
 
-export function calcVoice(durationSeconds: number, model: string = DEFAULT_VOICE_MODEL_ID): number {
+export function calcUpstreamVideoByDuration(
+  model: string,
+  durationSeconds: number,
+  resolution = '720p',
+  count = 1,
+  metadata?: Record<string, unknown>,
+  customPricing?: ModelCustomPricing | null,
+): number {
+  return calcVideoByDurationCore(model, durationSeconds, resolution, count, metadata, customPricing, 'upstream')
+}
+
+export function calcRetailVideoByDuration(
+  model: string,
+  durationSeconds: number,
+  resolution = '720p',
+  count = 1,
+  metadata?: Record<string, unknown>,
+  discountRate = 1.0,
+  customPricing?: ModelCustomPricing | null,
+): number {
+  return applyMembershipDiscount(
+    calcVideoByDurationCore(model, durationSeconds, resolution, count, metadata, customPricing, 'retail'),
+    discountRate,
+  )
+}
+
+function calcVoiceCore(
+  durationSeconds: number,
+  model: string,
+  pricingScope: PricingLookupScope,
+  metadata?: Record<string, unknown>,
+): number {
+  const snapshot = extractPricingSnapshot(metadata)
   const seconds = Math.max(0, Number(durationSeconds) || 0)
   const unitPrice = resolveModelPriceStrict({
     apiType: 'voice',
     model: model || DEFAULT_VOICE_MODEL_ID,
+    pricingScope,
+    pricingSnapshot: snapshot,
   })
   return unitPrice * seconds * getMarkup('voice')
+}
+
+export function calcVoice(
+  durationSeconds: number,
+  model: string = DEFAULT_VOICE_MODEL_ID,
+  metadata?: Record<string, unknown>,
+): number {
+  return calcVoiceCore(durationSeconds, model, 'retail', metadata)
+}
+
+export function calcUpstreamVoice(
+  durationSeconds: number,
+  model: string = DEFAULT_VOICE_MODEL_ID,
+  metadata?: Record<string, unknown>,
+): number {
+  return calcVoiceCore(durationSeconds, model, 'upstream', metadata)
+}
+
+export function calcRetailVoice(
+  durationSeconds: number,
+  model: string = DEFAULT_VOICE_MODEL_ID,
+  discountRate = 1.0,
+  metadata?: Record<string, unknown>,
+): number {
+  return applyMembershipDiscount(calcVoiceCore(durationSeconds, model, 'retail', metadata), discountRate)
 }
 
 export function calcVoiceDesign(): number {

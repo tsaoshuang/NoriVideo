@@ -293,11 +293,8 @@ describe('/api/video-repaint/understand', () => {
         durationSeconds: 12.5,
         model: 'test-ark-model',
       }))
-      expect(usageMock.recordTextUsage).toHaveBeenCalledWith({
-        model: 'ark::test-ark-model',
-        inputTokens: 120,
-        outputTokens: 30,
-      })
+      // BILL-001: understandVideoWithArk already records text usage internally; route must not double-record
+      expect(usageMock.recordTextUsage).not.toHaveBeenCalled()
       expect(serviceUsageMock.recordServiceUsage).toHaveBeenCalledWith(expect.objectContaining({
         provider: 'video-understanding',
         modelKey: 'ark::test-ark-model',
@@ -625,11 +622,8 @@ describe('/api/video-repaint/understand', () => {
         continuation: undefined,
         model: 'test-ark-model',
       }))
-      expect(usageMock.recordTextUsage).toHaveBeenCalledWith({
-        model: 'ark::test-ark-model',
-        inputTokens: 80,
-        outputTokens: 40,
-      })
+      // BILL-001: understandSourceStoryboardWithArk already records text usage internally; route must not double-record
+      expect(usageMock.recordTextUsage).not.toHaveBeenCalled()
       expect(serviceUsageMock.recordServiceUsage).toHaveBeenCalledWith(expect.objectContaining({
         provider: 'video-understanding',
         operation: 'source-storyboard',

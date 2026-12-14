@@ -11,6 +11,8 @@ import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type RefObject,
   type WheelEvent as ReactWheelEvent,
 } from 'react'
 import { createPortal, flushSync } from 'react-dom'
@@ -36,7 +38,6 @@ import {
   Upload,
   X,
 } from '@/components/ui/icons'
-import { createIcon } from '@/components/ui/icons/ph/createIcon'
 import Zap from '@/components/ui/icons/ph/lightning'
 import { apiFetch } from '@/lib/api-fetch'
 import { readApiErrorMessage } from '@/lib/api/read-error-message'
@@ -58,8 +59,11 @@ import {
   CANVAS_VIDEO_DURATION_MIN,
   CANVAS_VIDEO_RESOLUTIONS,
   CANVAS_VIDEO_SUPERRESOLVE_TARGETS,
+  canvasImageAspectRatioOptions,
   canvasVideoAspectRatioOptions,
-  isSeedance25VideoModelKey,
+  isBopbopSeedanceVideoModelKey,
+  videoSoundPolicy,
+  resolveVideoModelSurfaceFlags,
   resolveCanvasSuperresolveGenerationResolution,
   resolveSupportedResolution,
   canvasPanoramaEditorAspectRatio,
@@ -79,6 +83,8 @@ type VideoModeParameters = {
 
 const ASPECT_RATIO_THUMBNAILS: Record<string, { width: number; height: number }> = {
   '16:9': { width: 26, height: 15 },
+  '3:2': { width: 24, height: 16 },
+  '2:3': { width: 16, height: 24 },
   '4:3': { width: 22, height: 16 },
   '1:1': { width: 18, height: 18 },
   '3:4': { width: 16, height: 21 },
@@ -109,11 +115,20 @@ import {
 } from '@/lib/canvas/generation-input-schema'
 import { buildCanvasGenerateRequest, buildQuoteParams, canvasProviderResolution, compatibleIncomingReferences, mediaTypeForReference, modelOptions, nodeKind, normalizeStoryboardCount, orderedReferenceSummaries, referenceSummary, STORYBOARD_COUNTS, usesCanvasProviderDefaultResolution, type CanvasGenerateRequest as CoreCanvasGenerateRequest, type CanvasGenerationModelOption as ModelOption, type CanvasGenerationServiceConfig as GenerationConfig } from '../generation/generate-request-core'
 export { quoteInputVideoSeconds, estimateTtsSeconds } from '../generation/generate-request-core'
+import { shouldCreateVideoComparison } from '../video-comparison'
 import type { CanvasFlowNode } from '../editor-types'
 import type { CanvasGenerationConfig, CanvasGenerationReferenceSummary, CanvasNodeData, CanvasOmniReferenceTaskType } from '../types'
 
+import { carries, resolveShot, toggleShot, type ShotVoices } from '../shot-voices'
+import { Volume2 as VoiceOn, VolumeX as VoiceOff } from '@/components/ui/icons'
+import { videoTextPlan } from '../video-text'
+import './video-text.css'
 export type CanvasGenerateRequest = CoreCanvasGenerateRequest & {
+  providerControlsSound?: boolean
+  videoDraft?: string
   omniReferenceTaskType?: CanvasOmniReferenceTaskType
+  supportsOmniReferenceTaskMode?: boolean
+  createComparison?: boolean
 }
 
 const OMNI_REFERENCE_TASK_MODES = [
@@ -145,10 +160,10 @@ import {
   type CanvasMentionMediaType,
   type CanvasMentionNameSelection,
 } from './canvas-mention-references'
-import { describeUnknownPromptMentions, unknownPromptMentionMessage } from '@/lib/prompt-mentions'
+import { scanPromptMentions, describeUnknownPromptMentions, unknownPromptMentionMessage } from '@/lib/prompt-mentions'
+import { resolveVideoReferenceSyntax } from '@/lib/novel-promotion/seedance-prompt-assets'
 import { matchCanvasPromptAssets } from './canvas-auto-match'
 
-const ArrowUp = createIcon('ArrowUp', 'M205.66,117.66a8,8,0,0,1-11.32,0L136,59.31V216a8,8,0,0,1-16,0V59.31L61.66,117.66a8,8,0,0,1-11.32-11.32l72-72a8,8,0,0,1,11.32,0l72,72A8,8,0,0,1,205.66,117.66Z')
 
 type VoiceOption = { value: string; label: string }
 type AudioMode = 'tts'
@@ -190,13 +205,39 @@ function videoGenerationParameters(
   current: Record<string, string | number | boolean> | undefined,
   fps: number | null,
   superresolveTarget: CanvasVideoSuperresolveTarget | null,
+  providerControlsSound=false,
 ) {
-  const next = { ...(current || {}) }
+  const next:Record<string,string|number|boolean> = { ...(current || {}),providerControlsSound }
   if (fps !== null) next.fps = fps
   else delete next.fps
   if (superresolveTarget) next.superresolveTarget = superresolveTarget
   else delete next.superresolveTarget
   return next
+}
+
+function canvasNodeAsMatchMaterial(node: CanvasFlowNode, projectId: string): FrameosMaterialItem | null {
+  const materialId = typeof node.data.materialId === 'string' ? node.data.materialId.trim() : ''
+  const type = node.data.mediaType || node.type
+  if (!materialId || !['image', 'video', 'audio'].includes(type)) return null
+  const url = node.data.contentUrl || node.data.imageUrl || node.data.videoUrl || node.data.audioUrl || null
+  if (!url) return null
+  return {
+    id: materialId,
+    projectId,
+    projectName: '',
+    ownerName: null,
+    title: node.data.title || null,
+    type: type as FrameosMaterialItem['type'],
+    source: 'production',
+    status: 'ready',
+    isFavorited: false,
+    resultUrl: url,
+    storageKey: url,
+    url,
+    metadata: node.data.sourceMetadata || null,
+    createdAt: '',
+    updatedAt: '',
+  }
 }
 
 function materialReferenceSummary(id: string, material: FrameosMaterialItem): CanvasReferenceMediaSummary | null {
@@ -323,9 +364,9 @@ function ReferenceThumb({ node, selected, wired, order, onToggle, onRemove, onTo
         className={`nori-canvas-generator-ref-voice nori-canvas-generator-ref-voice-toggle${voiceDetached ? ' is-detached' : ' is-bound'}`}
         aria-pressed={!voiceDetached}
         aria-label={voiceDetached ? `恢复携带角色音色 ${title}` : `拆卸角色音色 ${title}`}
-        title={voiceDetached ? '音色已拆卸：生成时不带入这张角色图的音频。点击恢复携带' : '携带音色：生成时会带入这张角色图的音频。点击拆卸（仅本画布生效）'}
+        title={voiceDetached ? '音色已拆卸：生成时不带入这张角色图的音频。点击恢复携带' : '携带音色：生成时会带入这张角色图的音频。点击切换，仅影响当前视频分镜'}
         onClick={onToggleVoice}
-      >{voiceDetached ? '已拆卸' : '音色'}</button> : null}
+      >{voiceDetached ? '仅形象' : '音色'}</button> : null}
       <button
         type="button"
         className="nori-canvas-generator-ref-remove"
@@ -337,7 +378,7 @@ function ReferenceThumb({ node, selected, wired, order, onToggle, onRemove, onTo
       </button>
       {previewEnabled && previewOpen ? (
         <ViewportPopover anchorRef={previewAnchorRef} onClose={closePreview} preferredSide="above" width={320}
-          className="nori-canvas-reference-preview" aria-label={`预览 ${title}`} role="region"
+          className="nori-canvas-reference-preview fos-viewport-theme" aria-label={`预览 ${title}`} role="region"
           closeOnOutsideWheel repositionHeartbeat
           onPointerEnter={cancelPreviewClose} onPointerLeave={schedulePreviewClose}
           onFocus={cancelPreviewClose} onBlur={schedulePreviewClose}
@@ -356,6 +397,167 @@ function ReferenceThumb({ node, selected, wired, order, onToggle, onRemove, onTo
   )
 }
 
+function CanvasGeneratorViewportAnchor({
+  node,
+  panelRef,
+  children,
+}: {
+  node: Pick<CanvasFlowNode, 'id'>
+  panelRef: RefObject<HTMLElement | null>
+  children: ReactNode
+}) {
+  const anchorRef = useRef<HTMLDivElement>(null)
+  const flowStore = useStoreApi()
+  const lastGeometryRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null)
+  const lastInverseZoomRef = useRef<number | null>(null)
+  // The anchor lives in flow space inside the ReactFlow viewport transform, so
+  // panning/zooming moves it with the node on the compositor without React
+  // renders. The inverse zoom keeps the panel at a constant on-screen size.
+  // Both are written straight to the DOM from the store subscription: only
+  // node moves/resizes and zoom changes touch these styles, never canvas pans.
+  useLayoutEffect(() => {
+    lastGeometryRef.current = null
+    lastInverseZoomRef.current = null
+    const panelElement = panelRef.current
+    const apply = (state: { transform: [number, number, number]; nodeLookup: Map<string, { dragging?: boolean; internals: { positionAbsolute: { x: number; y: number } }; measured?: { width?: number; height?: number }; width?: number; height?: number }> }) => {
+      const internal = state.nodeLookup.get(node.id)
+      const anchor = anchorRef.current
+      const panel = panelRef.current
+      if (!internal || !anchor || !panel) return { changed: false, dragging: false }
+      let changed = false
+      const geometry = {
+        x: internal.internals.positionAbsolute.x,
+        y: internal.internals.positionAbsolute.y,
+        width: internal.measured?.width ?? internal.width ?? 300,
+        height: internal.measured?.height ?? internal.height ?? 200,
+      }
+      const previous = lastGeometryRef.current
+      if (!previous || previous.x !== geometry.x || previous.y !== geometry.y || previous.width !== geometry.width || previous.height !== geometry.height) {
+        anchor.style.transform = `translate(${geometry.x + geometry.width / 2}px, ${geometry.y + geometry.height}px)`
+        lastGeometryRef.current = geometry
+        changed = true
+      }
+      const zoom = state.transform[2]
+      const inverseZoom = 1 / (zoom > 0 ? zoom : 1)
+      if (lastInverseZoomRef.current !== inverseZoom) {
+        panel.style.setProperty('--nori-generator-inverse-zoom', String(inverseZoom))
+        lastInverseZoomRef.current = inverseZoom
+        changed = true
+      }
+      return { changed, dragging: internal.dragging === true }
+    }
+
+    let frame = 0
+    let shiftX = 0
+    let lastAvailableHeight: number | null = null
+    let lastTransformX: number | null = null
+    let lastTransformY: number | null = null
+    const workspace = panelElement?.closest('.nori-canvas-workspace')
+    const surface = anchorRef.current?.closest('.react-flow') || workspace
+    const shelf = workspace?.querySelector('.lm-shelf')
+    const footer = workspace?.querySelector('.canvas-workspace-footer-buttons')
+    let lift = 0
+    const measurePanel = () => {
+      const panel = panelRef.current
+      const anchor = anchorRef.current
+      if (!panel || !anchor) return
+      const bounds = panel.getBoundingClientRect()
+      const scale = bounds.width / Math.max(panel.offsetWidth, 1)
+      if (scale <= 0) return
+      // Use the unshifted anchor to avoid accumulating offsets when panning back.
+      const center = anchor.getBoundingClientRect().left
+      const area = surface?.getBoundingClientRect()
+      const left = Math.max(0, area?.left ?? 0)
+      const right = Math.min(window.innerWidth, area?.right ?? window.innerWidth)
+      const gap = Math.max(0, Math.min(14, (right - left - bounds.width) / 2))
+      const maxLeft = right - gap - bounds.width
+      const top = bounds.top + lift * scale
+      const side = shelf?.getBoundingClientRect()
+      const minLeft = side && side.width > 0 && side.bottom > top && side.top < bounds.bottom && side.right + 12 <= maxLeft
+        ? Math.max(left + gap, side.right + 12) : left + gap
+      const naturalLeft = center - bounds.width / 2
+      const nodeHalfWidth = (lastGeometryRef.current?.width ?? 0) * scale / (lastInverseZoomRef.current || 1) / 2
+      const visible = center + nodeHalfWidth > left && center - nodeHalfWidth < right
+      const fittedLeft = visible ? Math.max(minLeft, Math.min(naturalLeft, maxLeft)) : naturalLeft
+      // CSS cancels the flow zoom before applying the shift, leaving the interface scale.
+      const nextShift = (fittedLeft - naturalLeft) / scale
+      if (Math.abs(nextShift - shiftX) > 0.05 || (nextShift === 0 && shiftX !== 0)) {
+        shiftX = nextShift
+        panel.style.setProperty('--canvas-editor-shift-x', `${shiftX}px`)
+      }
+      // Account for footer controls at the adjusted position.
+      let bottomLimit = window.innerHeight - 14
+      if (footer) {
+        for (const control of footer.children) {
+          const bar = control.getBoundingClientRect()
+          if (bar.width > 0 && bar.right > fittedLeft && bar.left < fittedLeft + bounds.width) {
+            bottomLimit = Math.min(bottomLimit, bar.top - 8)
+          }
+        }
+      }
+      const nextLift = top < window.innerHeight && top >= 0
+        ? Math.max(0, 160 - (bottomLimit - top) / scale) : 0
+      if (Math.abs(nextLift - lift) > 0.5) {
+        lift = nextLift
+        panel.style.setProperty('--canvas-editor-lift', `${lift}px`)
+      }
+      const available = (bottomLimit - top) / scale + lift
+      const minHeight = Math.min(160, Math.max(96, available))
+      const nextHeight = Math.round(Math.max(minHeight, available))
+      if (lastAvailableHeight !== null && Math.abs(nextHeight - lastAvailableHeight) < 4) return
+      lastAvailableHeight = nextHeight
+      panel.style.setProperty('--canvas-editor-available-height', `${nextHeight}px`)
+    }
+    const fitEditor = (immediate = false) => {
+      if (immediate) measurePanel()
+      if (!frame) {
+        frame = requestAnimationFrame(() => {
+          frame = 0
+          measurePanel()
+        })
+      }
+    }
+    const update = (state: ReturnType<typeof flowStore.getState>) => {
+      const { changed, dragging } = apply(state)
+      const [tx, ty] = state.transform
+      const panned = lastTransformX !== tx || lastTransformY !== ty
+      lastTransformX = tx
+      lastTransformY = ty
+      if (changed || panned) fitEditor(changed && !dragging)
+    }
+    apply(flowStore.getState())
+    fitEditor(true)
+    const unsubscribe = flowStore.subscribe(update)
+    const onResize = () => fitEditor()
+    const resize = new ResizeObserver(onResize)
+    const controls = new MutationObserver(onResize)
+    if (footer) {
+      resize.observe(footer)
+      controls.observe(footer, { childList: true })
+    }
+    if (panelElement) resize.observe(panelElement)
+    if (surface && surface !== workspace) resize.observe(surface)
+    if (shelf) resize.observe(shelf)
+    if (workspace) resize.observe(workspace)
+    window.addEventListener('resize', onResize)
+    return () => {
+      controls.disconnect()
+      resize.disconnect()
+      unsubscribe()
+      cancelAnimationFrame(frame)
+      panelElement?.style.removeProperty('--canvas-editor-shift-x')
+      window.removeEventListener('resize', onResize)
+      panelElement?.style.removeProperty('--canvas-editor-lift')
+      panelElement?.style.removeProperty('--canvas-editor-available-height')
+    }
+  }, [flowStore, node.id, panelRef])
+  return (
+    <div ref={anchorRef} className="nori-canvas-generator-anchor nodrag nowheel nopan">
+      {children}
+    </div>
+  )
+}
+
 export const CanvasGenerator = memo(function CanvasGenerator({
   projectId,
   canvasId,
@@ -365,6 +567,9 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   referenceNodes,
   onDraftChange,
   onGenerate,
+  assetRevision = 0,
+  onCompareModels, quickAsset, consumeQuickAsset,
+  onOpenHistory,
   onReplace,
   onClose,
   onFocus,
@@ -381,12 +586,14 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   globalStyleSourceTitle,
   globalStylePrompt,
   onGlobalStylePromptChange,
+  onToggleVideoPrefix,
   videoPrefixNodeId,
   videoPrefixSourceTitle,
   videoPrefixPrompt,
   onVideoPrefixPromptChange,
 }: {
   projectId: string
+  assetRevision?: number
   canvasId: string
   node: CanvasFlowNode
   incomingNodes: CanvasFlowNode[]
@@ -394,12 +601,16 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   referenceNodes: CanvasFlowNode[]
   onDraftChange: (patch: Record<string, unknown>) => void
   onGenerate: (request: CanvasGenerateRequest) => Promise<void>
+  onCompareModels?: (request: CanvasGenerateRequest, models: ModelOption[]) => void
+  quickAsset?: CanvasMentionAsset | null
+  consumeQuickAsset?: () => void
+  onOpenHistory?: () => void
   onReplace: () => void
   onClose: () => void
   onFocus: () => void
   onAddReferences?: (request: { type: 'all' | 'image' | 'video' | 'audio'; maxSelected: number }) => void
   onRemoveReference?: (sourceNodeId: string) => void
-  onToggleReferenceVoice?: (nodeId: string) => void
+  onToggleReferenceVoice?: (state: ShotVoices) => void
   onSelectLibraryMaterial: (material: FrameosMaterialItem) => string | null
   injectedReferenceNodeIds?: string[]
   onMatchPromptMaterials?: (materials: FrameosMaterialItem[], validateReferences: (references: CanvasFlowNode[]) => boolean) => { added: number; restored: number; matched: number; skippedForNodeCapacity: number } | null
@@ -410,6 +621,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   globalStyleSourceTitle?: string
   globalStylePrompt?: string
   onGlobalStylePromptChange?: (value: string) => void
+  onToggleVideoPrefix?: (id: string, enabled: boolean) => void
   videoPrefixNodeId?: string | null
   videoPrefixSourceTitle?: string
   videoPrefixPrompt?: string
@@ -448,7 +660,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     libraryRequestRef.current?.abort()
     libraryRequestRef.current = controller
     setLibraryLoading(true)
-    const query = new URLSearchParams({ projectId, available: '1', limit: '500' })
+    const query = new URLSearchParams({ projectId, forCanvas: canvasId, limit: '500' })
     const request: Promise<CanvasMentionAsset[]> = fetchAllFrameosMaterials(query, controller.signal).then((materials) => {
       const assets = buildCanvasLibraryMentionAssets(materials, mentionAllowedTypes)
       if (!controller.signal.aborted) {
@@ -476,7 +688,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     setLibraryReady(false)
     setLibraryLoading(false)
     // Reload a material list only when the active generator's accepted media changes.
-  }, [node.id, projectId, mentionSignature])
+  }, [node.id, projectId, canvasId, assetRevision, mentionSignature])
   useEffect(() => () => libraryRequestRef.current?.abort(), [])
   const autoMatchEnabled = Boolean(onMatchPromptMaterials)
   // An in-flight one-click match belongs to the node/mode that started it;
@@ -528,14 +740,24 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     () => [...canvasMentionAssets, ...libraryMaterials],
     [canvasMentionAssets, libraryMaterials],
   )
+  const selectedVideoModel = type === 'video' ? config?.videoModels?.find((model) => model.modelKey === modelKey) : undefined
+  const soundPolicy = type === 'video' ? selectedVideoModel?.soundPolicy ?? videoSoundPolicy(selectedVideoModel?.runtimeModelKey || modelKey) : null
+  const providerControlsSound = !!soundPolicy
+  const effectiveGenerateAudio = type === 'video'
+    ? (selectedVideoModel ? (selectedVideoModel.supportGenerateAudio === true ? generateAudio : false) : generateAudio)
+    : generateAudio
+  const isWan3VideoModel = type === 'video' && resolveVideoReferenceSyntax(
+    selectedVideoModel?.runtimeModelKey || selectedVideoModel?.modelKey || modelKey,
+    selectedVideoModel?.referenceSyntax,
+  ) === 'wan'
   const bindsMentionReferences = shouldBindCanvasMentionReference(type)
   const mentionBinding = useMemo(() => ({
-    nodeIds: new Set([...referenceNodeIds, ...pausedReferenceIds]),
+    nodeIds: new Set(referenceNodeIds),
     materialIds: new Set(referenceNodeIds.flatMap((id) => {
       const materialId = referenceNodes.find((item) => item.id === id)?.data.materialId
       return typeof materialId === 'string' && materialId.trim() ? [materialId.trim()] : []
     })),
-  }), [pausedReferenceIds, referenceNodeIds, referenceNodes])
+  }), [referenceNodeIds, referenceNodes])
   const promptMentionPlan = useMemo(
     () => planCanvasPromptMentions([prompt], mentionAssets, mentionBinding),
     [mentionAssets, mentionBinding, prompt],
@@ -551,13 +773,13 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     }
     // Unknown @tokens are only flagged once the library is loaded, so a
     // library asset is never shown as broken while it is still loading.
-    return { boundNames, flagUnknown: libraryReady }
-  }, [bindsMentionReferences, libraryReady, mentionBinding, promptMentionPlan])
+    return { boundNames, flagUnknown: !isWan3VideoModel && libraryReady }
+  }, [bindsMentionReferences, isWan3VideoModel, libraryReady, mentionBinding, promptMentionPlan])
   const hasUnresolvedPromptMentions = promptMentionPlan.unknown.length > 0
   useEffect(() => {
-    if (bindsMentionReferences && hasUnresolvedPromptMentions && !libraryReady) loadMentionLibrary()
+    if (bindsMentionReferences && !isWan3VideoModel && hasUnresolvedPromptMentions && !libraryReady) loadMentionLibrary()
     // loadMentionLibrary is cached per node; only a change in resolution state matters.
-  }, [bindsMentionReferences, hasUnresolvedPromptMentions, libraryReady])
+  }, [bindsMentionReferences, hasUnresolvedPromptMentions, isWan3VideoModel, libraryReady])
   const [storyboard, setStoryboard] = useState(node.data.processType === 'storyboard')
   const [audioMode, setAudioMode] = useState<AudioMode>('tts')
   const [audioVoice, setAudioVoice] = useState(() => String(node.data.generation?.parameters?.voice || ''))
@@ -598,100 +820,6 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     try { window.sessionStorage.setItem(previewPreferenceKey, enabled ? '1' : '0') } catch { /* Keep the current editor usable. */ }
   }
   const panelRef = useRef<HTMLElement>(null)
-  const anchorRef = useRef<HTMLDivElement>(null)
-  const flowStore = useStoreApi()
-  const lastGeometryRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null)
-  const lastInverseZoomRef = useRef<number | null>(null)
-  // The anchor lives in flow space inside the ReactFlow viewport transform, so
-  // panning/zooming moves it with the node on the compositor without React
-  // renders. The inverse zoom keeps the panel at a constant on-screen size.
-  // Both are written straight to the DOM from the store subscription: only
-  // node moves/resizes and zoom changes touch these styles, never canvas pans.
-  useLayoutEffect(() => {
-    if (fullscreen || compactEditor || !viewportLayerTarget) return
-    lastGeometryRef.current = null
-    lastInverseZoomRef.current = null
-    const apply = (state: { transform: [number, number, number]; nodeLookup: Map<string, { dragging?: boolean; internals: { positionAbsolute: { x: number; y: number } }; measured?: { width?: number; height?: number }; width?: number; height?: number }> }) => {
-      const internal = state.nodeLookup.get(node.id)
-      const anchor = anchorRef.current
-      const panel = panelRef.current
-      if (!internal || !anchor || !panel) return { changed: false, dragging: false }
-      let changed = false
-      const geometry = {
-        x: internal.internals.positionAbsolute.x,
-        y: internal.internals.positionAbsolute.y,
-        width: internal.measured?.width ?? internal.width ?? 300,
-        height: internal.measured?.height ?? internal.height ?? 200,
-      }
-      const previous = lastGeometryRef.current
-      if (!previous || previous.x !== geometry.x || previous.y !== geometry.y || previous.width !== geometry.width || previous.height !== geometry.height) {
-        anchor.style.transform = `translate(${geometry.x + geometry.width / 2}px, ${geometry.y + geometry.height}px)`
-        lastGeometryRef.current = geometry
-        changed = true
-      }
-      const zoom = state.transform[2]
-      const inverseZoom = 1 / (zoom > 0 ? zoom : 1)
-      if (lastInverseZoomRef.current !== inverseZoom) {
-        panel.style.setProperty('--nori-generator-inverse-zoom', String(inverseZoom))
-        lastInverseZoomRef.current = inverseZoom
-        changed = true
-      }
-      return { changed, dragging: internal.dragging === true }
-    }
-
-    let frame = 0
-    let settleTimer: number | null = null
-    let lastAvailableHeight: number | null = null
-    let lastTransformX: number | null = null
-    let lastTransformY: number | null = null
-    const fitEditor = () => {
-      if (settleTimer !== null) {
-        window.clearTimeout(settleTimer)
-        settleTimer = null
-      }
-      cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => {
-        frame = 0
-        const panel = panelRef.current
-        if (!panel) return
-        const bounds = panel.getBoundingClientRect()
-        const scale = bounds.width / Math.max(panel.offsetWidth, 1)
-        if (scale <= 0) return
-        const nextHeight = Math.round(Math.max(245, (window.innerHeight - bounds.top - 14) / scale))
-        if (lastAvailableHeight !== null && Math.abs(nextHeight - lastAvailableHeight) < 4) return
-        lastAvailableHeight = nextHeight
-        panel.style.setProperty('--canvas-editor-available-height', `${nextHeight}px`)
-      })
-    }
-    const schedulePostPanFit = () => {
-      if (settleTimer !== null) window.clearTimeout(settleTimer)
-      settleTimer = window.setTimeout(fitEditor, 140)
-    }
-    const update = (state: ReturnType<typeof flowStore.getState>) => {
-      const { changed, dragging } = apply(state)
-      const [tx, ty] = state.transform
-      const panned = lastTransformX !== tx || lastTransformY !== ty
-      lastTransformX = tx
-      lastTransformY = ty
-      if (dragging) {
-        if (changed) schedulePostPanFit()
-        return
-      }
-      if (changed) fitEditor()
-      else if (panned) schedulePostPanFit()
-    }
-    apply(flowStore.getState())
-    fitEditor()
-    const unsubscribe = flowStore.subscribe(update)
-    window.addEventListener('resize', fitEditor)
-    return () => {
-      unsubscribe()
-      cancelAnimationFrame(frame)
-      if (settleTimer !== null) window.clearTimeout(settleTimer)
-      window.removeEventListener('resize', fitEditor)
-      panelRef.current?.style.removeProperty('--canvas-editor-available-height')
-    }
-  }, [flowStore, node.id, fullscreen, compactEditor, viewportLayerTarget])
   const [moreOpen, setMoreOpen] = useState(false)
 
   const parameterTriggerRef = useRef<HTMLButtonElement>(null)
@@ -735,20 +863,21 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   const draftUserEditRef = useRef(false)
   const videoModeMemoryRef = useRef<Partial<Record<CanvasVideoEditorMode, VideoModeParameters>>>({})
   const previousInputModeRef = useRef(inputMode)
+  const prevModelAudioRef = useRef<{ modelKey: string; supportsAudio: boolean } | null>(null)
+  const userExplicitlyMutedModelKeyRef = useRef<string | null>(null)
   const panelResizeCleanupRef = useRef<(() => void) | null>(null)
   const closeEditorRef = useRef<() => void>(() => undefined)
 
   useEffect(() => { onDraftChangeRef.current = onDraftChange }, [onDraftChange])
 
-  const selectedVideoModel = type === 'video' ? config?.videoModels?.find((model) => model.modelKey === modelKey) : undefined
   const usesProviderDefaultResolution = usesCanvasProviderDefaultResolution(type, selectedVideoModel)
   const selectedResolution = canvasProviderResolution(type, resolution, selectedVideoModel)
   const quotable = (type === 'image' || type === 'video' || type === 'audio') && Boolean(modelKey)
   const quoteKey = useMemo(() => buildQuoteParams({
     type, modelKey, count, storyboard, resolution: type === 'video' ? selectedResolution : resolution,
-    quality, duration, inputMode, generateAudio, superresolveTarget: superresolveTarget ?? undefined,
+    quality, duration, inputMode, providerControlsSound, generateAudio: effectiveGenerateAudio, superresolveTarget: superresolveTarget ?? undefined,
     referenceNodeIds, audioMode, prompt,
-  }, referenceNodes).toString(), [audioMode, count, duration, generateAudio, inputMode, modelKey, prompt, quality, referenceNodeIds, referenceNodes, resolution, selectedResolution, storyboard, superresolveTarget, type])
+  }, referenceNodes).toString(), [providerControlsSound, audioMode, count, duration, effectiveGenerateAudio, inputMode, modelKey, prompt, quality, referenceNodeIds, referenceNodes, resolution, selectedResolution, storyboard, superresolveTarget, type])
 
   useEffect(() => {
     if (!quoteKey) {
@@ -783,7 +912,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
 
   useEffect(() => {
     const exitNodeEditor = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (event.key !== 'Escape' || event.defaultPrevented || editorDialogRef.current?.open || document.querySelector('.fos-dialog[aria-label^="设置角色音色"]')) return
       event.preventDefault()
       event.stopPropagation()
       closeEditorRef.current()
@@ -815,6 +944,8 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     const savedSuperresolveTarget = node.data.generation?.parameters?.superresolveTarget
     setSuperresolveTarget(CANVAS_VIDEO_SUPERRESOLVE_TARGETS.find((target) => target === savedSuperresolveTarget) || null)
     setInputMode(canvasVideoEditorMode(node.data.generation?.inputMode))
+    prevModelAudioRef.current = null
+    userExplicitlyMutedModelKeyRef.current = null
     setGenerateAudio(node.data.generation?.generateAudio ?? true)
     setOmniReferenceTaskType(readOmniReferenceTaskType(node.data.generation))
     setCount(node.data.generation?.count || (node.data.processType === 'storyboard' ? STORYBOARD_COUNTS[0] : 1))
@@ -905,19 +1036,91 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   }, [availableModels, config, isImageEdit, loadingConfig, node.data.processType, storyboard, type])
 
   const currentModel = availableModels.find((model) => model.key === modelKey)
+  const currentModelRaw = currentModel?.raw as (ModelOption & {
+    omniReferenceTaskModes?: readonly string[]
+    supportsFirstFrame?: boolean
+    usesReferenceAudio?: boolean
+  }) | undefined
+  const effectiveRawModelKey = currentModelRaw?.runtimeModelKey || modelKey
+  const videoSurfaceFlags = resolveVideoModelSurfaceFlags(effectiveRawModelKey)
+  const supportsFirstFrame = typeof currentModelRaw?.supportsFirstFrame === 'boolean'
+    ? currentModelRaw.supportsFirstFrame
+    : videoSurfaceFlags.supportsFirstFrame
+  const supportsOmniVideoTaskMode = typeof currentModelRaw?.supportsOmniReferenceTaskMode === 'boolean'
+    ? currentModelRaw.supportsOmniReferenceTaskMode
+    : videoSurfaceFlags.supportsOmniReferenceTaskMode
+  const supportedOmniTaskModes = Array.isArray(currentModelRaw?.omniReferenceTaskModes)
+    ? currentModelRaw.omniReferenceTaskModes
+    : videoSurfaceFlags.omniReferenceTaskModes
+  const allowedOmniTaskModes = useMemo(
+    () => OMNI_REFERENCE_TASK_MODES.filter((mode) => supportedOmniTaskModes.includes(mode.value)),
+    [supportedOmniTaskModes],
+  )
+  const supportsAudioOnlyReference = typeof currentModelRaw?.supportsAudioOnlyReference === 'boolean'
+    ? currentModelRaw.supportsAudioOnlyReference
+    : videoSurfaceFlags.supportsAudioOnlyReference
+  const supportsAdaptiveAspectRatio = typeof currentModelRaw?.supportsAdaptiveAspectRatio === 'boolean'
+    ? currentModelRaw.supportsAdaptiveAspectRatio
+    : videoSurfaceFlags.supportsAdaptiveAspectRatio
+  const imageAspectRatios = useMemo(
+    () => canvasImageAspectRatioOptions(
+      effectiveRawModelKey,
+      modelOptions(currentModel?.raw || undefined, 'aspectRatio'),
+    ),
+    [currentModel?.raw, effectiveRawModelKey],
+  )
   const videoAspectRatios = useMemo(
-    () => canvasVideoAspectRatioOptions(modelKey, inputMode),
-    [inputMode, modelKey],
+    () => canvasVideoAspectRatioOptions(effectiveRawModelKey, inputMode, supportsAdaptiveAspectRatio),
+    [effectiveRawModelKey, inputMode, supportsAdaptiveAspectRatio],
   )
 
   useEffect(() => {
-    if (type !== 'video' || !currentModel) return
-    if (currentModel.raw?.supportGenerateAudio !== true) {
-      setGenerateAudio(false)
+    if (type !== 'video' || loadingConfig || !currentModel) return
+    const supportsAudio = currentModel.raw?.supportGenerateAudio === true
+    const prev = prevModelAudioRef.current
+    const savedRawModelKey = (node.data.generation?.modelKey || '').trim()
+    const resolvedSavedModelKey = savedRawModelKey ? (config?.modelAliases?.[savedRawModelKey] || savedRawModelKey) : ''
+
+    if (
+      prev === null
+      && resolvedSavedModelKey
+      && resolvedSavedModelKey !== currentModel.key
+      && availableModels.some((model) => model.key === resolvedSavedModelKey)
+    ) {
+      // Wait for the node hydration effect's setModelKey to settle before recording prevModelAudioRef.
       return
     }
-    if (node.data.generation?.generateAudio === undefined) setGenerateAudio(true)
-  }, [currentModel, node.data.generation?.generateAudio, type])
+
+    prevModelAudioRef.current = { modelKey: currentModel.key, supportsAudio }
+
+    if (!supportsAudio) {
+      // Keep the user's audio preference intact across non-audio models; checkbox, quote,
+      // draftPatch, and submit all derive effectiveGenerateAudio = false cleanly.
+      return
+    }
+
+    const switchedFromNonAudio = prev !== null && !prev.supportsAudio
+    const switchedModel = prev !== null && prev.modelKey !== currentModel.key
+    const loadedDifferentModelThanSaved = prev === null && resolvedSavedModelKey !== currentModel.key
+
+    if (switchedFromNonAudio || switchedModel) {
+      if (switchedFromNonAudio || userExplicitlyMutedModelKeyRef.current !== currentModel.key) {
+        userExplicitlyMutedModelKeyRef.current = null
+        setGenerateAudio(true)
+      }
+      return
+    }
+
+    if (loadedDifferentModelThanSaved || node.data.generation?.generateAudio === undefined) {
+      userExplicitlyMutedModelKeyRef.current = null
+      setGenerateAudio(true)
+      return
+    }
+
+    if (prev === null && node.data.generation?.generateAudio === false && resolvedSavedModelKey === currentModel.key) {
+      userExplicitlyMutedModelKeyRef.current = currentModel.key
+    }
+  }, [availableModels, config?.modelAliases, currentModel, loadingConfig, node.data.generation?.generateAudio, node.data.generation?.modelKey, node.id, type])
   const audioModeModels = useMemo(() => Object.fromEntries(AUDIO_MODES.map((item) => {
     const candidates = availableModels.filter((model) => (
       model.raw?.available !== false
@@ -1120,7 +1323,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     [referenceNodes],
   )
   const maximumVideoReferenceImages = currentModel?.raw?.inputSchema?.image.max ?? 9
-  const supportsImageToVideo = maximumVideoReferenceImages > 0
+  const supportsImageToVideo = supportsFirstFrame && maximumVideoReferenceImages > 0
   const effectiveInputSchema = useMemo(() => {
     if (type === 'video' && inputMode === 'firstlastframe') return firstLastFrameInputSchema()
     if (type === 'video' && inputMode === 'image') return imageToVideoInputSchema(maximumVideoReferenceImages)
@@ -1140,7 +1343,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   const showOmniReferenceTaskSelector = type === 'video'
     && inputMode === 'text'
     && hasReferenceVideo
-    && isSeedance25VideoModelKey(modelKey)
+    && supportsOmniVideoTaskMode
   const effectiveOmniReferenceTaskType: CanvasOmniReferenceTaskType = showOmniReferenceTaskSelector
     ? omniReferenceTaskType
     : 'auto'
@@ -1165,32 +1368,31 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     const firstLast = type === 'video' && inputMode === 'firstlastframe'
     return new Map(ordered.map((id, index) => [id, firstLast && index < 2 ? index === 0 ? '首' : '尾' : String(index + 1)]))
   }, [inputMode, referenceNodeIds, referenceNodes, type])
-  const characterVoiceSummary = useMemo(() => {
-    if (type !== 'video') return null
-    const characterRefs = displayedReferenceNodes.filter((item) => (
-      (item.data.mediaType || item.type) === 'image'
-      && frameosAssetCategoryFromMetadata(item.data.sourceMetadata) === 'character'
-    ))
-    if (characterRefs.length === 0) return null
-    const hasVoice = characterRefs.filter((item) => Boolean(characterVoiceMaterialId(item.data.sourceMetadata)))
-    const detached = hasVoice.filter((item) => item.data.voiceDetached === true).length
-    const bound = hasVoice.length - detached
-    return { total: characterRefs.length, bound, detached, missing: characterRefs.length - hasVoice.length }
-  }, [displayedReferenceNodes, type])
-  const characterVoiceHint = characterVoiceSummary
-    ? inputMode !== 'text'
-      ? `${inputMode === 'image' ? '图生视频' : '首尾帧'}不提交角色音色；当前 ${characterVoiceSummary.total} 个角色中 ${characterVoiceSummary.bound} 个已绑定。`
-      : !generateAudio
-        ? `已关闭「同步生成声音」，本次不会提交角色音色${characterVoiceSummary.bound > 0 ? `（已绑定 ${characterVoiceSummary.bound} 个）` : ''}。`
-        : characterVoiceSummary.bound > 0
-          ? `全能参考将自动带入 ${characterVoiceSummary.bound} 个角色音色${characterVoiceSummary.detached > 0 ? `；${characterVoiceSummary.detached} 个已拆卸` : ''}${characterVoiceSummary.missing > 0 ? `；另有 ${characterVoiceSummary.missing} 个角色缺音色` : ''}。`
-          : characterVoiceSummary.detached > 0
-            ? `${characterVoiceSummary.detached} 个角色音色已拆卸，生成时不会带入角色音频。`
-            : `当前 ${characterVoiceSummary.total} 个角色均未绑定音色，生成时不会带入角色音频。`
-    : null
-  const characterVoiceHintTone = characterVoiceSummary && inputMode === 'text' && generateAudio
-    ? characterVoiceSummary.missing > 0 ? ' is-warning' : ''
-    : ' is-muted'
+  const canSendVoice = inputMode==='text' && (effectiveInputSchema?.audio.max || 0)>0 && (providerControlsSound || effectiveGenerateAudio)
+  const activeMedia = useMemo(()=>{
+    const byId = new Map(referenceNodes.map(n=>[n.id,n]))
+    return referenceNodeIds.flatMap(id=>byId.get(id) || [])
+  },[referenceNodes,referenceNodeIds])
+  const characters = type==='video' ? activeMedia.filter(n=>mediaTypeForReference(n)==='image' && frameosAssetCategoryFromMetadata(n.data.sourceMetadata)==='character') : []
+  const voiceSource = (n: CanvasFlowNode)=>({id:n.data.materialId || n.id,voice:characterVoiceMaterialId(n.data.sourceMetadata),legacyMuted:n.data.voiceDetached})
+  const sources = characters.map(voiceSource)
+  const voicePlan = resolveShot(node.data.shotVoices,sources,activeMedia.filter(n=>mediaTypeForReference(n)==='audio').map(n=>n.data.materialId || n.id),canSendVoice)
+  const voiceFields = providerControlsSound
+    ? {references:voicePlan.audio.map(id=>({type:'audio',role:'reference',source:`素材 ${id}`}))}
+    : effectiveRawModelKey.startsWith('bytestream::doubao-seedance')
+      ? {generate_audio:effectiveGenerateAudio,content:voicePlan.audio.map(id=>({type:'audio_url',role:'reference_audio',audio_url:{url:`素材 ${id}`}}))}
+      : {generateAudio:effectiveGenerateAudio,referenceAudios:voicePlan.audio}
+  const toggleVoice = (n:CanvasFlowNode)=>onToggleReferenceVoice?.(toggleShot(node.data.shotVoices,sources,voiceSource(n).id,!carries(node.data.shotVoices,voiceSource(n))))
+  const voicePanel = characters.length ? <div className="lm-shot-voices nodrag nowheel">
+    <div><strong>本镜音色 · {voicePlan.voices.length} 条</strong>
+      {canSendVoice && <>{[true,false].map(enabled=><button key={String(enabled)} type="button" onClick={()=>onToggleReferenceVoice?.(toggleShot(node.data.shotVoices,sources,undefined,enabled))}>{enabled?'全部开启':'全部关闭'}</button>)}</>}
+    </div>
+    {!canSendVoice && <small>{inputMode!=='text'?'当前模式仅发送图片':!effectiveInputSchema?.audio.max?'当前模型不支持音频参考':'生成声音已关闭'}</small>}
+    {characters.map(n=>{const c=voiceSource(n),enabled=canSendVoice && carries(node.data.shotVoices,c)
+      return <div key={n.id}><span>{n.data.title || '角色'}</span>{c.voice || ['character','global-character'].includes(String(n.data.sourceMetadata?.originType)) ? <button type="button" disabled={!canSendVoice} aria-pressed={enabled} onClick={()=>toggleVoice(n)}>{enabled?<VoiceOn/>:<VoiceOff/>}{enabled?c.voice?'携带音色':'继承角色音色':'仅用形象'}</button>:<small>请在快捷引用中绑定音色</small>}</div>})}
+    {providerControlsSound && <small>{soundPolicy === 'default-on' ? '声音默认开启。选择“仅用形象”会移除角色音色，仍可生成环境音。' : '模型自行决定输出声音，关闭音色只移除参考音频。'}</small>}
+    {voicePlan.audio.length>(effectiveInputSchema?.audio.max ?? 0) && <small role="alert">超出音频参考上限，请减少音色或音频引用</small>}
+  </div>:null
 
   useLayoutEffect(() => {
     if (type !== 'video') return
@@ -1232,12 +1434,22 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       if (!supportsImageToVideo && inputMode === 'image') setInputMode((current) => current === 'image' ? 'text' : current)
       if (currentModel.raw?.firstLastFrame !== true && inputMode === 'firstlastframe') setInputMode((current) => current === 'firstlastframe' ? 'text' : current)
     }
+    if (type === 'image' && !isPanorama) {
+      setAspectRatio((current) => imageAspectRatios.includes(current as (typeof imageAspectRatios)[number])
+        ? current
+        : imageAspectRatios.includes('16:9')
+          ? '16:9'
+          : imageAspectRatios[0] || '16:9')
+    }
     if (type === 'video') {
       setAspectRatio((current) => videoAspectRatios.includes(current as (typeof videoAspectRatios)[number])
         ? current
         : videoAspectRatios[0] || '16:9')
+      if (omniReferenceTaskType !== 'auto' && !supportedOmniTaskModes.includes(omniReferenceTaskType)) {
+        setOmniReferenceTaskType('auto')
+      }
     }
-  }, [config?.defaults.resolution, currentModel, fpsOptions, inputMode, supportedResolutions, supportsImageToVideo, type, videoAspectRatios, videoDurationOptions])
+  }, [config?.defaults.resolution, currentModel, fpsOptions, imageAspectRatios, inputMode, isPanorama, omniReferenceTaskType, supportedOmniTaskModes, supportedResolutions, supportsImageToVideo, type, videoAspectRatios, videoDurationOptions])
 
   useEffect(() => {
     if (type !== 'video' || inputMode === 'text') return
@@ -1288,7 +1500,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       ...(type === 'image' ? { quality } : {}),
       duration,
       inputMode,
-      generateAudio,
+      generateAudio: effectiveGenerateAudio,
       ...(type === 'video' ? { omniReferenceTaskType: omniReferenceTaskType === 'auto' ? undefined : omniReferenceTaskType } : {}),
       count: storyboard ? normalizeStoryboardCount(count) : count,
       parameters: type === 'audio'
@@ -1296,10 +1508,10 @@ export const CanvasGenerator = memo(function CanvasGenerator({
         : type === 'model3d'
           ? { topology: model3dTopology, generateTexture: model3dGenerateTexture, pose: model3dPose }
           : type === 'video'
-            ? videoGenerationParameters(node.data.generation?.parameters, fps, superresolveTarget)
+            ? videoGenerationParameters(node.data.generation?.parameters, fps, superresolveTarget,providerControlsSound)
             : undefined,
     },
-  }), [aspectRatio, audioMode, audioVoice, count, currentModel?.label, currentModel?.raw?.inputSchema, duration, fps, generateAudio, inputMode, mentionSelections, model3dGenerateTexture, model3dPose, model3dTopology, modelKey, node.data.generation?.parameters, node.data.processType, omniReferenceTaskType, pausedReferenceIds, prompt, quality, referenceNodeIds, selectedResolution, selectedReferenceSummaries, settingsEditedAt, storyboard, superresolveTarget, type])
+  }), [providerControlsSound, aspectRatio, audioMode, audioVoice, count, currentModel?.label, currentModel?.raw?.inputSchema, duration, effectiveGenerateAudio, fps, inputMode, mentionSelections, model3dGenerateTexture, model3dPose, model3dTopology, modelKey, node.data.generation?.parameters, node.data.processType, omniReferenceTaskType, pausedReferenceIds, prompt, quality, referenceNodeIds, selectedResolution, selectedReferenceSummaries, settingsEditedAt, storyboard, superresolveTarget, type])
 
   const draftPatchRef = useRef(draftPatch)
   draftPatchRef.current = draftPatch
@@ -1378,20 +1590,38 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       const summary = selected ? referenceSummary(selected) : createdById.get(id) || null
       return summary ? [summary] : []
     })
+    const bopbopVideoErrors: string[] = []
+    if (type === 'video' && strict && isBopbopSeedanceVideoModelKey(effectiveRawModelKey)) {
+      const imageCount = summaries.filter((item) => item.type === 'image').length
+      const videoCount = summaries.filter((item) => item.type === 'video').length
+      const audioCount = summaries.filter((item) => item.type === 'audio').length
+      const lowerRes = selectedResolution.trim().toLowerCase()
+      if (effectiveOmniReferenceTaskType === 'edit' && inputMode === 'text') {
+        if (videoCount !== 1 || imageCount > 0 || audioCount > 0) {
+          bopbopVideoErrors.push('当前模型编辑模式仅支持 1 个参考视频，不支持图片或音频参考。')
+        }
+        if (lowerRes === '1080p' || lowerRes === '4k') {
+          bopbopVideoErrors.push('当前模型编辑模式仅支持 480p 或 720p 分辨率。')
+        }
+      } else if (videoCount > 0 && (lowerRes === '1080p' || lowerRes === '4k')) {
+        bopbopVideoErrors.push(`当前模型在 ${selectedResolution} 分辨率下不支持参考视频，请切换为 480p 或 720p。`)
+      }
+    }
     return [
       ...validateCanvasReferenceMedia(effectiveInputSchema, summaries, {
         enforceMinimums: strict,
         requireKnownAudioDuration: false,
       }),
       ...(type === 'video' && strict ? validateVideoReferenceMediaCombination(summaries, {
-        allowAudioOnly: isSeedance25VideoModelKey(modelKey),
+        allowAudioOnly: supportsAudioOnlyReference,
       }) : []),
+      ...bopbopVideoErrors,
     ]
   }
 
-  // One-click matching selects project assets named in the prompt (official
-  // names and aliases) and wires them as references. Additive: existing wires
-  // and manual references are never removed.
+  // One-click matching selects assets already present on this canvas by their
+  // official names and aliases. It never queries the project asset library or
+  // creates a new canvas node.
   const autoMatchReferences = async () => {
     if (!onMatchPromptMaterials || autoMatching) return
     const text = prompt.trim()
@@ -1405,16 +1635,14 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     const stale = () => controller.signal.aborted
       || autoMatchContextRef.current !== autoMatchContext
     try {
-      const query = new URLSearchParams({ projectId, scope: 'current-project', limit: '500' })
-      const materials = await fetchAllFrameosMaterials(query, controller.signal)
-      if (stale()) return
-      if (promptRef.current.trim() !== startPrompt) {
-        setAutoMatchNotice('提示词已变化，请重新点击一键匹配。')
-        return
-      }
-      const hits = matchCanvasPromptAssets(text, materials, mentionAllowedTypes)
+      const canvasMaterials = referenceNodes.flatMap((canvasNode) => {
+        if (canvasNode.id === node.id) return []
+        const material = canvasNodeAsMatchMaterial(canvasNode, projectId)
+        return material ? [material] : []
+      })
+      const hits = matchCanvasPromptAssets(text, canvasMaterials, mentionAllowedTypes)
       if (hits.length === 0) {
-        setAutoMatchNotice('提示词中没有匹配到项目资产（正式名或别名）。')
+        setAutoMatchNotice('当前画布中没有匹配到可用资产（正式名或别名）。')
         return
       }
       const result = onMatchPromptMaterials(hits.map((hit) => hit.material), (references) => {
@@ -1441,10 +1669,10 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       ].filter(Boolean).join('，')
       const detail = skipped ? `（${skipped}）` : `：${names}${hits.length > 4 ? ' 等' : ''}`
       setAutoMatchNotice(result.added > 0 || result.restored > 0
-        ? `已匹配 ${result.matched} 个资产，新连线 ${result.added} 条${result.restored ? `，恢复引用 ${result.restored} 个` : ''}${detail}`
+        ? `已匹配 ${result.matched} 个画布资产，新连线 ${result.added} 条${result.restored ? `，恢复引用 ${result.restored} 个` : ''}${detail}`
         : skipped
-          ? `已有 ${result.matched} 个匹配资产在引用中${detail}`
-          : `匹配到 ${result.matched} 个资产，均已在引用中${detail}`)
+          ? `已有 ${result.matched} 个匹配画布资产在引用中${detail}`
+          : `匹配到 ${result.matched} 个画布资产，均已在引用中${detail}`)
     } catch (matchError) {
       if (stale()) return
       setAutoMatchNotice(matchError instanceof Error ? matchError.message : '一键匹配失败，请重试。')
@@ -1475,7 +1703,15 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     if (mentionAsset.section === 'library' && mentionAsset.material) {
       const material = mentionAsset.material
       if (bindsReference) {
-        const existingNode = referenceNodes.find((item) => item.id !== node.id && item.data.materialId === material.id)
+        const existingNode = referenceNodes.find((item) => (
+          item.id !== node.id
+          && item.data.materialId === material.id
+          && (
+            referenceNodeIds.includes(item.id)
+            || pausedReferenceIds.includes(item.id)
+            || incomingNodes.some((wired) => wired.id === item.id)
+          )
+        )) || referenceNodes.find((item) => item.id !== node.id && item.data.materialId === material.id)
         if (existingNode) {
           const previewIds = mergeCanvasReferenceNodeIds(referenceNodeIds, existingNode.id)
           const preErrors = referenceErrors(previewIds, false)
@@ -1498,11 +1734,12 @@ export const CanvasGenerator = memo(function CanvasGenerator({
           }
         }
       }
-      nodeId = onSelectLibraryMaterial(material) || undefined
-      if (!nodeId) {
+      const selectedNodeId = onSelectLibraryMaterial(material)
+      if (!selectedNodeId) {
         setError('素材未能引用到当前生成节点，请检查素材类型和模型引用上限。')
         return false
       }
+      nodeId = selectedNodeId
       if (bindsReference && !referenceNodes.some((item) => item.id === nodeId)) {
         const createdSummary = materialReferenceSummary(nodeId, material)
         if (createdSummary) createdSummaries.push(createdSummary)
@@ -1514,9 +1751,16 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       draftUserEditRef.current = true
       return
     }
+    if (!nodeId) {
+      setError('素材未能引用到当前生成节点，请检查素材类型和模型引用上限。')
+      return false
+    }
     const nextReferenceNodeIds = mergeCanvasReferenceNodeIds(referenceNodeIds, nodeId)
     const errors = referenceErrors(nextReferenceNodeIds, false, createdSummaries)
     if (errors.length > 0) { setError(errors[0]); return false }
+    if (pausedReferenceIds.includes(nodeId)) {
+      setPausedReferenceIds((current) => current.filter((id) => id !== nodeId))
+    }
     rememberMentionSelection(nodeId, asset.name)
     setError(null)
     setPrompt(nextPrompt)
@@ -1600,6 +1844,26 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     setEditorChecked([])
     setEditorNotice((enabled ? '已恢复 ' : '已暂停 ') + ids.length + ' 项')
   }
+  const deleteReference = (reference: CanvasFlowNode) => {
+    const id = reference.id
+    draftUserEditRef.current = true
+    setReferenceNodeIds(current => current.filter(item => item !== id))
+    setPausedReferenceIds(current => current.filter(item => item !== id))
+    // Keep the user's words, but unlink resolved @ tokens so submit cannot re-add the asset.
+    const plan = planCanvasPromptMentions([prompt], mentionAssets, mentionBinding, mentionSelections)
+    let unlinked = prompt
+    for (const match of scanPromptMentions(prompt, plan.targets.keys()).reverse()) {
+      const asset = match.name && plan.targets.get(match.name.toLocaleLowerCase())
+      if (asset && (asset.id === id || (asset.section === 'library' && asset.materialId && asset.materialId === reference.data.materialId))) {
+        unlinked = unlinked.slice(0,match.start) + unlinked.slice(match.start + 1)
+      }
+    }
+    if (unlinked !== prompt) setPrompt(unlinked)
+    setMentionSelections(current => current.filter(item => item.nodeId !== id))
+    setEditorChecked(current => current.filter(item => item !== id))
+    onRemoveReference?.(id)
+    setEditorNotice(`已移除「${reference.data.title || '素材'}」的引用，源节点保留`)
+  }
   const removeReference = (reference: CanvasFlowNode) => {
     if (managesReferences) applyEditorReferences([reference.id], false)
     else if (onRemoveReference && wiredReferenceIds.has(reference.id)) onRemoveReference(reference.id)
@@ -1614,6 +1878,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   useEffect(() => {
     const ids = injectionRef.current.ids || []
     if (ids.length === 0) return
+    let accepted = false
     setReferenceNodeIds(changeDraftField((current) => {
       const next = [...current]
       for (const id of ids) if (!next.includes(id)) next.push(id)
@@ -1621,8 +1886,15 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       const errors = injectionRef.current.validate(next, false)
       if (errors.length > 0) { setError(errors[0]); return current }
       setError(null)
+      accepted = true
       return next
     }))
+    if (accepted) {
+      const injected = new Set(ids)
+      setPausedReferenceIds((current) => (
+        current.some((id) => injected.has(id)) ? current.filter((id) => !injected.has(id)) : current
+      ))
+    }
     // 只有新的注入批次才需要合并，签名保证同一批不会重复触发。
   }, [injectedSignature])
 
@@ -1633,9 +1905,12 @@ export const CanvasGenerator = memo(function CanvasGenerator({
    * mention names travel with each node so the server can compile 图片N.
    */
   const bindPromptMentions = async (texts: string[]): Promise<
-    | { ok: true; ids: string[]; created: CanvasReferenceMediaSummary[]; names: Record<string, string[]> }
+    | { ok: true; ids: string[]; created: CanvasReferenceMediaSummary[]; names: Record<string, string[]>; unpausedIds: string[] }
     | { ok: false; error: string }
   > => {
+    if (isWan3VideoModel) {
+      return { ok: true, ids: referenceNodeIds, created: [], names: {}, unpausedIds: [] }
+    }
     let plan = planCanvasPromptMentions(texts, mentionAssets, mentionBinding, mentionSelections)
     if (plan.unknown.length > 0 && !libraryReady) {
       let library: CanvasMentionAsset[]
@@ -1650,18 +1925,20 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       return { ok: false, error: unknownPromptMentionMessage(describeUnknownPromptMentions(plan.unknown)) }
     }
 
-    const referencedNodeFor = (materialId: string) => referenceNodeIds.find((id) => (
-      referenceNodes.find((item) => item.id === id)?.data.materialId === materialId
-    ))
+    const referencedNodeFor = (materialId: string) => {
+      const normalized = materialId.trim()
+      if (!normalized) return undefined
+      const match = (id: string) => referenceNodes.find((item) => item.id === id)?.data.materialId?.trim() === normalized
+      return referenceNodeIds.find(match) ?? pausedReferenceIds.find(match)
+    }
     let ids = referenceNodeIds
     const pending: Array<{ placeholder: string; material: FrameosMaterialItem }> = []
     const created: CanvasReferenceMediaSummary[] = []
     const names = new Map<string, string[]>()
     const paused = new Set(pausedReferenceIds.filter((id) => !referenceNodeIds.includes(id)))
-    const activeMaterials = new Set(referenceNodes.filter((item) => referenceNodeIds.includes(item.id)).map((item) => item.data.materialId))
-    const pausedMaterials = new Set(referenceNodes.filter((item) => paused.has(item.id) && !activeMaterials.has(item.data.materialId)).map((item) => item.data.materialId))
+    const unpausedIds: string[] = []
+    const unpausedNames: string[] = []
     for (const { asset, names: mentionNames } of plan.mentioned) {
-      if (asset.section === 'library' ? asset.materialId && pausedMaterials.has(asset.materialId) : paused.has(asset.id)) continue
       let nodeId: string | undefined = asset.section === 'library' ? undefined : asset.id
       if (!nodeId && asset.materialId) nodeId = referencedNodeFor(asset.materialId)
       if (!nodeId && asset.material) {
@@ -1674,11 +1951,24 @@ export const CanvasGenerator = memo(function CanvasGenerator({
         created.push(summary)
       }
       if (!nodeId) return { ok: false, error: `素材「${asset.name}」未能引用到当前生成节点，请重新选择该素材。` }
+      if (paused.has(nodeId)) {
+        if (!unpausedIds.includes(nodeId)) unpausedIds.push(nodeId)
+        const displayName = mentionNames[0] || asset.name
+        if (displayName && !unpausedNames.includes(displayName)) unpausedNames.push(displayName)
+      }
       ids = mergeCanvasReferenceNodeIds(ids, nodeId)
       names.set(nodeId, [...new Set([...(names.get(nodeId) || []), ...mentionNames])])
     }
     const limitErrors = referenceErrors(ids, false, created)
-    if (limitErrors.length > 0) return { ok: false, error: limitErrors[0] }
+    if (limitErrors.length > 0) {
+      if (unpausedNames.length > 0) {
+        return {
+          ok: false,
+          error: `${limitErrors[0]}（提示词中的 @${unpausedNames.slice(0, 3).join('、@')} 当前处于「已暂停」，请先在「管理引用」暂停其他未用素材或删去多余 @ 引用）`,
+        }
+      }
+      return { ok: false, error: limitErrors[0] }
+    }
 
     for (const { placeholder, material } of pending) {
       const nodeId = onSelectLibraryMaterial(material)
@@ -1692,27 +1982,54 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       names.delete(placeholder)
       names.set(nodeId, [...new Set([...(names.get(nodeId) || []), ...placeholderNames])])
     }
-    return { ok: true, ids, created, names: Object.fromEntries(names) }
+    return { ok: true, ids, created, names: Object.fromEntries(names), unpausedIds }
   }
 
-  const submit = async () => {
+  const lastQuick = useRef<CanvasMentionAsset | null>(null)
+  useEffect(() => {
+    if (!quickAsset || quickAsset === lastQuick.current || loadingConfig) return
+    lastQuick.current = quickAsset
+    consumeQuickAsset?.()
+    selectMentionAsset(quickAsset, prompt)
+  }, [quickAsset, loadingConfig])
+
+  const videoText = useMemo(() => videoTextPlan(prompt, type === 'video' ? incomingNodes : [], videoPrefixPrompt, globalStylePrompt), [type, incomingNodes, prompt, videoPrefixPrompt, globalStylePrompt])
+  const textReferences = videoText.text.length ? <div className="lm-video-texts nodrag nowheel" aria-label="文本引用">
+    {videoText.text.map(source => {
+      const value = source.data.text?.trim() || ''
+      const prefix = source.id === videoPrefixNodeId
+      const style = source.id === globalStyleNodeId
+      const included = !!value && (videoText.body === value || videoText.body.split('\n\n').includes(value))
+      const status = prefix ? '全画布前置' : style ? '全局风格' : !value ? '空文本' : !videoText.body ? '作为正文' : included ? '已在正文' : '仅参考'
+      return <div key={source.id} className="lm-video-text-row">
+        <Type/><span title={source.data.title || '文本节点'}>{source.data.title || '文本节点'}</span>
+        <small>{status}</small><div title={value}>{value || '请先编辑文本节点'}</div>
+        {value && videoText.body && !prefix && !style && !included ? <button type="button" onClick={()=>setPrompt(changeDraftValue(`${prompt.trim()}\n\n${value}`))}>插入正文</button> : null}
+        {onToggleVideoPrefix && <button type="button" disabled={!prefix && !value} aria-pressed={prefix} title={prefix ? '取消当前画布所有视频的统一前置提示词' : '将此文本放在当前画布所有视频提示词最前面'} onClick={()=>onToggleVideoPrefix(source.id,!prefix)}>{prefix ? '取消前置' : '设为统一前置'}</button>}
+      </div>
+    })}
+  </div> : null
+  const submit = async (createComparison = false, multi = false) => {
     if (!generationAllowed) { setError(generationDisabledReason || '当前账号不可生成'); return }
     const upstreamText = incomingNodes
       .filter((item) => item.type === 'text' || item.type === 'note' || item.data.mediaType === 'text')
       .map((item) => item.data.text?.trim() || '')
       .filter(Boolean)
       .join('\n\n')
-    const cleanPrompt = prompt.trim() || upstreamText
+    const cleanPrompt = type === 'video' ? videoText.prompt : prompt.trim() || upstreamText
     if (!cleanPrompt) { setError('请输入提示词，或连接一个文本节点。'); return }
     if (!modelKey) { setError('暂无可用生成模型，请先在服务配置中接入。'); return }
     if (currentModel?.raw?.available === false) { setError(currentModel.raw.unavailableReason || '3D 模型服务尚未配置。'); return }
     if (superresolveResolutionError) { setError(superresolveResolutionError); return }
     if (imageEditModelUnavailable) { setError('当前图片模型不支持蒙版重绘，请在管理平台接入并选择支持 Inpaint 的模型。'); return }
     if (submitting) return
+    if (type==='video' && activeMedia.some(n=>n.data.__canvasUnhydrated)) {setError('正在读取引用素材，请稍后再试');return}
+    if(type==='video' && voicePlan.audio.length>(effectiveInputSchema?.audio.max ?? 0)){setError('超出当前模型音频参考上限');return}
     let submitReferenceNodeIds = referenceNodeIds
+    let submitPausedReferenceIds = pausedReferenceIds
     let createdReferences: CanvasReferenceMediaSummary[] = []
     let referenceMentionNames: Record<string, string[]> | undefined
-    if (bindsMentionReferences) {
+    if (bindsMentionReferences && !isWan3VideoModel) {
       setSubmitting(true)
       const binding = await bindPromptMentions([
         cleanPrompt,
@@ -1724,6 +2041,11 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       createdReferences = binding.created
       if (Object.keys(binding.names).length > 0) referenceMentionNames = binding.names
       if (submitReferenceNodeIds !== referenceNodeIds) setReferenceNodeIds(submitReferenceNodeIds)
+      if (binding.unpausedIds.length > 0) {
+        const unpaused = new Set(binding.unpausedIds)
+        submitPausedReferenceIds = pausedReferenceIds.filter((id) => !unpaused.has(id))
+        setPausedReferenceIds(submitPausedReferenceIds)
+      }
     }
     const submitReferenceSummaries = submitReferenceNodeIds === referenceNodeIds
       ? selectedReferenceSummaries
@@ -1739,7 +2061,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
         quality,
         duration,
         ...(fps !== null ? { fps } : {}),
-        generateAudio,
+        generateAudio: effectiveGenerateAudio,
       })
       const mediaErrors = referenceErrors(submitReferenceNodeIds, true, createdReferences)
       const validationError = requiredErrors[0] || mediaErrors[0]
@@ -1760,8 +2082,13 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       if (node.data.__canvasUnhydrated !== true) {
         onDraftChangeRef.current({
           ...draftPatch,
-          prompt: cleanPrompt,
-          generation: { ...draftPatch.generation, referenceNodeIds: submitReferenceNodeIds, referenceSummary: submitReferenceSummaries },
+          prompt: type === 'video' ? prompt : cleanPrompt,
+          generation: {
+            ...draftPatch.generation,
+            referenceNodeIds: submitReferenceNodeIds,
+            referenceSummary: submitReferenceSummaries,
+            pausedReferenceNodeIds: submitPausedReferenceIds,
+          },
         })
       }
     })
@@ -1769,12 +2096,14 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     const submitOmniReferenceTaskType = type === 'video'
       && inputMode === 'text'
       && submitHasReferenceVideo
-      && isSeedance25VideoModelKey(modelKey)
+      && supportsOmniVideoTaskMode
       && omniReferenceTaskType !== 'auto'
       ? omniReferenceTaskType
       : undefined
     try {
-      await onGenerate({
+      const request: CanvasGenerateRequest = {
+        createComparison,
+        ...(type === 'video' ? {videoDraft: prompt,providerControlsSound} : {}),
         ...buildCanvasGenerateRequest({
           nodeId: node.id,
           type,
@@ -1791,7 +2120,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
           duration,
           ...(fps !== null ? { fps } : {}),
           ...(superresolveTarget ? { superresolveTarget } : {}),
-          generateAudio,
+          generateAudio: currentModel?.raw?.supportGenerateAudio === true ? generateAudio : false,
           count,
           storyboard,
           audioMode,
@@ -1803,7 +2132,12 @@ export const CanvasGenerator = memo(function CanvasGenerator({
           model3dPose,
         }),
         ...(submitOmniReferenceTaskType ? { omniReferenceTaskType: submitOmniReferenceTaskType } : {}),
-      })
+        ...(supportsOmniVideoTaskMode ? { supportsOmniReferenceTaskMode: true } : {}),
+      }
+      if (multi) {
+        persistDraft()
+        onCompareModels?.(request, availableModels.map(m => m.raw as ModelOption))
+      } else await onGenerate(request)
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : '生成提交失败')
     } finally {
@@ -1929,6 +2263,10 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     const next = mergePickedReferenceIds(referenceNodeIds, pickedIds)
     const errors = referenceErrors(next, false)
     if (errors.length > 0) return errors[0]
+    const picked = new Set(pickedIds)
+    if (pausedReferenceIds.some((id) => picked.has(id))) {
+      setPausedReferenceIds((current) => current.filter((id) => !picked.has(id)))
+    }
     setError(null)
     setReferenceNodeIds(next)
     draftUserEditRef.current = true
@@ -1961,6 +2299,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
     : type === 'video'
       ? `${isOmniVideoEditMode ? '自适应(编辑)' : aspectRatio === 'adaptive' ? '自适应' : aspectRatio} · ${superresolveTarget ? superresolveParameterSummary : resolutionLabel(selectedResolution || '默认')} · ${isOmniVideoEditMode ? '跟随原时长' : `${duration}s`}${fps !== null ? ` · ${fps}FPS` : ''}`
       : ''
+  const submitDisabled = !generationAllowed || submitting || Boolean(superresolveResolutionError) || availableModels.length === 0 || currentModel?.raw?.available === false || imageEditModelUnavailable || (type === 'audio' && audioMode === 'tts' && !audioVoice)
   const editor = (
     <aside ref={panelRef} className={`nori-canvas-generator${fullscreen ? ' is-fullscreen' : viewportLayerTarget ? ' is-node-anchored' : ''}`} data-editor-mode={fullscreen ? 'expanded' : 'anchored'} data-canvas-editor-resized={editorSize ? 'true' : undefined} style={editorSize ? { width: fullscreen ? editorSize.width : panelWidth, height: editorSize.height } : fullscreen ? undefined : { width: panelWidth }} onPointerDown={(event) => event.stopPropagation()} onWheel={keepWheelInEditor}>
       <div className="nori-canvas-generator-scroll">
@@ -1981,12 +2320,13 @@ export const CanvasGenerator = memo(function CanvasGenerator({
       </div>
 
       <div className="nori-canvas-generator-content">
+      {textReferences}
       {type === 'image' || type === 'video' || type === 'audio' ? (
         <div className="nori-canvas-generator-refs">
           <span className="nori-canvas-generator-refs-label">引用素材</span>
           {type === 'image' && !isPanorama ? <button type="button" className="nori-canvas-generator-entry" title={storyboard ? '故事版模式下不可使用聚焦' : displayedReferenceNodes.length > 0 ? '框选画面局部作为聚焦参考' : '请先添加或连接一张图片'} disabled={storyboard || displayedReferenceNodes.length === 0} onClick={onFocus}><Focus /><span>聚焦</span></button> : null}
           {type === 'image' && !isPanorama ? <button type="button" className={`nori-canvas-generator-entry${storyboard ? ' is-active' : ''}`} onClick={toggleStoryboard}><LayoutGrid /><span>故事版</span></button> : null}
-          {visibleReferenceThumbnails.map((incoming) => <ReferenceThumb key={incoming.id} node={incoming} pauseOnly={managesReferences} previewEnabled={referencePreviewEnabled} selected={referenceNodeIds.includes(incoming.id)} wired={wiredReferenceIds.has(incoming.id)} order={referenceOrderLabels.get(incoming.id) || null} onToggle={() => managesReferences ? applyEditorReferences([incoming.id], false) : toggleReferenceNode(incoming)} onRemove={() => removeReference(incoming)} onToggleVoice={onToggleReferenceVoice ? () => onToggleReferenceVoice(incoming.id) : undefined} />)}
+          {visibleReferenceThumbnails.map((incoming) => <ReferenceThumb key={incoming.id} node={type==='video'?{...incoming,data:{...incoming.data,voiceDetached:!canSendVoice || !carries(node.data.shotVoices,voiceSource(incoming))}}:incoming} pauseOnly={managesReferences} previewEnabled={referencePreviewEnabled} selected={referenceNodeIds.includes(incoming.id)} wired={wiredReferenceIds.has(incoming.id)} order={referenceOrderLabels.get(incoming.id) || null} onToggle={() => managesReferences ? applyEditorReferences([incoming.id], false) : toggleReferenceNode(incoming)} onRemove={() => removeReference(incoming)} onToggleVoice={type==='video' && canSendVoice && onToggleReferenceVoice ? () => toggleVoice(incoming) : undefined} />)}
           {managesReferences && activeReferenceThumbnails.length > 6 ? (
             <button type="button" className="nori-canvas-generator-entry" aria-expanded={referencesExpanded}
               aria-label={referencesExpanded ? '收起引用缩略图' : `展开其余 ${activeReferenceThumbnails.length - 6} 项引用缩略图`}
@@ -1995,7 +2335,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
             </button>
           ) : null}
           {referencePickerType ? <button ref={referenceAddRef} type="button" className={`nori-canvas-generator-ref-add${referenceMenuOpen ? ' is-active' : ''}`} title="添加引用素材（无需连线）" aria-label="添加引用素材" aria-haspopup="menu" aria-expanded={referenceMenuOpen} onClick={() => setReferenceMenuOpen((open) => !open)}><Plus /><span aria-hidden="true">参考</span></button> : null}
-          {onMatchPromptMaterials && shouldBindCanvasMentionReference(type) ? <button type="button" className="nori-canvas-generator-entry" title="按提示词中出现的资产名/别名，一键引用项目资产并自动连线（不影响已有引用）" aria-label="一键匹配引用" disabled={autoMatching} onClick={() => { void autoMatchReferences() }}><Sparkles /><span>{autoMatching ? '匹配中…' : '一键匹配'}</span></button> : null}
+          {onMatchPromptMaterials && shouldBindCanvasMentionReference(type) ? <button type="button" className="nori-canvas-generator-entry" title="按提示词中出现的资产名/别名，一键引用当前画布已有资产并自动连线（不影响已有引用）" aria-label="一键匹配引用" disabled={autoMatching} onClick={() => { void autoMatchReferences() }}><Sparkles /><span>{autoMatching ? '匹配中…' : '一键匹配'}</span></button> : null}
           {displayedReferenceNodes.length > 0 ? <label className="nori-canvas-generator-sound nori-canvas-reference-preview-toggle">
             <input type="checkbox" role="switch" checked={referencePreviewEnabled} onChange={(event) => setReferencePreviewEnabled(event.target.checked)} />
             <span>放大模式</span>
@@ -2018,13 +2358,13 @@ export const CanvasGenerator = memo(function CanvasGenerator({
         </div>
       ) : null}
       {autoMatchNotice ? <p className="nori-canvas-generator-automatch-notice" role="status">{autoMatchNotice}</p> : null}
-      {characterVoiceHint ? <p className={`nori-canvas-generator-voice-hint${characterVoiceHintTone}`}>{characterVoiceHint}</p> : null}
+      {voicePanel}
       {showOmniReferenceTaskSelector ? (
         <div className="nori-canvas-model3d-options" style={{ flexWrap: 'wrap', gap: '6px 10px' }}>
           <div className="nori-canvas-model3d-option">
             <span id="nori-canvas-omni-task-label">参考视频模式</span>
             <div role="group" aria-labelledby="nori-canvas-omni-task-label">
-              {OMNI_REFERENCE_TASK_MODES.map((mode) => (
+              {allowedOmniTaskModes.map((mode) => (
                 <button
                   key={mode.value}
                   type="button"
@@ -2087,8 +2427,8 @@ export const CanvasGenerator = memo(function CanvasGenerator({
 
       {(type === 'video' || type === 'image') && <div className="canvas-editor-reference-panel nodrag nowheel">
         <div className="canvas-editor-reference-header">
-          <span>本次发送 {referenceNodeIds.length} 项 · 已暂停 {editorRows.filter((reference) => !editorActiveIds.has(reference.id)).length} 项</span>
-          <button type="button" onClick={() => openReferenceDialog('manage')}>管理引用 <small>{editorRows.length}</small></button>
+          <span>{textReferences ? `文本 ${videoText.text.length} 项 · 媒体 ` : '本次发送 '}{referenceNodeIds.length} 项 · 已暂停 {editorRows.filter((reference) => !editorActiveIds.has(reference.id)).length} 项</span>
+          <button type="button" onClick={() => openReferenceDialog('manage')}>管理引用 <small>{editorRows.length + videoText.text.length}</small></button>
           <button type="button" onClick={() => openReferenceDialog('payload')}>查看传参</button>
         </div>
         {createPortal(<dialog ref={editorDialogRef} className="canvas-editor-manager" aria-labelledby={referenceDialogTitleId}
@@ -2107,14 +2447,18 @@ export const CanvasGenerator = memo(function CanvasGenerator({
           <header><div><h2 id={referenceDialogTitleId}>{editorView === 'payload' ? '传参预览' : '管理引用'}</h2><small>{editorView === 'payload' ? '当前已选引用与生成参数' : '调整本次使用的素材'}</small></div><button type="button" onClick={() => editorDialogRef.current?.close()}>{editorView === 'payload' ? '关闭' : '完成'}</button></header>
           {editorView === 'payload' ? <div className="canvas-editor-payload">
             <dl className="canvas-editor-payload-model"><div><dt>模型</dt><dd>{currentModel?.label || modelKey || '未选择'}</dd></div><div><dt>画面参数</dt><dd>{[isOmniVideoEditMode ? '自适应（跟随参考视频）' : aspectRatio, selectedResolution, type === 'video' ? (isOmniVideoEditMode ? '跟随原时长（4–30s）' : duration + ' 秒') : null].filter(Boolean).join(' · ')}</dd></div>{showOmniReferenceTaskSelector ? <div><dt>参考视频模式</dt><dd>{OMNI_REFERENCE_TASK_MODES.find((mode) => mode.value === omniReferenceTaskType)?.label || '自动'}</dd></div> : null}</dl>
+            {type === 'video' && <><h3>视频提示词 · 前置、正文、全局风格</h3><pre className="lm-video-payload">{videoText.preview || '暂无提示词'}</pre></>}
+            {type==='video' && <><h3>音频参考预览 · {voicePlan.audio.length} 条</h3>{voicePanel}<small>预计音频字段 · 使用素材 ID 代替临时地址</small><pre className="lm-video-payload">{JSON.stringify({voiceDetachedMaterialIds:voicePlan.detached,...voiceFields},null,2)}</pre><small>根据当前引用计算，继承音色及提交时新增的素材由服务器解析。</small></>}
             <h3>参考素材 · {referenceNodeIds.length} 项</h3>
             {referenceNodeIds.length ? <ol className="canvas-editor-scroll canvas-editor-payload-list" tabIndex={0} aria-label="发送顺序">
               {referenceNodeIds.map((id, index) => {
                 const reference = referenceNodes.find((item) => item.id === id)
                 return <li key={id}><span className="canvas-editor-order">{index + 1}</span><strong>{reference?.data.title || '素材不可用'}</strong><small>{reference ? editorReferenceRole(reference, index) : ''}</small></li>
               })}
-            </ol> : <p>本次没有参考素材</p>}
+            </ol> : <p>本次没有媒体素材</p>}
           </div> : <>
+          {textReferences}
+          {textReferences && <strong>媒体素材</strong>}
           <div className="canvas-editor-filters">
             <div className="canvas-editor-tabs" aria-label="按发送状态筛选">
               {[['active', '本次发送', referenceNodeIds.length], ['paused', '已暂停', editorRows.filter((reference) => !editorActiveIds.has(reference.id)).length], ['all', '全部', editorRows.length]].map(([key, label, count]) => <button key={key} type="button" aria-pressed={editorTab === key} onClick={() => { setEditorTab(String(key)); setEditorChecked([]); setEditorNotice('') }}>{label} {count}</button>)}
@@ -2140,7 +2484,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
             <span>{editorChecked.length ? '已选 ' + editorChecked.length + ' 项' : editorVisible.length + ' 项'}</span>
           </div>
           <div className="canvas-editor-scroll" tabIndex={0} aria-label="引用列表">
-          {editorVisible.length === 0 && <p className="canvas-editor-empty">没有符合条件的素材</p>}
+          {editorVisible.length === 0 && <p className="canvas-editor-empty">{textReferences ? '没有符合条件的媒体素材' : '没有符合条件的素材'}</p>}
           {editorVisible.map((reference) => {
           const index = referenceNodeIds.indexOf(reference.id)
           const active = index >= 0
@@ -2153,6 +2497,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
             <span className="canvas-editor-order">{active ? index + 1 : '—'}</span>
             <div className="canvas-editor-row-title"><strong>{reference.data.title}</strong><small>{role} · {wired ? '已连线' : '未连线'}</small></div>
             <button type="button" onClick={() => applyEditorReferences([reference.id], !active)}>{active ? '暂停使用' : '恢复使用'}</button>
+            <button type="button" title="解除当前节点的引用和连线，保留源节点及素材" onClick={() => deleteReference(reference)}>删除引用</button>
           </div>
         })}
           </div>
@@ -2250,7 +2595,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
           }}>
           <span><small>{currentModel?.label || (loadingConfig ? '正在加载模型…' : '暂无可用模型')}</small></span><ChevronDown />
         </button>
-        {editorModelOpen && <ViewportPopover anchorRef={editorModelTrigger} onClose={() => setEditorModelOpen(false)} preferredSide="above" width={282} maxHeight={340} role="menu" aria-label="生成模型" className="nori-canvas-parameter-popover canvas-editor-generation-popover canvas-editor-model-popover">
+        {editorModelOpen && <ViewportPopover anchorRef={editorModelTrigger} onClose={() => setEditorModelOpen(false)} preferredSide="above" width={282} maxHeight={340} role="menu" aria-label="生成模型" className="nori-canvas-parameter-popover canvas-editor-generation-popover canvas-editor-model-popover fos-viewport-theme">
           <div className="canvas-editor-popover-title">生成模型</div>
           <div className="canvas-editor-model-options" ref={editorModelOptions} onKeyDown={(event) => {
             if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
@@ -2268,7 +2613,16 @@ export const CanvasGenerator = memo(function CanvasGenerator({
               const status = inpaintUnsupported ? '不支持蒙版重绘' : unavailable ? (model.raw?.healthStatus === 'unhealthy' ? '服务异常' : '未配置') : ''
               return <button key={model.key} type="button" role="menuitemradio" aria-checked={modelKey === model.key}
                 disabled={inpaintUnsupported || unavailable} onClick={() => {
-                  setModelKey(changeGenerationSetting(model.key))
+                  const nextKey = model.key
+                  const switchingModel = nextKey !== modelKey
+                  setModelKey(changeGenerationSetting(nextKey))
+                  if (type === 'video' && model.raw?.supportGenerateAudio === true) {
+                    const prevSupportsAudio = currentModel?.raw?.supportGenerateAudio === true
+                    if (!prevSupportsAudio || (switchingModel && userExplicitlyMutedModelKeyRef.current !== nextKey)) {
+                      userExplicitlyMutedModelKeyRef.current = null
+                      setGenerateAudio(changeGenerationSetting(true))
+                    }
+                  }
                   setEditorModelOpen(false)
                   editorModelTrigger.current?.focus()
                 }}>
@@ -2281,7 +2635,14 @@ export const CanvasGenerator = memo(function CanvasGenerator({
         {(type === 'image' || type === 'video') ? <button ref={parameterTriggerRef} type="button" className={`nori-canvas-parameter-trigger${moreOpen ? ' is-active' : ''}`} aria-label="生成参数" aria-haspopup="dialog" aria-expanded={moreOpen} onClick={() => { setEditorModelOpen(false); setMoreOpen((value) => !value) }}><SlidersHorizontal /><span><b>生成参数</b><small>{parameterSummary}</small></span><ChevronDown /></button> : null}
         </div>
         <div className="nori-canvas-generator-submit-row">
-        {type === 'video' ? <label className="nori-canvas-generator-sound" title={currentModel?.raw?.supportGenerateAudio ? '默认生成有声视频，可按需关闭' : '当前模型不支持生成声音'}><input type="checkbox" checked={generateAudio} disabled={!currentModel?.raw?.supportGenerateAudio} onChange={(event) => { setGenerateAudio(changeGenerationSetting(event.target.checked)) }} /><span>生成声音</span></label> : null}
+        {type === 'video' && onOpenHistory && Boolean(node.data.history?.length || node.data.historyCount) ? <button type="button" className="nori-canvas-compare-button" onClick={onOpenHistory}>生成历史</button> : null}
+        {type==='video' && providerControlsSound ? <span className="nori-canvas-generator-sound">{soundPolicy === 'default-on' ? '声音默认开启' : '声音由模型决定'}</span> : type === 'video' ? <label className="nori-canvas-generator-sound" title={currentModel?.raw?.supportGenerateAudio ? '默认生成有声视频，可按需关闭' : '当前模型不支持生成声音'}><input type="checkbox" checked={Boolean(currentModel?.raw?.supportGenerateAudio && generateAudio)} disabled={!currentModel?.raw?.supportGenerateAudio} onChange={(event) => {
+          const next = event.target.checked
+          if (currentModel?.raw?.supportGenerateAudio === true) {
+            userExplicitlyMutedModelKeyRef.current = next ? null : currentModel.key
+          }
+          setGenerateAudio(changeGenerationSetting(next))
+        }} /><span>生成声音</span></label> : null}
         {quotable ? (
           <span
             className={`nori-canvas-generator-quote${quoteError ? ' is-error' : ''}${quoteLoading ? ' is-loading' : ''}`}
@@ -2291,17 +2652,19 @@ export const CanvasGenerator = memo(function CanvasGenerator({
             {quoteError ? '暂无法报价' : quote ? <><span className="sr-only">预计消耗</span>{quotePoints}<span className="sr-only">积分</span></> : quoteLoading ? '…' : '—'}
           </span>
         ) : null}
-        <button type="button" className="nori-canvas-generate-button" aria-busy={submitting} disabled={!generationAllowed || submitting || Boolean(superresolveResolutionError) || availableModels.length === 0 || currentModel?.raw?.available === false || imageEditModelUnavailable || (type === 'audio' && audioMode === 'tts' && !audioVoice)} onClick={() => void submit()} title={superresolveResolutionError || (!generationAllowed ? generationDisabledReason || '当前账号不可生成' : imageEditModelUnavailable ? '当前模型不支持蒙版重绘' : currentModel?.raw?.available === false ? currentModel.raw.unavailableReason || '服务未配置' : type === 'audio' && audioMode === 'tts' && !audioVoice ? '请先在资产库创建并选择音色' : '生成')}>{submitting ? <LoaderCircle className="animate-spin" /> : <ArrowUp />}<span>{submitting ? '提交中…' : '生成'}</span></button>
+        {onCompareModels && !node.data.processType && !storyboard && (type === 'image' || type === 'video') ? <button type="button" className="nori-canvas-compare-button" disabled={submitDisabled} onClick={() => void submit(false, true)}>多模型对比</button> : null}
+        {type === 'video' && shouldCreateVideoComparison(node) ? <button type="button" className="nori-canvas-compare-button" disabled={submitDisabled} onClick={() => void submit(true)}>生成对照</button> : null}
+        <button type="button" className="nori-canvas-generate-button" aria-busy={submitting} disabled={submitDisabled} onClick={() => void submit()} title={superresolveResolutionError || (!generationAllowed ? generationDisabledReason || '当前账号不可生成' : imageEditModelUnavailable ? '当前模型不支持蒙版重绘' : currentModel?.raw?.available === false ? currentModel.raw.unavailableReason || '服务未配置' : type === 'audio' && audioMode === 'tts' && !audioVoice ? '请先在资产库创建并选择音色' : '生成')}>{submitting ? <LoaderCircle className="animate-spin" aria-label="提交中" /> : <span>生成</span>}</button>
         </div>
       </div>
 
       {moreOpen && (type === 'image' || type === 'video') ? (
-        <ViewportPopover anchorRef={parameterTriggerRef} onClose={() => setMoreOpen(false)} preferredSide="above" width={420} maxHeight={420} lockAnchorWhileOpen role="dialog" aria-label="生成参数设置" className="nori-canvas-generator-more nori-canvas-parameter-popover canvas-editor-generation-popover">
+        <ViewportPopover anchorRef={parameterTriggerRef} onClose={() => setMoreOpen(false)} preferredSide="above" width={420} maxHeight={420} lockAnchorWhileOpen role="dialog" aria-label="生成参数设置" className="nori-canvas-generator-more nori-canvas-parameter-popover canvas-editor-generation-popover fos-viewport-theme">
           <div className="nori-canvas-generator-parameter-grid">
             <div className="nori-canvas-parameter-field is-full">
               <span className="nori-canvas-parameter-label" id="nori-canvas-parameter-aspect-label">画面比例{isOmniVideoEditMode ? <small style={{ marginLeft: 6, opacity: 0.75 }}>（编辑模式跟随参考视频）</small> : null}</span>
               <div className="nori-canvas-parameter-aspects" role="group" aria-labelledby="nori-canvas-parameter-aspect-label" style={isOmniVideoEditMode ? { opacity: 0.55 } : undefined}>
-                {(isPanorama ? [CANVAS_PANORAMA_ASPECT_RATIO] : type === 'image' ? CANVAS_IMAGE_ASPECT_RATIOS : videoAspectRatios).map((value) => {
+                {(isPanorama ? [CANVAS_PANORAMA_ASPECT_RATIO] : type === 'image' ? (imageAspectRatios.length > 0 ? imageAspectRatios : CANVAS_IMAGE_ASPECT_RATIOS) : videoAspectRatios).map((value) => {
                   const thumbnail = aspectRatioThumbnail(value)
                   const locked = isPanorama || (type === 'video' && videoAspectRatios.length === 1)
                   return (
@@ -2324,7 +2687,7 @@ export const CanvasGenerator = memo(function CanvasGenerator({
                 ))}
               </div>
             </div> : null}
-            {superresolveTarget ? <p className="text-[12px] leading-5 text-white/55">{superresolveResolutionError || <>模型按 {resolutionLabel(superresolveGenerationResolution!)} 生成并计费，完成后自动超分到 {resolutionLabel(superresolveTarget)}；本地超分不另收积分。</>}</p> : null}
+            {superresolveTarget ? <p className="text-[12px] leading-5 text-[var(--fos-text-3)]">{superresolveResolutionError || <>模型按 {resolutionLabel(superresolveGenerationResolution!)} 生成并计费，完成后自动超分到 {resolutionLabel(superresolveTarget)}；本地超分不另收积分。</>}</p> : null}
             {type === 'image' ? (
               <div className="nori-canvas-parameter-field">
                 <span className="nori-canvas-parameter-label" id="nori-canvas-parameter-count-label">{storyboard ? '分镜数量' : '生成数量'}</span>
@@ -2398,9 +2761,9 @@ export const CanvasGenerator = memo(function CanvasGenerator({
   if (fullscreen || compactEditor) return createPortal(editor, viewportLayerTarget)
   return (
     <ViewportPortal>
-      <div ref={anchorRef} className="nori-canvas-generator-anchor nodrag nowheel nopan">
+      <CanvasGeneratorViewportAnchor node={node} panelRef={panelRef}>
         {editor}
-      </div>
+      </CanvasGeneratorViewportAnchor>
     </ViewportPortal>
   )
 })

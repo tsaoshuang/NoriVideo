@@ -1,0 +1,19 @@
+.lm-role-card,.lm-scene-card { min-width:0 }
+.lm-role-controls { display:flex;align-items:center;justify-content:center;gap:3px;margin:3px 0 }
+.lm-branch-tools .lm-materials section .lm-role-controls button {
+  width:auto; min-width:0; min-height:26px; flex-direction:row; gap:7px; padding:4px;
+  color:var(--shelf-muted); font-size:12px; line-height:18px;
+}
+.lm-branch-tools .lm-materials section .lm-role-controls button:hover:not(:disabled) {background:var(--shelf-focus);color:var(--shelf-active)}
+.lm-branch-tools .lm-materials section .lm-role-controls button:first-child:not(:only-child) {flex:none}
+.lm-role-controls button span {font-size:inherit;min-width:0;width:auto}
+.lm-role-controls button svg {position:static;background:none;color:var(--shelf-icon);padding:0;width:15px;height:15px}
+.lm-shot-voices>div { display:flex;align-items:center;gap:5px }
+.lm-shot-voices { margin:6px 10px;padding:4px 8px;border:1px solid var(--dm-line);border-radius:8px;font-size:12px;flex:none }
+.lm-shot-voices>div { min-height:31px;justify-content:flex-end }
+.lm-shot-voices>div+div {border-top:1px solid var(--dm-line)}
+.lm-shot-voices :is(strong,span) {margin-right:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lm-shot-voices button {display:inline-flex;align-items:center;gap:4px;font-size:11px;color:inherit;background:var(--dm-bg-2);border:1px solid var(--dm-line);padding:3px 6px;border-radius:5px;cursor:pointer;flex:none}
+.lm-shot-voices button svg {width:14px;height:14px}
+.lm-shot-voices button:hover,.lm-shot-voices button[aria-pressed=true] {color:rgb(var(--nori-primary-text,159 179 255));background:#7798ea20}
+.lm-shot-voices small {color:var(--dm-dim)}

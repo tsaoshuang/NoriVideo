@@ -2,11 +2,11 @@ import type { NoriResolvedTheme } from '@/lib/theme/useNoriTheme'
 
 export function canvasThemeColors(theme: NoriResolvedTheme) {
   return theme === 'light' ? {
-    background: 'rgba(91,103,245,.18)',
-    edge: '#9aa0c4',
-    minimapMask: 'rgba(245,246,250,.7)',
-    minimapMaskStroke: '#5b67f5',
-    minimapStroke: '#5b67f5',
+    background: 'rgba(23,24,28,.16)',
+    edge: '#8e9098',
+    minimapMask: 'rgba(246,246,243,.72)',
+    minimapMaskStroke: '#2a6fbf',
+    minimapStroke: '#2a6fbf',
   } : {
     background: 'rgba(163,172,255,.12)',
     edge: 'rgba(163,172,255,.4)',

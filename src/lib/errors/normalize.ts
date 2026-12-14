@@ -143,7 +143,8 @@ function inferCodeFromMessage(message: string): UnifiedErrorCode | null {
     return explicitMatch[1]
   }
 
-  const statusMatch = message.match(/\bstatus\s+(\d{3})\b/)
+  const statusMatch = message.match(/\bstatus\s+(\d{3})\b/i)
+    || message.match(/HTTP_ERROR\((\d{3})\)/i)
   if (statusMatch) {
     const parsedStatus = Number.parseInt(statusMatch[1] || '', 10)
     if (Number.isFinite(parsedStatus)) {
@@ -192,12 +193,30 @@ function inferCodeFromPrismaCode(prismaCode: string): UnifiedErrorCode {
   return 'INTERNAL_ERROR'
 }
 
+function isPrismaClientError(input: unknown, rawMessage: string): boolean {
+  if (input && typeof input === 'object') {
+    const name = typeof (input as { name?: unknown }).name === 'string'
+      ? (input as { name: string }).name
+      : (input as { constructor?: { name?: string } }).constructor?.name || ''
+    if (name.startsWith('PrismaClient')) return true
+  }
+  return /invalid\s+`?prisma\./i.test(rawMessage) || rawMessage.includes('ConnectorError(')
+}
+
+function safePrismaUserMessage(code: UnifiedErrorCode): string {
+  if (code === 'CONFLICT') return '数据已存在或已被更新，请刷新后重试。'
+  if (code === 'NOT_FOUND') return '请求的数据不存在或已被删除。'
+  if (code === 'EXTERNAL_ERROR') return '数据服务暂时繁忙，请稍后重试。'
+  return '数据服务异常，请稍后重试。'
+}
+
 export function normalizeAnyError(input: unknown, options: NormalizeOptions = {}): NormalizedError {
   const fallbackCode = options.fallbackCode || DEFAULT_ERROR_CODE
   const errorLike = (input || {}) as ErrorLike
   const message = toMessage(errorLike.message ?? input)
   const lowerMessage = toLowerMessage(message)
   const provider = typeof errorLike.provider === 'string' ? errorLike.provider : null
+  const isApiContext = options.context === 'api'
 
   if (input instanceof TypeError) {
     if (lowerMessage === 'terminated' || containsAny(lowerMessage, ['aborted', 'socket hang up'])) {
@@ -212,13 +231,16 @@ export function normalizeAnyError(input: unknown, options: NormalizeOptions = {}
 
   const prismaCode = getPrismaErrorCode(input)
   if (prismaCode) {
+    const unified = inferCodeFromPrismaCode(prismaCode)
     return buildNormalizedError(
-      inferCodeFromPrismaCode(prismaCode),
-      message || `Database request failed (${prismaCode})`,
-      {
-        prismaCode,
-        ...(options.details || {}),
-      },
+      unified,
+      isApiContext ? safePrismaUserMessage(unified) : (message || `Database request failed (${prismaCode})`),
+      isApiContext
+        ? (options.details || null)
+        : {
+            prismaCode,
+            ...(options.details || {}),
+          },
       provider,
     )
   }
@@ -226,7 +248,16 @@ export function normalizeAnyError(input: unknown, options: NormalizeOptions = {}
   if (isLikelyPrismaDisconnectError(input)) {
     return buildNormalizedError(
       'EXTERNAL_ERROR',
-      message || 'Database connection unavailable',
+      isApiContext ? safePrismaUserMessage('EXTERNAL_ERROR') : (message || 'Database connection unavailable'),
+      options.details,
+      provider,
+    )
+  }
+
+  if (isPrismaClientError(input, message)) {
+    return buildNormalizedError(
+      'INTERNAL_ERROR',
+      isApiContext ? safePrismaUserMessage('INTERNAL_ERROR') : message,
       options.details,
       provider,
     )

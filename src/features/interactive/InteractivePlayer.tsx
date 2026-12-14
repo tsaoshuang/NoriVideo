@@ -7,6 +7,7 @@ import { equipCosmetic, recordShopReward } from '@/lib/interactive/achievements'
 import { STORY_KIND_LABEL } from '@/lib/interactive/compile'
 import {
   advanceRun,
+  carriedPermanent,
   initialVariables,
   isOptionOpen,
   isPermanentVariable,
@@ -331,9 +332,17 @@ export function InteractivePlayer({ program, mode, aspectRatio, title, projectId
     setContinueNotice(null)
   }
 
+  const currentPermanent = useCallback(() => ({
+    ...readPermanentValues(storage, storageKey, program.variables),
+    ...permanent,
+    ...carriedPermanent(program.variables, run.vars),
+  }), [permanent, program.variables, run.vars, storage, storageKey])
+
   const switchEntry = (nextEntry: string) => {
+    const nextPermanent = currentPermanent()
+    setPermanent(nextPermanent)
     setEntryId(nextEntry)
-    setRun(begin(nextEntry))
+    setRun(begin(nextEntry, preset, nextPermanent))
     setStopId((id) => id + 1)
     setAttempt(0)
     closeSheet()
@@ -386,11 +395,13 @@ export function InteractivePlayer({ program, mode, aspectRatio, title, projectId
 
   /** Loading a save replaces the run at its stop; restoreRun never re-applies that segment's effects. */
   const loadSnapshot = (snapshot: StoryRunSnapshot) => {
-    const restored = restoreRun(program, snapshot, { permanent })
+    const nextPermanent = currentPermanent()
+    const restored = restoreRun(program, snapshot, { permanent: nextPermanent })
     if (!restored) {
       setSheetNotice('这个存档已失效，剧情可能已经更新')
       return
     }
+    setPermanent(nextPermanent)
     closeSheet()
     setRun(restored)
     setStopId((id) => id + 1)
@@ -418,12 +429,14 @@ export function InteractivePlayer({ program, mode, aspectRatio, title, projectId
     setPrompt(null)
     setPromptMode('none')
     if (!shown) return
-    const restored = restoreRun(program, shown.snapshot, { permanent })
+    const nextPermanent = currentPermanent()
+    const restored = restoreRun(program, shown.snapshot, { permanent: nextPermanent })
     if (!restored) {
       records.setSaves((prev) => (prev.auto ? { ...prev, auto: null } : prev))
       setContinueNotice('上次的进度已失效，将从头开始')
       return
     }
+    setPermanent(nextPermanent)
     setRun(restored)
     setStopId((id) => id + 1)
     setAttempt(0)
@@ -447,7 +460,7 @@ export function InteractivePlayer({ program, mode, aspectRatio, title, projectId
   return createPortal(
     <>
       <div className={`nori-player-turn${turn === 1 ? ' is-turned' : ''}`} ref={frameRef} style={turnStyle}>
-      <div className={`nori-player nori-force-dark${compact ? ' is-compact' : ''}`} role="dialog" aria-modal="true" aria-label={`试玩：${title}`}
+      <div className={`nori-player${compact ? ' is-compact' : ''}`} role="dialog" aria-modal="true" aria-label={`试玩：${title}`}
         onKeyDown={(event) => {
           event.stopPropagation()
           if (event.key !== 'Escape') return

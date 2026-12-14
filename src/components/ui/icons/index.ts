@@ -3,6 +3,7 @@ export { iconRegistry, type AppIconName } from './registry'
 export { IconGradientDefs } from './custom'
 export { RatioPreviewIcon, type RatioPreviewIconProps } from './RatioPreviewIcon'
 export { OrganizeLayoutIcon, type OrganizeLayoutKind } from './OrganizeLayoutIcon'
+export { Sun, Moon } from './ThemeIcons'
 export type { IconComponent, IconProps } from './ph/createIcon'
 
 export { default as Send } from './ph/paper-plane-tilt'

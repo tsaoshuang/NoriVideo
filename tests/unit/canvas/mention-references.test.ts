@@ -540,6 +540,37 @@ describe('canvas prompt mention planning', () => {
     expect(plan.unknown).toEqual([])
     expect(plan.mentioned[0]?.asset.id).toBe('picked')
   })
+
+  it('keeps paused wired inputs discoverable in @mention planning without marking them bound until unpaused', () => {
+    const referenceNodes = [
+      node('target', 'video', '生成结果'),
+      node('active-img', 'image', '林夏', { contentUrl: '/active.webp', materialId: 'mat-active' }),
+      node('paused-img', 'image', '雨夜街巷', { contentUrl: '/paused.webp', materialId: 'mat-paused' }),
+    ]
+    const directMentionNodeIds = new Set(['active-img', 'paused-img'])
+    const assets = buildCanvasMentionAssets(referenceNodes, 'target', ['image'], directMentionNodeIds)
+    const activeOnlyBinding = {
+      nodeIds: new Set(['active-img']),
+      materialIds: new Set(['mat-active']),
+    }
+
+    const plan = planCanvasPromptMentions(['@林夏 站在 @雨夜街巷'], assets, activeOnlyBinding)
+    expect(plan.unknown).toEqual([])
+    expect(plan.mentioned.map(({ asset }) => asset.id)).toEqual(['active-img', 'paused-img'])
+
+    const boundNames = new Set<string>()
+    for (const [name, asset] of plan.targets) {
+      const bound = asset.section === 'library'
+        ? Boolean(asset.materialId && activeOnlyBinding.materialIds.has(asset.materialId))
+        : activeOnlyBinding.nodeIds.has(asset.id)
+      if (bound) boundNames.add(name)
+    }
+    const parts = splitPromptMentionParts('@林夏 站在 @雨夜街巷', assets, { boundNames, flagUnknown: true })
+    expect(parts.filter((part) => part.mention).map(({ text, state }) => [text, state])).toEqual([
+      ['@林夏', 'bound'],
+      ['@雨夜街巷', 'unbound'],
+    ])
+  })
 })
 
 describe('mention highlight states', () => {
@@ -560,5 +591,19 @@ describe('mention highlight states', () => {
   it('does not flag unknown mentions until the library has loaded', () => {
     const parts = splitPromptMentionParts('@旧角色 走路', [], { boundNames: new Set() })
     expect(parts).toEqual([{ text: '@旧角色 走路', mention: false }])
+  })
+
+  it('highlights all @asset mentions uniformly when highlightAllMentions is enabled and stops before CJK punctuation', () => {
+    const text = '【开场】@林知夏少女时期、@周叔 护着 @粗陶罐”｜镜头2｜联系 test@example.com'
+    const parts = splitPromptMentionParts(text, [{ name: '高小满' }], {
+      highlightAllMentions: true,
+      extraNames: ['林知夏少女时期'],
+    })
+    expect(parts.filter((part) => part.mention).map((part) => part.text)).toEqual([
+      '@林知夏少女时期',
+      '@周叔',
+      '@粗陶罐',
+    ])
+    expect(parts.map((part) => part.text).join('')).toBe(text)
   })
 })

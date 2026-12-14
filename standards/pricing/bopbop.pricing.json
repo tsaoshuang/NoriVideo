@@ -1,0 +1,239 @@
+[
+  {
+    "apiType": "image",
+    "provider": "bopbop",
+    "modelId": "gpt-image-2.5",
+    "pricing": {
+      "mode": "flat",
+      "flatAmount": 0.03
+    }
+  },
+  {
+    "apiType": "image",
+    "provider": "bopbop",
+    "modelId": "gpt-image-2.5-sunburst",
+    "pricing": {
+      "mode": "flat",
+      "flatAmount": 0.01
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bopbop",
+    "modelId": "seedance2.0",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 1.0
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 1.4
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 3.65
+        },
+        {
+          "when": {
+            "resolution": "4k"
+          },
+          "amount": 7.85
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bopbop",
+    "modelId": "seedance2.0-fast",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 0.6
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 0.95
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bopbop",
+    "modelId": "seedance2.0-mini",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 0.45
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 0.7
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bopbop",
+    "modelId": "seedance2.5",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 1.55
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 2.3
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 4.15
+        },
+        {
+          "when": {
+            "resolution": "4k"
+          },
+          "amount": 9.45
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bopbop",
+    "modelId": "seedance2.5-flash",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 1.05
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 1.55
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bopbop",
+    "modelId": "happywan",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 0.8
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 1.45
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 2.6
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bopbop",
+    "modelId": "happywan-nv",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 0.6
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 1.1
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 1.85
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bopbop",
+    "modelId": "happywan-fixed-nv",
+    "pricing": {
+      "mode": "capability",
+      "unit": "request",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 5.5
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 10
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 16.7
+        }
+      ]
+    }
+  }
+]

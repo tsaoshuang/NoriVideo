@@ -469,7 +469,7 @@ async function findEmptyCanvasPoint(page, pane) {
     for (let y = box.y + box.height - 40; y > box.y + 80; y -= 40) {
       for (let x = box.x + 40; x < box.x + box.width - 40; x += 80) {
         const element = document.elementFromPoint(x, y)
-        if (element && !element.closest('.react-flow__node, .nori-canvas-generator, .react-flow__minimap, .nori-canvas-viewport-controls, .nori-canvas-dialog, [role="menu"], .nori-canvas-menu-portal')) return { x, y }
+        if (element?.closest('.react-flow__pane') && !element.closest('.react-flow__node, .nori-canvas-generator, .react-flow__minimap, .nori-canvas-viewport-controls, .nori-canvas-dialog, [role="menu"], .nori-canvas-menu-portal, .nori-canvas-chrome, .canvas-workspace-tools, .canvas-workspace-footer, .nori-canvas-node-toolbar')) return { x, y }
       }
     }
     return null
@@ -789,7 +789,7 @@ try {
   await comparison.locator('.nori-story-bar').waitFor()
   await comparisonGenerator.locator('textarea[role="combobox"]').fill('雨停之后，角色转身看向镜头')
   const comparisonSubmission = comparison.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/generate'))
-  await comparisonGenerator.getByRole('button', { name: '生成', exact: true }).click()
+  await comparisonGenerator.getByRole('button', { name: '生成对照', exact: true }).click()
   const comparisonRequest = (await comparisonSubmission).postDataJSON()
   await comparison.waitForFunction(() => document.querySelectorAll('.react-flow__node').length === 22)
   assert.notEqual(comparisonRequest.nodeId, 'gen-1')
@@ -838,7 +838,7 @@ try {
   await failedComparison.locator('.nori-story-bar').waitFor()
   await failedGenerator.locator('textarea[role="combobox"]').fill('保留原镜头的失败重试')
   failedComparison.failNextVideoGeneration()
-  await failedGenerator.getByRole('button', { name: '生成', exact: true }).click()
+  await failedGenerator.getByRole('button', { name: '生成对照', exact: true }).click()
   await failedComparison.getByText('模拟生成提交失败', { exact: true }).waitFor()
   await failedComparison.waitForFunction(() => document.querySelectorAll('.react-flow__node').length === 21)
   assert.equal(await failedComparison.locator('.react-flow__node[data-id="gen-1"] video').count(), 0, 'A failed comparison must keep the original video poster-first')
@@ -847,7 +847,7 @@ try {
   assert.equal(await failedComparison.locator('.react-flow__edge').count(), 1, 'A failed comparison must remove only its inherited input')
   await failedGenerator.locator('textarea[role="combobox"]').fill('失败后重新提交对照镜头')
   const retrySubmission = failedComparison.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/generate'))
-  await failedGenerator.getByRole('button', { name: '生成', exact: true }).click()
+  await failedGenerator.getByRole('button', { name: '生成对照', exact: true }).click()
   const retryRequest = (await retrySubmission).postDataJSON()
   await failedComparison.getByText('对照视频已提交，原视频和输入连线已保留', { exact: true }).waitFor()
   await failedComparison.locator(`.react-flow__node[data-id="${retryRequest.nodeId}"]`).waitFor()
@@ -1064,7 +1064,9 @@ try {
 
   const twoStep = await open({ width: 1440, height: 900 }, '?first=1&globalstyle=1')
   await twoStep.locator('.nori-canvas-generator').waitFor()
-  await twoStep.locator('.react-flow__pane').click({ position: { x: 700, y: 780 } })
+  const paneBox = await twoStep.locator('.react-flow__pane').boundingBox()
+  const firstEmpty = await findEmptyCanvasPoint(twoStep, paneBox)
+  await twoStep.mouse.click(firstEmpty.x, firstEmpty.y)
   await twoStep.waitForFunction(() => !document.querySelector('.nori-canvas-generator'))
   const nearNode = twoStep.locator('.react-flow__node[data-id="image-near"]')
   const nearBox = await nearNode.boundingBox()
@@ -1078,7 +1080,8 @@ try {
   await twoStep.mouse.click(nearBox.x + nearBox.width / 2, nearBox.y + nearBox.height / 2)
   await twoStep.locator('.nori-canvas-generator').waitFor()
   assert.ok(await twoStep.locator('.nori-canvas-generator').isVisible(), 'The second click on the same node opens the generator')
-  await twoStep.locator('.react-flow__pane').click({ position: { x: 1030, y: 720 } })
+  const secondEmpty = await findEmptyCanvasPoint(twoStep, paneBox)
+  await twoStep.mouse.click(secondEmpty.x, secondEmpty.y)
   await twoStep.waitForFunction(() => !document.querySelector('.nori-canvas-generator'))
   await twoStep.waitForTimeout(600)
   await twoStep.mouse.click(nearBox.x + nearBox.width / 2, nearBox.y + nearBox.height / 2)
@@ -1101,7 +1104,7 @@ try {
   await styledGenerator.locator('.nori-canvas-global-style').waitFor()
   await styledGenerator.locator('textarea[role="combobox"]').fill('全局风格的对照镜头')
   const styledSubmission = styledComparison.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/generate'))
-  await styledGenerator.getByRole('button', { name: '生成', exact: true }).click()
+  await styledGenerator.getByRole('button', { name: '生成对照', exact: true }).click()
   const styledGenerate = (await styledSubmission).postDataJSON()
   await styledComparison.getByText('对照视频已提交，原视频和输入连线已保留', { exact: true }).waitFor()
   assert.notEqual(styledGenerate.nodeId, 'gen-1')
@@ -1255,6 +1258,21 @@ try {
     const page = await open(viewport)
     const generator = page.locator('.nori-canvas-generator')
     await generator.waitFor()
+    await page.evaluate(() => new Promise((resolve) => {
+      const read = () => document.querySelector('.react-flow__viewport')?.style.transform || ''
+      let prev = ''
+      let stable = 0
+      const start = performance.now()
+      const tick = () => {
+        const current = read()
+        const moved = Boolean(current && current !== 'translate(0px, 0px) scale(1)')
+        stable = moved && current === prev ? stable + 1 : 0
+        prev = current
+        if (stable >= 3 || performance.now() - start > 900) return resolve()
+        requestAnimationFrame(tick)
+      }
+      requestAnimationFrame(tick)
+    }))
     await bounded(generator, 'Generator')
     await bounded(generator.getByRole('button', { name: '生成参数', exact: true }), 'Parameters button')
     await bounded(generator.getByRole('button', { name: '生成', exact: true }), 'Generate button')
@@ -1351,9 +1369,9 @@ try {
     await parameters.getByLabel('视频时长', { exact: true }).blur()
     assert.equal(await parameters.getByLabel('视频时长', { exact: true }).inputValue(), '30', 'Blurring an empty duration must keep the current setting')
     await parameters.getByLabel('视频时长', { exact: true }).fill('8')
-    await parameters.getByRole('button', { name: '关闭生成参数' }).click()
+    await generator.getByRole('button', { name: '生成参数', exact: true }).click()
     assert.equal(await parameters.count(), 0)
-    assert.ok((await generator.locator('.nori-canvas-parameter-trigger').textContent()).includes('8s'))
+    assert.ok((await generator.getByRole('button', { name: '生成参数', exact: true }).textContent()).includes('8s'))
     await generator.getByRole('button', { name: '生成参数', exact: true }).click()
     assert.equal(await parameters.getByLabel('视频时长', { exact: true }).inputValue(), '8', 'Reopening the popover must show the committed duration in the number box')
     assert.equal(await parameters.getByLabel('视频时长滑杆').inputValue(), '8', 'Reopening the popover must mount the thumb at the committed duration')
@@ -1365,13 +1383,19 @@ try {
     const aspectGroup = parameters.getByRole('group', { name: '画面比例' })
     await aspectGroup.getByRole('button', { name: '9:16' }).click()
     assert.equal(await aspectGroup.getByRole('button', { name: '9:16' }).getAttribute('aria-pressed'), 'true')
-    const modeGroup = parameters.getByRole('group', { name: '生成模式' })
+    const modeGroup = generator.getByRole('group', { name: '视频生成方式' })
+    const openParameters = async () => {
+      await generator.getByRole('button', { name: '生成参数', exact: true }).click()
+      await parameters.waitFor()
+    }
     await modeGroup.getByRole('button', { name: '首尾帧' }).click()
-    await page.waitForFunction(() => document.querySelector('.nori-canvas-parameter-trigger')?.textContent?.includes('adaptive'))
+    await page.waitForFunction(() => document.querySelector('button[aria-label="生成参数"]')?.textContent?.includes('自适应'))
+    await openParameters()
     assert.equal(await aspectGroup.getByRole('button', { name: '自适应' }).getAttribute('aria-pressed'), 'true', 'First/last frame mode must clamp the ratio to adaptive')
     await parameters.getByLabel('视频时长', { exact: true }).fill('6')
     await parameters.getByLabel('视频时长', { exact: true }).blur()
     await modeGroup.getByRole('button', { name: '全能参考' }).click()
+    await openParameters()
     await aspectGroup.getByRole('button', { name: '9:16' }).waitFor()
     assert.equal(await aspectGroup.getByRole('button', { name: '9:16' }).getAttribute('aria-pressed'), 'true', 'Returning to all-reference mode must restore the remembered ratio')
     assert.equal(await parameters.getByLabel('视频时长', { exact: true }).inputValue(), '8', 'Returning to all-reference mode must restore the remembered duration')
@@ -1382,16 +1406,20 @@ try {
     await parameters.getByLabel('视频时长滑杆').blur()
     assert.equal(await parameters.getByLabel('视频时长滑杆').inputValue(), '9', 'Blurring the slider after a mode restore must not rewind the thumb')
     await modeGroup.getByRole('button', { name: '首尾帧' }).click()
-    await page.waitForFunction(() => document.querySelector('.nori-canvas-parameter-trigger')?.textContent?.includes('adaptive'))
+    await page.waitForFunction(() => document.querySelector('button[aria-label="生成参数"]')?.textContent?.includes('自适应'))
+    await openParameters()
     assert.equal(await parameters.getByLabel('视频时长', { exact: true }).inputValue(), '6', 'First/last frame mode must restore its own remembered duration')
     await modeGroup.getByRole('button', { name: '全能参考' }).click()
+    await openParameters()
     await aspectGroup.getByRole('button', { name: '9:16' }).waitFor()
     assert.equal(await parameters.getByLabel('视频时长', { exact: true }).inputValue(), '9', 'All-reference mode must keep its latest duration across round trips')
     await modeGroup.getByRole('button', { name: '图生视频' }).click()
+    await openParameters()
     assert.equal(await aspectGroup.getByRole('button', { name: '9:16' }).getAttribute('aria-pressed'), 'true', 'Image-to-video keeps the shared ratio list')
     await modeGroup.getByRole('button', { name: '全能参考' }).click()
+    await openParameters()
     await aspectGroup.getByRole('button', { name: '16:9' }).click()
-    await parameters.getByRole('button', { name: '关闭生成参数' }).click()
+    await generator.getByRole('button', { name: '生成参数', exact: true }).click()
     cases.push('parameter popover: duration slider + per-mode parameter memory')
     if (viewport.width === 1280 && viewport.height === 720) {
       const triggerBox = await generator.getByRole('button', { name: '生成参数', exact: true }).boundingBox()
@@ -1422,7 +1450,7 @@ try {
       assert.equal(await parameters.getByLabel('视频时长', { exact: true }).inputValue(), '6', 'An unsupported typed second must snap to the nearest supported value')
       const sparseTriggerBox = await generator.getByRole('button', { name: '生成参数', exact: true }).boundingBox()
       assert.ok(sparseTriggerBox && Math.abs(sparseTriggerBox.x - anchorLeft) < 1, 'Capability changes must not shift the parameter anchor')
-      await parameters.getByRole('button', { name: '关闭生成参数' }).click()
+      await generator.getByRole('button', { name: '生成参数', exact: true }).click()
       page.setDurationOptions(null)
       await page.reload()
       await generator.waitFor()
@@ -1458,7 +1486,11 @@ try {
     assert.equal(await characterSubmenu.evaluate((element) => element.parentElement === document.body), true, 'The category submenu must portal beside the root menu')
     const submenuBox = await characterSubmenu.boundingBox()
     const menuBox = await mentions.boundingBox()
-    assert.ok(submenuBox && menuBox && submenuBox.x + submenuBox.width <= menuBox.x + 1, 'The submenu must sit beside the root menu without covering it')
+    assert.ok(
+      submenuBox && menuBox && (submenuBox.x + submenuBox.width <= menuBox.x + 1 || submenuBox.x >= menuBox.x + menuBox.width - 1),
+      'The submenu must sit beside the root menu without covering it',
+    )
+    await bounded(characterSubmenu, '@ category submenu')
     const nodeCountBeforeLibrary = await page.locator('.react-flow__node').count()
     const edgeCountBeforeLibrary = await page.locator('.react-flow__edge').count()
     await characterSubmenu.getByRole('option', { name: /林夏/ }).click()
@@ -1569,13 +1601,13 @@ try {
     assert.equal(await page.locator('.nori-canvas-surface').evaluate((element) => element.classList.contains('is-panning')), true, 'Holding Space must arm the grabbing cursor')
     await page.mouse.down()
     await page.mouse.move(panStart.x - 90, panStart.y + 45, { steps: 8 })
-    assert.equal(await page.locator('.nori-canvas-marquee').count(), 0, 'Space panning must never draw the custom marquee')
+    assert.equal(await page.locator('.nori-canvas-marquee').isVisible(), false, 'Space panning must never draw the custom marquee')
     assert.equal(await page.locator('.react-flow__pane').evaluate((element) => getComputedStyle(element).cursor), 'grabbing', 'Panning must show the grabbing cursor')
     await page.waitForFunction((before) => document.querySelector('.react-flow__viewport')?.style.transform !== before, viewportBeforePan)
     assert.notEqual(await page.locator('.react-flow__viewport').first().evaluate((element) => element.style.transform), viewportBeforePan, 'Space+left drag must actually pan')
     await page.mouse.up()
     await page.keyboard.up('Space')
-    assert.equal(await page.locator('.nori-canvas-marquee').count(), 0, 'Releasing a Space pan must not leave a marquee')
+    assert.equal(await page.locator('.nori-canvas-marquee').isVisible(), false, 'Releasing a Space pan must not leave a marquee')
     assert.equal(await page.locator('.nori-canvas-surface').evaluate((element) => element.classList.contains('is-panning')), false, 'Releasing Space must restore the default cursor')
 
     const middlePanStart = { x: pane.x + pane.width - 140, y: pane.y + 400 }
@@ -1613,7 +1645,7 @@ try {
     await page.mouse.move(marqueeStart.x - 100, marqueeStart.y - 80, { steps: 5 })
     await page.locator('.nori-canvas-marquee').waitFor()
     await page.mouse.up()
-    assert.equal(await page.locator('.nori-canvas-marquee').count(), 0)
+    assert.equal(await page.locator('.nori-canvas-marquee').isVisible(), false)
     // The marquee resolves its covered elements on the next frame; a person cannot click inside that frame.
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     assert.equal(await page.locator('.react-flow__node.selected').count(), selectionBefore, 'An empty marquee must preserve existing selections')
@@ -1631,7 +1663,7 @@ try {
     await page.mouse.move(pane.x + pane.width - 35, pane.y + 220)
     await page.mouse.down()
     await page.mouse.move(pane.x + pane.width - 90, pane.y + 260, { steps: 5 })
-    assert.equal(await page.locator('.nori-canvas-marquee').count(), 1, 'Space typed into an editor must not enable canvas panning')
+    assert.equal(await page.locator('.nori-canvas-marquee').isVisible(), true, 'Space typed into an editor must not enable canvas panning')
     assert.equal(await page.locator('.react-flow__viewport').first().evaluate((element) => element.style.transform), afterEditorSpace)
     await page.mouse.up()
 
@@ -1642,7 +1674,7 @@ try {
     await page.evaluate(() => window.dispatchEvent(new Event('blur')))
     await page.mouse.up()
     await page.keyboard.up('Space')
-    assert.equal(await page.locator('.nori-canvas-marquee').count(), 0, 'Window blur must not strand the Space gesture state')
+    assert.equal(await page.locator('.nori-canvas-marquee').isVisible(), false, 'Window blur must not strand the Space gesture state')
     await page.mouse.click(pane.x + pane.width - 35, pane.y + 220, { button: 'right' })
     await page.mouse.click(pane.x + pane.width - 35, pane.y + 220, { button: 'right' })
     await page.getByRole('menu', { name: '画布操作' }).waitFor()
@@ -1833,7 +1865,7 @@ try {
   for (const viewport of [{ width: 1024, height: 600 }, { width: 768, height: 480 }, { width: 390, height: 700 }]) {
     for (const kind of ['history', 'revisions', 'asset', 'workflow', 'management', 'image-edit', 'image-grid', 'image-focus', 'image-upscale', 'video-upscale', 'video-subtitles', 'image-preview', 'video-preview', 'video-preview-readonly', 'model3d', 'studio', 'panorama']) {
       const page = await open(viewport, `?view=dialogs&kind=${kind}`)
-      const panel = page.locator('.nori-canvas-dialog, .nori-canvas-media-preview, .nori-canvas-studio-dialog, .nori-canvas-panorama-dialog').first()
+      const panel = page.locator('.nori-canvas-dialog, .nori-canvas-history-dialog, .nori-canvas-media-preview, .nori-canvas-studio-dialog, .nori-canvas-panorama-dialog').first()
       await panel.waitFor()
       await bounded(panel, `${kind} modal`)
       assert.equal(await panel.evaluate((el) => el.scrollWidth > el.clientWidth + 2), false, `${kind}: no horizontal content clipping`)
@@ -1845,7 +1877,7 @@ try {
         assert.equal(await panel.getByRole('button', { name: '标记关键帧', exact: true }).isDisabled(), true, 'Read-only preview must not add keyframe markers')
       }
       if (kind === 'history') {
-        const text = panel.locator('.nori-canvas-history-prompt p').first()
+        const text = panel.locator('.canvas-history-prompt').first()
         assert.equal(await text.evaluate((el) => el.scrollHeight > el.clientHeight + 1), false, 'History prompt must not be line-clamped')
       }
       if (kind === 'studio') {

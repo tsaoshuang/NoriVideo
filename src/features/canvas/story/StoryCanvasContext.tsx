@@ -17,13 +17,13 @@ export const STORY_NODE_ICONS: Record<StoryNodeType, IconComponent> = {
 }
 
 export const STORY_NODE_HUES: Record<StoryNodeType, string> = {
-  story_entry: '#34d399',
-  story_scene: '#a78bfa',
-  story_choice: '#f472b6',
-  story_condition: '#38bdf8',
-  story_exit: '#fb923c',
-  story_ending: '#fbbf24',
-  story_interaction: '#a3e635',
+  story_entry: 'var(--story-hue-entry, #34d399)',
+  story_scene: 'var(--story-hue-scene, #a78bfa)',
+  story_choice: 'var(--story-hue-choice, #f472b6)',
+  story_condition: 'var(--story-hue-condition, #38bdf8)',
+  story_exit: 'var(--story-hue-exit, #fb923c)',
+  story_ending: 'var(--story-hue-ending, #fbbf24)',
+  story_interaction: 'var(--story-hue-interaction, #a3e635)',
 }
 
 export type StoryCanvasInfo = {

@@ -2,13 +2,16 @@ import { logInfo as _ulogInfo, logError as _ulogError } from '@/lib/logging/core
 import { NextRequest } from 'next/server'
 import { prisma } from '@/lib/prisma'
 import archiver from 'archiver'
-import { getObjectBuffer, toFetchableUrl } from '@/lib/storage'
 import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
+import { readOwnedExportMediaBuffer } from '@/lib/media/storage-ownership'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { resolveExportScope } from '@/lib/novel-promotion/export-scope'
 
+const MAX_EXPORT_IMAGE_BYTES = 30 * 1024 * 1024
+
 interface PanelData {
+  id?: string
   panelIndex: number | null
   description: string | null
   imageUrl: string | null
@@ -102,6 +105,7 @@ export const GET = apiHandler(async (
 
   // 收集所有有图片的 panel
   interface ImageItem {
+    panelId?: string
     description: string
     imageUrl: string
     clipIndex: number
@@ -127,6 +131,7 @@ export const GET = apiHandler(async (
     for (const panel of panels) {
       if (panel.imageUrl) {
         images.push({
+          panelId: panel.id,
           description: panel.description || `镜头`,
           imageUrl: panel.imageUrl,
           clipIndex: clipIndex >= 0 ? clipIndex : 999,
@@ -156,7 +161,9 @@ export const GET = apiHandler(async (
 
   _ulogInfo(`Preparing to download ${indexedImages.length} images for project ${projectId}`)
 
-  const archive = archiver('zip', { zlib: { level: 9 } })
+  // 图片已为压缩格式，使用 level 0 避免无意义 CPU 消耗
+  const archive = archiver('zip', { zlib: { level: 0 } })
+  const workspaceOwnerId = authResult.session.user.id
 
   const stream = new ReadableStream({
     start(controller) {
@@ -172,38 +179,21 @@ export const GET = apiHandler(async (
       try {
         _ulogInfo(`Downloading image ${image.index}: ${image.imageUrl}`)
 
-        let imageData: Buffer
-        let extension = 'png'
+        const imageData = await readOwnedExportMediaBuffer({
+          rawUrl: image.imageUrl,
+          workspaceOwnerId,
+          projectId,
+          panelId: image.panelId,
+          maxBytes: MAX_EXPORT_IMAGE_BYTES,
+          timeoutMs: 60_000,
+          signal: request.signal,
+        })
         const storageKey = await resolveStorageKeyFromMediaValue(image.imageUrl)
-
-        if (image.imageUrl.startsWith('http://') || image.imageUrl.startsWith('https://')) {
-          // 外部 URL，直接下载
-          const response = await fetch(toFetchableUrl(image.imageUrl))
-          if (!response.ok) {
-            throw new Error(`Failed to fetch: ${response.statusText}`)
-          }
-          const arrayBuffer = await response.arrayBuffer()
-          imageData = Buffer.from(arrayBuffer)
-          const contentType = response.headers.get('content-type')
-          if (contentType?.includes('jpeg') || contentType?.includes('jpg')) {
-            extension = 'jpg'
-          } else if (contentType?.includes('webp')) {
-            extension = 'webp'
-          }
-        } else if (storageKey) {
-          imageData = await getObjectBuffer(storageKey)
-
-          const keyExt = storageKey.split('.').pop()?.toLowerCase()
-          if (keyExt && ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(keyExt)) {
-            extension = keyExt === 'jpeg' ? 'jpg' : keyExt
-          }
-        } else {
-          const response = await fetch(toFetchableUrl(image.imageUrl))
-          if (!response.ok) {
-            throw new Error(`Failed to fetch: ${response.statusText}`)
-          }
-          const arrayBuffer = await response.arrayBuffer()
-          imageData = Buffer.from(arrayBuffer)
+        let extension = 'png'
+        const extSource = (storageKey || image.imageUrl).split('?')[0]?.split('#')[0] || ''
+        const keyExt = extSource.split('.').pop()?.toLowerCase()
+        if (keyExt && ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(keyExt)) {
+          extension = keyExt === 'jpeg' ? 'jpg' : keyExt
         }
 
         // 文件名使用描述，清理非法字符

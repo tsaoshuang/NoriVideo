@@ -24,13 +24,12 @@ describe('actor-scoped billing records', () => {
     expect(transactionWhere(self)).toEqual({ OR: [
       { userId: 'member' },
       { userId: 'manager', type: 'consume', billingMeta: { contains: '"quotaUserId":"member"' } },
-      { userId: 'manager', type: { in: ['allocate_out', 'allocate_in'] }, description: { contains: '"counterpartId":"member"' } },
     ] })
     expect(taskWhere(self)).toEqual({ userId: 'manager', payload: { path: '$.meta.quotaUserId', equals: 'member' } })
   })
   it('only marks manager-owned rows in a member scope as manager paid', () => {
     expect(isManagerPaid({ userId: 'manager' }, self)).toBe(true)
-    expect(isManagerPaid({ userId: 'manager', type: 'allocate_out' }, self)).toBe(false)
+    expect(isManagerPaid({ userId: 'manager', type: 'allocate_out' }, self)).toBe(true)
     expect(isManagerPaid({ userId: 'member' }, self)).toBe(false)
     expect(isManagerPaid({ userId: 'manager' }, team)).toBe(false)
   })

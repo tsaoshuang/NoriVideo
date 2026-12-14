@@ -89,7 +89,8 @@
     "canvasTextGeneration": "Canvas text generation",
     "canvasStoryboardPlan": "Canvas storyboard planning",
     "toolboxAudio": "Canvas audio generation",
-    "toolboxModel3D": "Canvas 3D model generation"
+    "toolboxModel3D": "Canvas 3D model generation",
+    "exportDelivery": "Export delivery"
   },
   "stage": {
     "received": "Task received",

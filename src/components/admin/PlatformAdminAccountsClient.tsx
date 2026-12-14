@@ -11,6 +11,8 @@ import {
   DailyUsageCell,
 } from '@/components/frameos/FosAccountManagementParts'
 import { AdminAlert, AdminEmpty, AdminLoading, AdminMetric, AdminSearch, PlatformAdminShell } from '@/components/admin/PlatformAdminShell'
+import { PlatformAdminAccessCodesCard } from '@/components/admin/PlatformAdminAccessCodesCard'
+import { AdminConcurrencyPanel } from '@/components/admin/AdminConcurrencyPanel'
 import { apiFetch } from '@/lib/api-fetch'
 import { readApiErrorMessage } from '@/lib/api/read-error-message'
 import type { AccountCredits } from '@/lib/account/credits'
@@ -163,7 +165,50 @@ export function PlatformAdminAccountsClient() {
   const [rechargeRequestKey, setRechargeRequestKey] = useState('')
   const [creditSaving, setCreditSaving] = useState(false)
   const [creditError, setCreditError] = useState('')
+  const [opsModalOpen, setOpsModalOpen] = useState(false)
+  const [opsSpecialists, setOpsSpecialists] = useState<Array<{ id: string; username: string; accountLayer: string; phoneMasked: string | null; opsScopes: string[] }>>([])
+  const [opsIdentifier, setOpsIdentifier] = useState('')
+  const [opsLoading, setOpsLoading] = useState(false)
+  const [opsSaving, setOpsSaving] = useState(false)
+  const [opsError, setOpsError] = useState('')
   const accountsRequests = useRef(createLatestRequestTracker())
+
+  const loadOpsSpecialists = useCallback(async () => {
+    setOpsLoading(true)
+    setOpsError('')
+    try {
+      const response = await apiFetch('/api/admin/ops-specialists', { cache: 'no-store' })
+      if (!response.ok) throw new Error(await readApiErrorMessage(response, '加载运营专员授权失败'))
+      const data = (await response.json()) as {
+        specialists?: Array<{ id: string; username: string; accountLayer: string; phoneMasked: string | null; opsScopes: string[] }>
+      }
+      setOpsSpecialists(Array.isArray(data.specialists) ? data.specialists : [])
+    } catch (error) {
+      setOpsError(error instanceof Error ? error.message : '加载运营专员授权失败')
+    } finally {
+      setOpsLoading(false)
+    }
+  }, [])
+
+  const mutateOpsScope = async (payload: { userId?: string; identifier?: string; enabled: boolean }) => {
+    setOpsSaving(true)
+    setOpsError('')
+    try {
+      const response = await apiFetch('/api/admin/ops-specialists', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, scope: 'distribution_ops' }),
+      })
+      if (!response.ok) throw new Error(await readApiErrorMessage(response, '更新运营授权失败'))
+      setOpsIdentifier('')
+      setPageNotice(payload.enabled ? '已授予 distribution_ops 分销运营审核权限。' : '已收回 distribution_ops 权限。')
+      await loadOpsSpecialists()
+    } catch (error) {
+      setOpsError(error instanceof Error ? error.message : '更新运营授权失败')
+    } finally {
+      setOpsSaving(false)
+    }
+  }
 
   const loadAccounts = useCallback(async (silent = false) => {
     if (session?.user?.role !== 'super_admin') return
@@ -346,11 +391,21 @@ export function PlatformAdminAccountsClient() {
   return (
     <PlatformAdminShell
       active="accounts"
-      eyebrow="平台管理"
-      title="账号与用量"
-      description="创建工作区负责人，管理密码、状态、每日额度与积分，并按文本、图片、视频、语音核对各工作区已计费金额。"
+      eyebrow="用户与财务"
+      title="账号与积分管理"
+      description="统一管理企业团队主账号、个人用户算力积分、开白状态与运营专员授权（C2C 分销推广已独立至主站 /ops/distribution）。"
       actions={(
         <>
+          <button
+            type="button"
+            onClick={() => {
+              setOpsModalOpen(true)
+              void loadOpsSpecialists()
+            }}
+            className="fos-btn fos-btn-ghost"
+          >
+            <AppIcon name="badgeCheck" className="h-4 w-4" />运营专员授权
+          </button>
           <button
             type="button"
             onClick={() => void loadAccounts(true)}
@@ -494,6 +549,9 @@ export function PlatformAdminAccountsClient() {
         </div>
       </section>
 
+      <PlatformAdminAccessCodesCard />
+      <AdminConcurrencyPanel />
+
       {mode ? (
         <AccountDialog
           mode={mode}
@@ -521,6 +579,74 @@ export function PlatformAdminAccountsClient() {
         />
       ) : null}
       {ledgerTarget ? <CreditLedgerDialog target={ledgerTarget} onClose={() => setLedgerTarget(null)} /> : null}
+      {opsModalOpen ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !opsSaving) setOpsModalOpen(false)
+          }}
+        >
+          <div className="w-full max-w-[520px] rounded-[16px] border border-white/15 bg-[#121622] p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-[16px] font-bold text-white">分销运营专员授权（distribution_ops）</h3>
+                <p className="mt-1 text-[12px] text-white/60">
+                  被授权账号在主站头像菜单底部可见「分销运营审核」入口（/ops/distribution），且受零自审风控约束。
+                </p>
+              </div>
+              <button type="button" onClick={() => setOpsModalOpen(false)} className="text-white/60 hover:text-white">
+                <AppIcon name="close" className="h-4 w-4" />
+              </button>
+            </div>
+            {opsError ? <AdminAlert tone="error" onDismiss={() => setOpsError('')}>{opsError}</AdminAlert> : null}
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={opsIdentifier}
+                onChange={(e) => setOpsIdentifier(e.target.value)}
+                placeholder="输入用户名 / 用户ID / 掩码手机号"
+                className="fos-input flex-1 text-[12px]"
+              />
+              <button
+                type="button"
+                disabled={opsSaving || !opsIdentifier.trim()}
+                onClick={() => void mutateOpsScope({ identifier: opsIdentifier.trim(), enabled: true })}
+                className="fos-btn fos-btn-primary fos-btn-sm shrink-0"
+              >
+                {opsSaving ? '授权中…' : '授予权限'}
+              </button>
+            </div>
+            <div className="max-h-[260px] overflow-y-auto rounded-lg border border-white/10 divide-y divide-white/5">
+              {opsLoading ? (
+                <div className="p-4 text-center text-[12px] text-white/55">加载中…</div>
+              ) : opsSpecialists.length === 0 ? (
+                <div className="p-4 text-center text-[12px] text-white/55">暂未配置分销运营专员</div>
+              ) : (
+                opsSpecialists.map((item) => (
+                  <div key={item.id} className="flex items-center justify-between px-3.5 py-2.5 text-[12px]">
+                    <div>
+                      <div className="font-semibold text-white">{item.username}</div>
+                      <div className="text-[11px] text-white/50">
+                        {item.phoneMasked || item.id.slice(0, 10)} · {item.opsScopes.join(', ')}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={opsSaving}
+                      onClick={() => void mutateOpsScope({ userId: item.id, enabled: false })}
+                      className="fos-btn fos-btn-ghost fos-btn-sm text-red-300"
+                    >
+                      收回
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </PlatformAdminShell>
   )
 }

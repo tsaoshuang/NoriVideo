@@ -5,6 +5,7 @@ import { getSession, signOut, useSession } from 'next-auth/react'
 import { useLocale } from 'next-intl'
 import { FosAuthShell } from '@/components/frameos/FosAuthShell'
 import { AlertCircle, ArrowRight, Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from '@/components/ui/icons'
+import { clearVideoPricingAnnouncementDismissal } from '@/lib/frameos/video-pricing-dismissal'
 
 function PasswordField({ id, label, value, onChange, autoComplete, disabled }: {
   id: string
@@ -42,6 +43,7 @@ export default function ChangePasswordPage() {
 
   useEffect(() => {
     if (status === 'unauthenticated') {
+      clearVideoPricingAnnouncementDismissal()
       window.location.replace(`/${locale}/auth/signin`)
     } else if (status === 'authenticated' && session && !session.user.passwordChangeRequired) {
       window.location.replace(session.user.role === 'super_admin' ? `/${locale}/admin/accounts` : `/${locale}/works`)
@@ -69,6 +71,7 @@ export default function ChangePasswordPage() {
         return
       }
       await getSession()
+      clearVideoPricingAnnouncementDismissal()
       window.location.href = session?.user?.role === 'super_admin' ? `/${locale}/admin/accounts` : `/${locale}/works`
     } catch {
       setError(english ? 'The service is temporarily unavailable. Please try again.' : '服务暂时不可用，请稍后重试。')
@@ -98,7 +101,15 @@ export default function ChangePasswordPage() {
           <span>{loading ? (english ? 'Saving…' : '保存中…') : (english ? 'Save and enter workspace' : '保存并进入工作台')}</span>
           {loading ? <Loader2 size={16} className="nori-auth-spinner" aria-hidden="true" /> : <ArrowRight size={16} aria-hidden="true" />}
         </button>
-        <button type="button" className="nori-auth-admin-link" disabled={loading} onClick={() => void signOut({ callbackUrl: `/${locale}/auth/signin` })}>
+        <button
+          type="button"
+          className="nori-auth-admin-link"
+          disabled={loading}
+          onClick={() => {
+            clearVideoPricingAnnouncementDismissal()
+            void signOut({ callbackUrl: `/${locale}/auth/signin` })
+          }}
+        >
           {english ? 'Sign out and use another account' : '退出登录，使用其他账号'}
         </button>
       </form>

@@ -20,6 +20,12 @@ const requireProjectAuthLightMock = vi.hoisted(() => vi.fn(async (projectId: str
 })))
 
 const prismaMock = vi.hoisted(() => ({
+  user: {
+    findMany: vi.fn(async () => []),
+  },
+  project: {
+    findMany: vi.fn(async () => [{ id: 'project-1' }]),
+  },
   canvasNode: {
     findFirst: vi.fn(async () => ({
       id: 'node-1',
@@ -27,7 +33,12 @@ const prismaMock = vi.hoisted(() => ({
     })),
   },
   frameosMaterial: {
-    findFirst: vi.fn(async () => ({ storageKey: 'images/source.jpg', resultUrl: null })),
+    findFirst: vi.fn(async () => ({
+      storageKey: 'images/source.jpg',
+      resultUrl: null,
+      projectId: 'project-1',
+      personalOwnerId: null,
+    })),
   },
   task: {
     findFirst: vi.fn(async ({ where }: { where: { id?: string } }) => (

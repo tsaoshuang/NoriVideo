@@ -221,4 +221,25 @@ describe('worker story-to-script behavior', () => {
     const job = buildJob({ episodeId: 'episode-1', content: 'input content' })
     await expect(handleStoryToScriptTask(job)).rejects.toThrow('STORY_TO_SCRIPT_PARTIAL_FAILED')
   })
+
+  it('uses subaccount payload.meta.quotaUserId when resolving workflow analysis concurrency', async () => {
+    configMock.getUserWorkflowConcurrencyConfig.mockResolvedValueOnce({
+      analysis: 9,
+      image: 5,
+      video: 5,
+    })
+
+    const job = buildJob({
+      episodeId: 'episode-1',
+      content: 'input content',
+      meta: { quotaUserId: 'sub-actor-9' },
+    })
+    await handleStoryToScriptTask(job)
+
+    expect(configMock.getUserWorkflowConcurrencyConfig).toHaveBeenCalledWith('sub-actor-9')
+    expect(configMock.getUserWorkflowConcurrencyConfig).not.toHaveBeenCalledWith('user-1')
+    expect(orchestratorMock.runStoryToScriptOrchestrator).toHaveBeenCalledWith(expect.objectContaining({
+      concurrency: 9,
+    }))
+  })
 })

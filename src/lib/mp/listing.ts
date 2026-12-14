@@ -1,5 +1,6 @@
 import { prisma } from '@/lib/prisma'
 import { extractStorageKey } from '@/lib/storage'
+import { assertStorageKeyOwnedByWorkspace } from '@/lib/storage/access-guard'
 import { MP_TAGS } from './constants'
 import { MpApiError } from './errors'
 import { newSlug } from './ids'
@@ -167,11 +168,40 @@ function valueOf(row: MpWorkRow | null, patch: Partial<ListingValue>): ListingVa
 }
 
 /** Saves the draft only; the live release meta is never touched (B.3). */
-export async function saveListing(workId: string, input: unknown): Promise<MpWorkDraft> {
+export async function saveListing(
+  workId: string,
+  input: unknown,
+  options?: { workspaceOwnerId?: string },
+): Promise<MpWorkDraft> {
   const existing = await prisma.mpWork.findUnique({ where: { workId } })
-  const value = valueOf(existing, parseListingInput(input))
+  const patch = parseListingInput(input)
+  const rawValue = valueOf(existing, patch)
+  const value: ListingValue = existing?.firstLiveAt != null
+    ? { ...rawValue, scheduleMode: 'now', scheduledAt: null }
+    : rawValue
   const fields = validateListing(value)
   if (Object.keys(fields).length) throw new MpApiError('MP_VALIDATION', { fields })
+
+  // ADM-027: Verify newly supplied coverKey / shareCoverKey belong to the caller's workspace or this work's releases.
+  const ownerId = options?.workspaceOwnerId
+    ?? (typeof prisma.work?.findUnique === 'function'
+      ? (await prisma.work.findUnique({ where: { id: workId }, select: { workspaceOwnerId: true } }))?.workspaceOwnerId
+      : undefined)
+  if (ownerId) {
+    for (const keyField of ['coverKey', 'shareCoverKey'] as const) {
+      const candidate = patch[keyField]
+      if (candidate) {
+        try {
+          value[keyField] = await assertStorageKeyOwnedByWorkspace(candidate, ownerId, {
+            allowReleasePrefixForWorkId: workId,
+          })
+        } catch {
+          throw new MpApiError('MP_VALIDATION', { fields: { [keyField]: LISTING_MESSAGES.cover } })
+        }
+      }
+    }
+  }
+
   const data = {
     title: value.title.trim(),
     tagline: value.tagline.trim(),

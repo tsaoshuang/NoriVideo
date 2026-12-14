@@ -78,8 +78,15 @@ export async function handleCharacterImageTask(job: Job<TaskJobData>) {
   const projectId = job.data.projectId
   const userId = job.data.userId
   const models = await getProjectModels(projectId, userId)
-  const modelId = models.characterModel
+  // BILL-057: Pin imageModel & resolution from billed payload
+  const modelId = pickFirstString(payload.imageModel, models.characterModel)
   if (!modelId) throw new Error('Character model not configured')
+  const genOpts = (payload.generationOptions && typeof payload.generationOptions === 'object' && !Array.isArray(payload.generationOptions))
+    ? payload.generationOptions as Record<string, unknown>
+    : {}
+  const pinnedResolution = typeof genOpts.resolution === 'string' && genOpts.resolution.trim()
+    ? genOpts.resolution.trim()
+    : (typeof payload.resolution === 'string' && payload.resolution.trim() ? payload.resolution.trim() : undefined)
 
   const appearanceId = pickFirstString(job.data.targetId, payload.appearanceId)
   let appearance: CharacterAppearanceRecord | null = null
@@ -130,15 +137,26 @@ export async function handleCharacterImageTask(job: Job<TaskJobData>) {
       primaryReferenceArchive = extractCharacterArchiveForVariant(
         parseJsonStringArray(primaryAppearance.descriptions)[0] || primaryAppearance.description || '',
       )
-      const primaryMainUrl = primaryAppearance.imageUrl
-        ? toSignedUrlIfCos(primaryAppearance.imageUrl, 3600)
+      const primaryUrlCandidates = [
+        primaryAppearance.imageUrl,
+        ...(typeof primaryAppearance.imageUrls === 'string' && primaryAppearance.imageUrls.trim()
+          ? parseImageUrls(primaryAppearance.imageUrls, 'characterAppearance.imageUrls')
+          : []),
+      ].filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+      const primaryMainUrl = primaryUrlCandidates[0]
+        ? toSignedUrlIfCos(primaryUrlCandidates[0], 3600)
         : null
       if (primaryMainUrl) {
         primaryReferenceInputs.push(primaryMainUrl)
       }
     }
   }
-  const primaryReferenceImages = await normalizeReferenceImagesForGeneration(primaryReferenceInputs)
+  const primaryReferenceImages = primaryReferenceInputs.length > 0
+    ? await normalizeReferenceImagesForGeneration(primaryReferenceInputs)
+    : []
+  if (appearance.appearanceIndex > PRIMARY_APPEARANCE_INDEX && primaryReferenceImages.length === 0) {
+    throw new Error('请先生成该角色的主体形象图，再基于主图生成变体图（以保证同一角色人脸一致）')
+  }
 
   const singleIndex = payload.imageIndex ?? payload.descriptionIndex
   const count = normalizeImageGenerationCount('character', payload.count)
@@ -177,7 +195,9 @@ export async function handleCharacterImageTask(job: Job<TaskJobData>) {
       options: {
         referenceImages: primaryReferenceImages.length > 0 ? primaryReferenceImages : undefined,
         aspectRatio: CHARACTER_ASSET_IMAGE_RATIO,
+        ...(pinnedResolution ? { resolution: pinnedResolution } : {}),
       },
+      allowTaskExternalIdResume: indexes.length === 1,
       materialTitle: `${characterName} · ${appearance.changeReason || '主形象'}${indexes.length > 1 ? ` · ${index + 1}` : ''}`,
       materialSource: 'creative',
       materialMetadata: { originType: 'character', originId: appearance.id, imageIndex: index },
@@ -269,6 +289,7 @@ export async function handleCharacterImageTask(job: Job<TaskJobData>) {
   return {
     appearanceId: appearance.id,
     imageCount: nextImageUrls.filter(Boolean).length,
+    actualQuantity: indexes.length,
     imageUrl: mainImage || null,
   }
 }

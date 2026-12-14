@@ -11,8 +11,10 @@ const canvas = { id: 'canvas-theme', projectId: 'project-theme', title: '主题�
 
 function Fixture() {
   const { preference, resolved } = useNoriTheme()
+  const [accountOpen, setAccountOpen] = React.useState(true)
   return <main className="fos-app" data-testid="theme-preference" data-preference={preference} data-resolved={resolved}>
-    <AccountModal account="theme-test" onLogout={() => undefined} onClose={() => undefined} />
+    {accountOpen && <AccountModal account="theme-test" onLogout={() => undefined} onClose={() => setAccountOpen(false)} />}
+    <button type="button" data-testid="open-account-modal" style={{ position: 'fixed', left: 16, bottom: 16, zIndex: 50 }} onClick={() => setAccountOpen(true)}>打开账号</button>
     <CanvasChrome projectId="project-theme" projectName="主题验证" canvases={[canvas]} activeCanvas={canvas} saveState="saved" canUndo={false} canRedo={false} onSelectCanvas={() => undefined} onCreateCanvas={() => undefined} onRenameCanvas={() => undefined} onDeleteCanvas={() => undefined} onUndo={() => undefined} onRedo={() => undefined} onRetrySave={() => undefined} onOpenRevisions={() => undefined} syncingProduction={false} canSyncProduction={false} readOnly={false} onOpenProjectAssets={() => undefined} onSyncProduction={() => undefined} />
     <section className="nori-force-dark" data-testid="forced-dark-preview" style={{ position: 'absolute', left: 0, top: 0 }}><span style={{ color: 'rgb(var(--nori-text-1))', backgroundColor: 'rgb(var(--nori-bg-3))' }}>媒体预览保持深色</span></section>
     <section className="nori-auth nori-force-dark" data-testid="forced-dark-login" style={{ position: 'absolute', left: 0, top: 40 }}><span>登录页保持深色</span></section>

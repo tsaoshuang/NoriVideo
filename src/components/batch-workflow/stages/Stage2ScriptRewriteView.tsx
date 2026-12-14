@@ -3,16 +3,29 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppIcon } from '@/components/ui/icons'
 import { confirmAction } from '@/lib/ui/feedback'
-import type {
-  BatchItemDTO,
-  BatchStageState,
-  OriginalScriptArtifact,
-  RewrittenScriptArtifact,
-  RewrittenScriptScene,
-  ScriptRewriteStageParams,
+import {
+  SCRIPT_DIALOGUE_DELIVERY_LABELS,
+  SCRIPT_DIALOGUE_SPAN_LABELS,
+  WORKFLOW_TARGET_DURATION_MAX_SEC,
+  WORKFLOW_TARGET_DURATION_MIN_SEC,
+  formatOriginalScriptSegments,
+  formatRewrittenScriptSegments,
+  getBeatDialogueLines,
+  parseSegmentedRewrittenScript,
+  resolveStage2TargetDuration,
+  sanitizeTargetDurationSec,
+  type BatchItemDTO,
+  type BatchStageState,
+  type OriginalScriptArtifact,
+  type RewrittenScriptArtifact,
+  type RewrittenScriptScene,
+  type ScriptRewriteStageParams,
 } from '@/lib/batch-workflow/types'
 import { alignSceneToBeat, diffS2Scenes, trySave } from './_helpers'
 import { useStuckToolbar } from './useStuckToolbar'
+import { scrollParamsBarIntoView, useRegenSignal } from './useRegenSignal'
+import { LlmStageProgress, SaveState, StageCostMeta, type StageCostInfo } from './StageProgress'
+import { DEFAULT_STAGE_SECONDS } from '@/lib/batch-workflow/progress-estimate'
 
 export interface Stage2ScriptRewriteViewProps {
   item: BatchItemDTO
@@ -23,6 +36,8 @@ export interface Stage2ScriptRewriteViewProps {
   stageParams?: ScriptRewriteStageParams
   running: boolean
   elapsedSeconds?: number
+  expectedSeconds?: number
+  cost?: StageCostInfo | null
   saving: boolean
   draftSyncNonce?: number
   canManageSkills: boolean
@@ -30,13 +45,18 @@ export interface Stage2ScriptRewriteViewProps {
   onSaveDraft: (edited: RewrittenScriptArtifact) => Promise<void>
   onApproveAndNext: (edited: RewrittenScriptArtifact) => Promise<void>
   onRegisterGetDraft?: (getter: (() => RewrittenScriptArtifact | null) | null) => void
+  onRegisterGetParams?: (getter: (() => ScriptRewriteStageParams | null) | null) => void
   onDirtyChange?: (dirty: boolean) => void
   onQuoteSnippet?: (snippet: { label: string; text: string }) => void
   onSeedSkillFeedback?: (feedbackText: string) => void
   onJumpToStage1: () => void
+  onSkipStage?: () => Promise<void>
+  onJumpToStage3?: () => void
   onNotify?: (msg: string, tone?: 'success' | 'error' | 'info') => void
   /** Optional flush hook supplied by parent (D). */
   onFlushBeforeRun?: () => Promise<void> | void
+  regenSignal?: number
+  simpleMode?: boolean
 }
 
 const REWRITE_INTENSITIES = [
@@ -45,12 +65,14 @@ const REWRITE_INTENSITIES = [
   { value: 'heavy' as const, label: '深度重构' },
 ]
 
-const TARGET_DURATIONS: Array<{ value: number | undefined; label: string }> = [
-  { value: undefined, label: '跟随原片' },
+const TARGET_DURATIONS: Array<{ value: number | null; label: string }> = [
+  { value: null, label: '跟随原片' },
   { value: 15, label: '15s' },
   { value: 30, label: '30s' },
   { value: 60, label: '60s' },
 ]
+
+const PRESET_TARGET_DURATION_SET = new Set<number>([15, 30, 60])
 
 const TONE_OPTIONS = [
   { value: '', label: '保留原片' },
@@ -68,18 +90,56 @@ const STEER_CHIPS = [
   '结尾动作与情绪落点更有记忆点',
 ]
 
-function rebuildRewrittenFullText(artifact: RewrittenScriptArtifact): string {
-  return artifact.scenes
-    .map((sc) => {
-      const lines = [`场景 ${sc.sceneIndex} · ${sc.location || '未命名场景'}（${sc.durationSec}s · ${sc.beat || '推进'}）`]
-      if (sc.visualAction?.trim()) lines.push(`画面：${sc.visualAction.trim()}`)
-      if (sc.dialogue?.trim()) lines.push(`对白：${sc.dialogue.trim()}`)
-      if (sc.voiceover?.trim()) lines.push(`旁白：${sc.voiceover.trim()}`)
-      if (sc.onscreenText?.trim()) lines.push(`花字：${sc.onscreenText.trim()}`)
-      return lines.join('\n')
-    })
-    .join('\n\n')
-    .trim()
+function rebuildRewrittenFullText(
+  artifact: RewrittenScriptArtifact,
+  originalArtifact?: OriginalScriptArtifact | null,
+): string {
+  return formatRewrittenScriptSegments(artifact, originalArtifact?.beats)
+}
+
+function resolveInitialRewrittenScriptText(
+  artifact: RewrittenScriptArtifact | null,
+  originalArtifact?: OriginalScriptArtifact | null,
+): string {
+  if (!artifact) return ''
+  const raw = (artifact.fullScriptText || '').trim()
+  if (raw && (/###\s*\*{0,2}第\s*\d+\s*段/.test(raw) || /【场景】\s*[：:]/.test(raw))) {
+    return raw
+  }
+  return formatRewrittenScriptSegments(artifact, originalArtifact?.beats)
+}
+
+function renderFormattedScriptBlocks(scriptText: string) {
+  const lines = scriptText.split(/\r?\n/)
+  return lines.map((line, index) => {
+    const trimmed = line.trim()
+    if (!trimmed) {
+      return <div key={`sp-${index}`} className="wf-s2-script-spacer" aria-hidden="true" />
+    }
+    const headerMatch = trimmed.match(/^#{1,4}\s*\*{0,2}\s*(.+?)\s*\*{0,2}$/)
+    if (headerMatch) {
+      return (
+        <div key={`hd-${index}`} className="wf-s2-script-seg-head">
+          {trimmed}
+        </div>
+      )
+    }
+    const tagMatch = trimmed.match(/^(【(?:场景|台词|旁白|画外音|内心独白|花字)】[：:])\s*(.*)$/)
+    if (tagMatch) {
+      const isScene = tagMatch[1].startsWith('【场景】')
+      return (
+        <div key={`ln-${index}`} className={`wf-s2-script-line${isScene ? ' is-scene' : ' is-dialogue'}`}>
+          <span className="wf-s2-script-tag">{tagMatch[1]}</span>
+          <span>{tagMatch[2]}</span>
+        </div>
+      )
+    }
+    return (
+      <div key={`tx-${index}`} className="wf-s2-script-line">
+        {trimmed}
+      </div>
+    )
+  })
 }
 
 export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
@@ -91,6 +151,8 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
   stageParams,
   running,
   elapsedSeconds = 0,
+  expectedSeconds = DEFAULT_STAGE_SECONDS.script_rewrite,
+  cost,
   saving,
   draftSyncNonce = 0,
   canManageSkills,
@@ -98,30 +160,77 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
   onSaveDraft,
   onApproveAndNext,
   onRegisterGetDraft,
+  onRegisterGetParams,
   onDirtyChange,
   onQuoteSnippet,
   onSeedSkillFeedback,
   onJumpToStage1,
+  onSkipStage,
+  onJumpToStage3,
   onNotify,
   onFlushBeforeRun,
+  regenSignal,
+  simpleMode = false,
 }: Stage2ScriptRewriteViewProps) {
   const [draft, setDraft] = useState<RewrittenScriptArtifact | null>(artifact)
+  const [editorMode, setEditorMode] = useState<'script' | 'cards'>('script')
+  const [scriptText, setScriptText] = useState<string>(() => resolveInitialRewrittenScriptText(artifact, originalArtifact))
+  const [metaExpanded, setMetaExpanded] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [intensity, setIntensity] = useState<'light' | 'medium' | 'heavy'>(
     stageParams?.rewriteIntensity || 'medium',
   )
-  const [targetDurationSec, setTargetDurationSec] = useState<number | undefined>(
-    stageParams?.targetDurationSec,
+  const initialTargetDuration = sanitizeTargetDurationSec(stageParams?.targetDurationSec)
+  const [targetDurationSec, setTargetDurationSec] = useState<number | null>(initialTargetDuration)
+  const [customDurationOpen, setCustomDurationOpen] = useState<boolean>(
+    initialTargetDuration !== null && !PRESET_TARGET_DURATION_SET.has(initialTargetDuration),
   )
+  const [customDurationInput, setCustomDurationInput] = useState<string>(
+    initialTargetDuration !== null && !PRESET_TARGET_DURATION_SET.has(initialTargetDuration)
+      ? String(initialTargetDuration)
+      : '',
+  )
+  const customDurationInputRef = useRef<HTMLInputElement | null>(null)
+  const prevPropTargetDurationRef = useRef<number | null | undefined>(stageParams?.targetDurationSec)
   const [tone, setTone] = useState<string>(stageParams?.tone || '')
+  const initialReplaceProduct = Boolean(
+    stageParams?.replaceProduct === true
+    || (stageParams?.replaceProduct !== false && stageParams?.productBrief?.productName?.trim()),
+  )
+  const [replaceProduct, setReplaceProduct] = useState<boolean>(initialReplaceProduct)
+  const [replacementProductName, setReplacementProductName] = useState<string>(
+    stageParams?.productBrief?.productName || item.inputPayload.productName || '',
+  )
+  const replacementProductInputRef = useRef<HTMLInputElement | null>(null)
+  const prevPropReplaceProductRef = useRef<boolean | undefined>(stageParams?.replaceProduct)
+  const prevPropProductNameRef = useRef<string | undefined>(stageParams?.productBrief?.productName)
   const [customInstruction, setCustomInstruction] = useState<string>(
     stageParams?.customInstruction || '',
   )
-  const [refCollapsed, setRefCollapsed] = useState(false)
+  const [selectedChapterIndices, setSelectedChapterIndices] = useState<number[]>(
+    Array.isArray(stageParams?.chapterIndices) ? stageParams.chapterIndices : [],
+  )
+  const [refCollapsed, setRefCollapsedState] = useState(() => {
+    if (!simpleMode) return false
+    try {
+      return window.sessionStorage.getItem('wf-s2-compare') !== '1'
+    } catch {
+      return true
+    }
+  })
+  const setRefCollapsed = useCallback((collapsed: boolean) => {
+    setRefCollapsedState(collapsed)
+    try {
+      window.sessionStorage.setItem('wf-s2-compare', collapsed ? '0' : '1')
+    } catch {
+      // sessionStorage unavailable: the toggle still works for this view
+    }
+  }, [])
   const [showDiff, setShowDiff] = useState(true)
   const [arcExpanded, setArcExpanded] = useState(false)
   const [regenOpen, setRegenOpen] = useState(false)
+  useRegenSignal(regenSignal, () => { setRegenOpen(true); scrollParamsBarIntoView() })
   const [toolbarRef, toolbarStuck] = useStuckToolbar()
 
   const dirtyRef = useRef(dirty)
@@ -145,9 +254,10 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
 
     if (scopeChanged || (rerunJustCompleted && !dirtyRef.current) || !dirtyRef.current) {
       setDraft(artifact)
+      setScriptText(resolveInitialRewrittenScriptText(artifact, originalArtifact))
       setDirty(false)
     }
-  }, [artifact, draftSyncNonce, isTrialView, item.id, running])
+  }, [artifact, draftSyncNonce, isTrialView, item.id, originalArtifact, running])
 
   useEffect(() => {
     onDirtyChange?.(dirty && !isTrialView)
@@ -157,54 +267,232 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
     onDirtyChange?.(false)
   }, [onDirtyChange])
 
+  const prevItemIdRef = useRef(item.id)
+  useEffect(() => {
+    if (prevItemIdRef.current !== item.id) {
+      prevItemIdRef.current = item.id
+      prevPropTargetDurationRef.current = stageParams?.targetDurationSec
+      setSaveError(null)
+      setRegenOpen(false)
+      setIntensity(stageParams?.rewriteIntensity || 'medium')
+      const nextDur = sanitizeTargetDurationSec(stageParams?.targetDurationSec)
+      setTargetDurationSec(nextDur)
+      const isCustom = nextDur !== null && !PRESET_TARGET_DURATION_SET.has(nextDur)
+      setCustomDurationOpen(isCustom)
+      setCustomDurationInput(isCustom ? String(nextDur) : '')
+      setTone(stageParams?.tone || '')
+      prevPropReplaceProductRef.current = stageParams?.replaceProduct
+      prevPropProductNameRef.current = stageParams?.productBrief?.productName
+      setReplaceProduct(Boolean(
+        stageParams?.replaceProduct === true
+        || (stageParams?.replaceProduct !== false && stageParams?.productBrief?.productName?.trim()),
+      ))
+      setReplacementProductName(stageParams?.productBrief?.productName || item.inputPayload.productName || '')
+      setCustomInstruction(stageParams?.customInstruction || '')
+      setSelectedChapterIndices(Array.isArray(stageParams?.chapterIndices) ? stageParams.chapterIndices : [])
+    }
+  }, [
+    item.id,
+    item.inputPayload.productName,
+    stageParams?.chapterIndices,
+    stageParams?.customInstruction,
+    stageParams?.productBrief?.productName,
+    stageParams?.replaceProduct,
+    stageParams?.rewriteIntensity,
+    stageParams?.targetDurationSec,
+    stageParams?.tone,
+  ])
+
   useEffect(() => {
     if (stageParams?.rewriteIntensity) setIntensity(stageParams.rewriteIntensity)
-    if (stageParams?.targetDurationSec !== undefined) setTargetDurationSec(stageParams.targetDurationSec)
+    if (stageParams?.targetDurationSec !== prevPropTargetDurationRef.current) {
+      prevPropTargetDurationRef.current = stageParams?.targetDurationSec
+      const nextDur = sanitizeTargetDurationSec(stageParams?.targetDurationSec)
+      setTargetDurationSec(nextDur)
+      const isCustom = nextDur !== null && !PRESET_TARGET_DURATION_SET.has(nextDur)
+      setCustomDurationOpen(isCustom)
+      setCustomDurationInput(isCustom ? String(nextDur) : '')
+    }
     if (stageParams?.tone !== undefined) setTone(stageParams.tone)
+    if (stageParams?.replaceProduct !== prevPropReplaceProductRef.current) {
+      prevPropReplaceProductRef.current = stageParams?.replaceProduct
+      if (typeof stageParams?.replaceProduct === 'boolean') {
+        setReplaceProduct(stageParams.replaceProduct)
+      }
+    }
+    if (stageParams?.productBrief?.productName !== prevPropProductNameRef.current) {
+      prevPropProductNameRef.current = stageParams?.productBrief?.productName
+      if (stageParams?.productBrief?.productName !== undefined) {
+        setReplacementProductName(stageParams.productBrief.productName)
+        if (stageParams.productBrief.productName.trim() && stageParams.replaceProduct !== false) {
+          setReplaceProduct(true)
+        }
+      }
+    }
     if (stageParams?.customInstruction !== undefined) setCustomInstruction(stageParams.customInstruction)
+    if (Array.isArray(stageParams?.chapterIndices)) setSelectedChapterIndices(stageParams.chapterIndices)
   }, [
+    stageParams?.chapterIndices,
+    stageParams?.productBrief?.productName,
+    stageParams?.replaceProduct,
     stageParams?.rewriteIntensity,
     stageParams?.targetDurationSec,
     stageParams?.tone,
     stageParams?.customInstruction,
   ])
 
+  const hasUpstreamSource = Boolean(originalArtifact || item.inputPayload.pastedScript?.trim())
+
   const draftRef = useRef<RewrittenScriptArtifact | null>(draft)
   draftRef.current = draft
+  const editorModeRef = useRef(editorMode)
+  editorModeRef.current = editorMode
+  const scriptTextRef = useRef(scriptText)
+  scriptTextRef.current = scriptText
+  const originalArtifactRef = useRef(originalArtifact)
+  originalArtifactRef.current = originalArtifact
   const draftVersionRef = useRef(0)
   const commitDirtySuccess = useCallback((version: number) => {
     if (draftVersionRef.current === version) setDirty(false)
   }, [])
+  const materializeDraftArtifact = useCallback((
+    current: RewrittenScriptArtifact | null,
+    mode: 'script' | 'cards',
+    currentScriptText: string,
+    orig: OriginalScriptArtifact | null,
+  ): RewrittenScriptArtifact | null => {
+    if (!current) return null
+    if (mode === 'script') {
+      const trimmedScript = currentScriptText.trim()
+      const syncedScenes = trimmedScript
+        ? parseSegmentedRewrittenScript(trimmedScript, current.scenes)
+        : current.scenes
+      const estDur = syncedScenes.reduce((acc, sc) => acc + (Number(sc.durationSec) || 0), 0)
+      return {
+        ...current,
+        scenes: syncedScenes,
+        estimatedDurationSec: estDur || current.estimatedDurationSec,
+        fullScriptText: trimmedScript || rebuildRewrittenFullText({ ...current, scenes: syncedScenes }, orig),
+      }
+    }
+    const estDur = current.scenes.reduce((acc, sc) => acc + (Number(sc.durationSec) || 0), 0)
+    return {
+      ...current,
+      estimatedDurationSec: estDur || current.estimatedDurationSec,
+      fullScriptText: rebuildRewrittenFullText(current, orig) || current.fullScriptText,
+    }
+  }, [])
+
   useEffect(() => {
     if (!onRegisterGetDraft) return
-    onRegisterGetDraft(() => {
-      if (!draftRef.current) return null
-      const estDur = draftRef.current.scenes.reduce((acc, sc) => acc + (Number(sc.durationSec) || 0), 0)
-      return {
-        ...draftRef.current,
-        estimatedDurationSec: estDur || draftRef.current.estimatedDurationSec,
-        fullScriptText: rebuildRewrittenFullText(draftRef.current) || draftRef.current.fullScriptText,
-      }
-    })
+    onRegisterGetDraft(() => materializeDraftArtifact(
+      draftRef.current,
+      editorModeRef.current,
+      scriptTextRef.current,
+      originalArtifactRef.current,
+    ))
     return () => onRegisterGetDraft(null)
-  }, [onRegisterGetDraft])
+  }, [materializeDraftArtifact, onRegisterGetDraft])
 
-  const currentParams: ScriptRewriteStageParams = useMemo(() => ({
-    rewriteIntensity: intensity,
-    ...(targetDurationSec ? { targetDurationSec } : {}),
-    ...(tone ? { tone } : {}),
-    ...(customInstruction.trim() ? { customInstruction: customInstruction.trim() } : {}),
-  }), [customInstruction, intensity, targetDurationSec, tone])
+  const sourceDurationSec = useMemo(() => (
+    resolveStage2TargetDuration({
+      stageParams: { targetDurationSec: null, chapterIndices: selectedChapterIndices },
+      inputPayload: item.inputPayload,
+      s1: originalArtifact,
+      selectedChapterIndices,
+    }).sourceSec
+  ), [item.inputPayload, originalArtifact, selectedChapterIndices])
+
+  const effectiveTargetDurationSec = useMemo(() => {
+    if (customDurationOpen) {
+      if (!customDurationInput.trim()) return null
+      return sanitizeTargetDurationSec(customDurationInput)
+    }
+    return targetDurationSec
+  }, [customDurationInput, customDurationOpen, targetDurationSec])
+
+  const currentParams: ScriptRewriteStageParams = useMemo(() => {
+    const trimmedProduct = replacementProductName.trim()
+    return {
+      rewriteIntensity: intensity,
+      targetDurationSec: effectiveTargetDurationSec,
+      ...(tone ? { tone } : {}),
+      replaceProduct,
+      ...(replaceProduct && trimmedProduct
+        ? {
+            productBrief: {
+              ...(stageParams?.productBrief || {}),
+              productName: trimmedProduct,
+            },
+          }
+        : {}),
+      ...(customInstruction.trim() ? { customInstruction: customInstruction.trim() } : {}),
+      ...(selectedChapterIndices.length > 0 ? { chapterIndices: selectedChapterIndices } : {}),
+    }
+  }, [
+    customInstruction,
+    effectiveTargetDurationSec,
+    intensity,
+    replaceProduct,
+    replacementProductName,
+    selectedChapterIndices,
+    stageParams?.productBrief,
+    tone,
+  ])
+
+  const currentParamsRef = useRef<ScriptRewriteStageParams>(currentParams)
+  currentParamsRef.current = currentParams
+  useEffect(() => {
+    if (!onRegisterGetParams) return
+    onRegisterGetParams(() => currentParamsRef.current)
+    return () => onRegisterGetParams(null)
+  }, [onRegisterGetParams])
+
+  const originalScriptText = useMemo(
+    () => formatOriginalScriptSegments(originalArtifact, item.inputPayload.pastedScript),
+    [item.inputPayload.pastedScript, originalArtifact],
+  )
+
+  const handleSwitchEditorMode = useCallback((nextMode: 'script' | 'cards') => {
+    if (nextMode === editorMode) return
+    const current = draftRef.current
+    if (current) {
+      if (editorMode === 'script' && nextMode === 'cards') {
+        const synced = materializeDraftArtifact(current, 'script', scriptTextRef.current, originalArtifactRef.current)
+        if (synced) setDraft(synced)
+      } else if (editorMode === 'cards' && nextMode === 'script') {
+        setScriptText(rebuildRewrittenFullText(current, originalArtifactRef.current))
+      }
+    }
+    setEditorMode(nextMode)
+  }, [editorMode, materializeDraftArtifact])
+
+  const handleCopyText = useCallback(async (text: string, label: string) => {
+    if (!text.trim()) return
+    try {
+      await navigator.clipboard.writeText(text)
+      onNotify?.(`已复制${label}`, 'success')
+    } catch {
+      onNotify?.(`复制${label}失败，请手动选中复制`, 'error')
+    }
+  }, [onNotify])
 
   const stats = useMemo(() => {
-    if (!draft) return { durationSec: 0, charCount: 0 }
+    if (!draft) return { segmentCount: 0, durationSec: 0, charCount: 0 }
+    if (editorMode === 'script') {
+      const trimmed = scriptText.trim()
+      const headerMatches = trimmed.match(/^(?:#{1,4}\s*\*{0,2}\s*第\s*\d+\s*[段场幕节]|【(?:场|段|拍)\s*\d+)/gm)
+      const segmentCount = headerMatches ? headerMatches.length : draft.scenes.length
+      const durationSec = draft.scenes.reduce((acc, sc) => acc + (Number(sc.durationSec) || 0), 0) || draft.estimatedDurationSec
+      return { segmentCount, durationSec, charCount: trimmed.length }
+    }
     const durationSec = draft.scenes.reduce((acc, sc) => acc + (Number(sc.durationSec) || 0), 0) || draft.estimatedDurationSec
     const charCount = draft.scenes.reduce(
       (acc, sc) => acc + (sc.visualAction?.length || 0) + (sc.dialogue?.length || 0) + (sc.voiceover?.length || 0),
       0,
     )
-    return { durationSec, charCount }
-  }, [draft])
+    return { segmentCount: draft.scenes.length, durationSec, charCount }
+  }, [draft, editorMode, scriptText])
 
   const toggleSteerChip = (chip: string) => {
     setCustomInstruction((prev) => {
@@ -288,16 +576,14 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
     draftVersionRef.current += 1
   }
 
-  const buildPayload = useCallback((): RewrittenScriptArtifact | null => {
-    const current = draftRef.current
-    if (!current) return null
-    const estDur = current.scenes.reduce((acc, sc) => acc + (Number(sc.durationSec) || 0), 0)
-    return {
-      ...current,
-      estimatedDurationSec: estDur || current.estimatedDurationSec,
-      fullScriptText: rebuildRewrittenFullText(current) || current.fullScriptText,
-    }
-  }, [])
+  const buildPayload = useCallback((): RewrittenScriptArtifact | null => (
+    materializeDraftArtifact(
+      draftRef.current,
+      editorModeRef.current,
+      scriptTextRef.current,
+      originalArtifactRef.current,
+    )
+  ), [materializeDraftArtifact])
 
   const handleSave = useCallback(async () => {
     const payload = buildPayload()
@@ -328,6 +614,11 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
   }, [buildPayload, commitDirtySuccess, onApproveAndNext, onNotify])
 
   const handleRerunRequest = useCallback(async () => {
+    if (replaceProduct && !replacementProductName.trim()) {
+      onNotify?.('已开启「替换商品」，请先输入要替换的商品名称。', 'error')
+      requestAnimationFrame(() => replacementProductInputRef.current?.focus())
+      return
+    }
     if (dirty) {
       const ok = await confirmAction({
         title: '先保存修改，再重新洗稿？',
@@ -356,33 +647,23 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
       setSaveError(msg)
       onNotify?.(msg, 'error')
     }
-  }, [buildPayload, commitDirtySuccess, currentParams, dirty, onFlushBeforeRun, onNotify, onRunStage, onSaveDraft])
+  }, [buildPayload, commitDirtySuccess, currentParams, dirty, onFlushBeforeRun, onNotify, onRunStage, onSaveDraft, replaceProduct, replacementProductName])
 
   return (
-    <div className="flex flex-col gap-3.5" data-stage="script_rewrite">
+    <div className="wf-stage-root" data-stage="script_rewrite">
       {draft ? (
         <div ref={toolbarRef} className={`wf-stage-toolbar${toolbarStuck ? ' is-stuck' : ''}`}>
           <div className="wf-stage-toolbar-info">
             <span className="wf-stage-toolbar-title">洗稿剧本</span>
             <span className="wf-stage-toolbar-meta wf-num">
-              {draft.scenes.length} 场 · 预估 {stats.durationSec}s · {stats.charCount} 字
+              {stats.segmentCount} 段 · 预估 {stats.durationSec}s · {stats.charCount} 字
             </span>
-            {(() => {
-              const d = diffS2Scenes(draft.scenes, originalArtifact?.beats || [])
-              return (
-                <>
-                  {d.unaligned > 0 ? <span className="wf-badge is-warning" title="缺少或无法匹配 sourceBeatId">未对齐 {d.unaligned}</span> : null}
-                  {d.added > 0 ? <span className="wf-badge is-info">新增 {d.added}</span> : null}
-                  {d.removed > 0 ? <span className="wf-badge is-muted">原拍未使用 {d.removed}</span> : null}
-                </>
-              )
-            })()}
-            {dirty && !isTrialView ? <span className="wf-badge is-warning">有未保存修改</span> : null}
+            <StageCostMeta cost={cost} />
           </div>
           <div className="wf-stage-toolbar-actions">
             <button
               type="button"
-              className={`wf-btn wf-btn-ghost wf-btn-sm${regenOpen ? ' is-pressed' : ''}`}
+              className={`wf-btn wf-btn-ghost${regenOpen ? ' is-pressed' : ''}`}
               aria-expanded={regenOpen}
               onClick={() => setRegenOpen((v) => !v)}
             >
@@ -392,24 +673,15 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
             </button>
             {!isTrialView ? (
               <>
-                <span className="wf-toolbar-sep" aria-hidden="true" />
+                <SaveState dirty={dirty} saving={saving} disabled={running} onSave={() => void handleSave()} />
                 <button
                   type="button"
-                  className="wf-btn wf-btn-sm"
-                  disabled={saving || running || !dirty}
-                  onClick={() => void handleSave()}
-                >
-                  {saving ? <span className="wf-spinner" /> : <AppIcon name="check" className="h-3.5 w-3.5" />}
-                  <span>保存修改</span>
-                </button>
-                <button
-                  type="button"
-                  className="wf-btn wf-btn-primary wf-btn-sm"
+                  className="wf-btn wf-btn-primary"
                   disabled={saving || running}
-                  onClick={() => void handleApprove()}
+                  title="确认并进入下一步（⌘↵ / Ctrl+Enter）"
+                onClick={() => void handleApprove()}
                 >
                   <span>确认并进入资产出图</span>
-                  <span className="wf-mono text-[10px] opacity-80">⌘↵</span>
                 </button>
               </>
             ) : null}
@@ -417,7 +689,15 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
         </div>
       ) : null}
 
-      {!draft || regenOpen ? (
+      <LlmStageProgress
+        stage="script_rewrite"
+        title="正在洗稿改写"
+        running={running}
+        elapsedSeconds={elapsedSeconds}
+        expectedSeconds={expectedSeconds}
+      />
+
+      {(!draft && !simpleMode) || regenOpen ? (
         <div className="wf-stage-params-bar">
           <div className="wf-params-row">
             <div className="wf-param-group">
@@ -439,17 +719,105 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
             <div className="wf-param-group">
               <span className="wf-param-label">目标时长</span>
               <div className="wf-param-pills">
-                {TARGET_DURATIONS.map((opt) => (
-                  <button
-                    key={String(opt.value ?? 'follow')}
-                    type="button"
-                    className={`wf-param-pill${targetDurationSec === opt.value ? ' is-active' : ''}`}
-                    onClick={() => setTargetDurationSec(opt.value)}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+                {TARGET_DURATIONS.map((opt) => {
+                  const isActive = !customDurationOpen && targetDurationSec === opt.value
+                  const label = opt.value === null && sourceDurationSec
+                    ? (sourceDurationSec >= 120
+                        ? `跟随原片 (${sourceDurationSec}s · ${Math.round(sourceDurationSec / 60)}分)`
+                        : `跟随原片 (${sourceDurationSec}s)`)
+                    : opt.label
+                  return (
+                    <button
+                      key={String(opt.value ?? 'follow')}
+                      type="button"
+                      className={`wf-param-pill${isActive ? ' is-active' : ''}`}
+                      title={
+                        opt.value === null
+                          ? (sourceDurationSec ? `按原片约 ${sourceDurationSec} 秒节奏洗稿` : '按原剧本自然时长与节奏洗稿')
+                          : `目标总时长 ${opt.value} 秒`
+                      }
+                      onClick={() => {
+                        setCustomDurationOpen(false)
+                        setCustomDurationInput('')
+                        setTargetDurationSec(opt.value)
+                      }}
+                    >
+                      {label}
+                    </button>
+                  )
+                })}
+                <button
+                  type="button"
+                  data-testid="wf-s2-custom-duration-btn"
+                  className={`wf-param-pill${customDurationOpen ? ' is-active' : ''}`}
+                  title={`自定义目标时长（${WORKFLOW_TARGET_DURATION_MIN_SEC}–${WORKFLOW_TARGET_DURATION_MAX_SEC} 秒）`}
+                  onClick={() => {
+                    if (customDurationOpen) {
+                      customDurationInputRef.current?.focus()
+                      customDurationInputRef.current?.select()
+                      return
+                    }
+                    const seed =
+                      (targetDurationSec && !PRESET_TARGET_DURATION_SET.has(targetDurationSec) ? targetDurationSec : null)
+                      ?? sourceDurationSec
+                      ?? targetDurationSec
+                      ?? 45
+                    setCustomDurationOpen(true)
+                    setTargetDurationSec(seed)
+                    setCustomDurationInput(String(seed))
+                    requestAnimationFrame(() => {
+                      customDurationInputRef.current?.focus()
+                      customDurationInputRef.current?.select()
+                    })
+                  }}
+                >
+                  自定义
+                </button>
               </div>
+              {customDurationOpen ? (
+                <div className="wf-duration-custom">
+                  <input
+                    ref={customDurationInputRef}
+                    type="number"
+                    inputMode="numeric"
+                    min={WORKFLOW_TARGET_DURATION_MIN_SEC}
+                    max={WORKFLOW_TARGET_DURATION_MAX_SEC}
+                    step={5}
+                    className="wf-input wf-input-sm wf-num wf-duration-custom-input"
+                    aria-label="自定义目标时长（秒）"
+                    data-testid="wf-s2-custom-duration-input"
+                    placeholder="如 45"
+                    value={customDurationInput}
+                    onChange={(e) => {
+                      const raw = e.target.value
+                      setCustomDurationInput(raw)
+                      const sanitized = sanitizeTargetDurationSec(raw)
+                      if (sanitized !== null) {
+                        setTargetDurationSec(sanitized)
+                      }
+                    }}
+                    onBlur={() => {
+                      const sanitized = sanitizeTargetDurationSec(customDurationInput)
+                      if (sanitized === null) {
+                        setCustomDurationOpen(false)
+                        setCustomDurationInput('')
+                        setTargetDurationSec(null)
+                        return
+                      }
+                      setTargetDurationSec(sanitized)
+                      setCustomDurationInput(String(sanitized))
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setCustomDurationOpen(false)
+                        setCustomDurationInput('')
+                        setTargetDurationSec(null)
+                      }
+                    }}
+                  />
+                  <span className="wf-duration-custom-unit">秒</span>
+                </div>
+              ) : null}
             </div>
 
             <div className="wf-param-group">
@@ -466,6 +834,85 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
                 ))}
               </select>
             </div>
+
+            <div className="wf-param-group">
+              <span className="wf-param-label">替换商品</span>
+              <div className="wf-param-pills">
+                <button
+                  type="button"
+                  data-testid="wf-s2-replace-product-no"
+                  className={`wf-param-pill${!replaceProduct ? ' is-active' : ''}`}
+                  onClick={() => setReplaceProduct(false)}
+                >
+                  不替换
+                </button>
+                <button
+                  type="button"
+                  data-testid="wf-s2-replace-product-yes"
+                  className={`wf-param-pill${replaceProduct ? ' is-active' : ''}`}
+                  title="开启后将原剧本中的核心商品、道具与卖点全面替换为指定带货商品"
+                  onClick={() => {
+                    setReplaceProduct(true)
+                    requestAnimationFrame(() => {
+                      replacementProductInputRef.current?.focus()
+                      replacementProductInputRef.current?.select()
+                    })
+                  }}
+                >
+                  替换商品
+                </button>
+              </div>
+              {replaceProduct ? (
+                <div className="wf-product-replace-wrap">
+                  <input
+                    ref={replacementProductInputRef}
+                    type="text"
+                    maxLength={80}
+                    className="wf-input wf-input-sm wf-product-replace-input"
+                    aria-label="替换商品名称"
+                    data-testid="wf-s2-replace-product-input"
+                    placeholder="输入商品名称（如：铁棍山药棒）"
+                    value={replacementProductName}
+                    onChange={(e) => setReplacementProductName(e.target.value)}
+                  />
+                </div>
+              ) : null}
+            </div>
+
+            {originalArtifact?.chapters && originalArtifact.chapters.length > 1 ? (
+              <div className="wf-param-group">
+                <span className="wf-param-label">洗稿范围</span>
+                <div className="wf-param-pills">
+                  <button
+                    type="button"
+                    className={`wf-param-pill${selectedChapterIndices.length === 0 ? ' is-active' : ''}`}
+                    onClick={() => setSelectedChapterIndices([])}
+                  >
+                    整剧
+                  </button>
+                  {originalArtifact.chapters.map((chapter) => {
+                    const active = selectedChapterIndices.includes(chapter.chapterIndex)
+                    return (
+                      <button
+                        key={`s2-ch-${chapter.chapterIndex}`}
+                        type="button"
+                        className={`wf-param-pill${active ? ' is-active' : ''}`}
+                        title={`第${chapter.chapterIndex}章 · ${chapter.title}（${chapter.timecode}）`}
+                        onClick={() => {
+                          setSelectedChapterIndices((prev) => (
+                            prev.includes(chapter.chapterIndex)
+                              ? prev.filter((idx) => idx !== chapter.chapterIndex)
+                              : [...prev, chapter.chapterIndex].sort((a, b) => a - b)
+                          ))
+                        }}
+                      >
+                        第{chapter.chapterIndex}章
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : null}
           </div>
 
           <div className="wf-params-command">
@@ -479,12 +926,13 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
             {draft ? (
               <button
                 type="button"
-                className="wf-btn wf-btn-stage wf-btn-sm shrink-0"
-                disabled={running || !originalArtifact}
+                className={`wf-btn${simpleMode ? '' : ' wf-btn-stage'} wf-btn-sm shrink-0`}
+                data-testid="wf-regen-confirm"
+                disabled={running || !hasUpstreamSource}
                 onClick={() => void handleRerunRequest()}
               >
                 {running ? <span className="wf-spinner" /> : <AppIcon name="refresh" className="h-3.5 w-3.5" />}
-                <span>{running ? `洗稿改写中…${elapsedSeconds > 0 ? ` ${elapsedSeconds}s` : ''}` : '按此设置重新洗稿'}</span>
+                <span>{running ? `洗稿改写中…${elapsedSeconds > 0 ? ` ${elapsedSeconds}s` : ''}` : '按此要求重新洗稿'}</span>
               </button>
             ) : null}
           </div>
@@ -524,7 +972,7 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
       ) : null}
 
       {stageState.error ? (
-        <div className="wf-stale-banner">
+        <div className="wf-stale-banner" data-expert-only>
           <div className="wf-stale-banner-main">
             <AppIcon name="alert" className="wf-stale-banner-icon h-4 w-4" />
             <span>洗稿执行失败：{stageState.error}</span>
@@ -563,27 +1011,68 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
             </span>
             <div className="wf-empty-title">
               {running
-                ? `正在结合当前洗稿 Skill 重构剧本…${elapsedSeconds > 0 ? `（已用 ${elapsedSeconds}s）` : ''}`
-                : originalArtifact
-                  ? '原剧本已就绪，点击开始洗稿改编'
-                  : '请先完成「1. 剧本解析」或粘贴原剧本'}
+                ? (simpleMode ? `正在改编…${elapsedSeconds > 0 ? ` ${elapsedSeconds}s` : ''}` : `正在结合当前洗稿 Skill 重构剧本…${elapsedSeconds > 0 ? `（已用 ${elapsedSeconds}s）` : ''}`)
+                : stageState.status === 'skipped'
+                  ? '已跳过剧本改编'
+                  : hasUpstreamSource
+                    ? (simpleMode ? '准备好了，开始改编' : '原剧本已就绪，点击开始洗稿改编')
+                    : (simpleMode ? '先看懂视频' : '请先完成「1. 剧本解析」或粘贴原剧本')}
             </div>
-            <div className="wf-empty-desc">
-              洗稿会保留原片可执行的镜头骨架，按选定的改写力度、口吻与赛道 Skill 重塑前 3 秒钩子、冲突张力与台词节奏。
+            <div className="wf-empty-desc" data-expert-only>
+              {stageState.status === 'skipped'
+                ? '当前条目已跳过改编环节，后续配图与分镜将直接使用原剧本；如果需要改写，也可以随时点击下方按钮重新执行改编。'
+                : '洗稿会保留原片可执行的镜头骨架，按选定的改写力度、口吻与赛道 Skill 重塑前 3 秒钩子、冲突张力与台词节奏。如果原剧本无需改编，也可以直接跳过进入配图。'}
             </div>
             <div className="wf-empty-actions">
-              {originalArtifact ? (
-                <button
-                  type="button"
-                  className="wf-btn wf-btn-primary"
-                  disabled={running}
-                  onClick={() => void handleRerunRequest()}
-                >
-                  <AppIcon name="sparkles" className="h-3.5 w-3.5" />开始剧本洗稿
-                </button>
+              {stageState.status === 'skipped' ? (
+                <>
+                  {onJumpToStage3 ? (
+                    <button
+                      type="button"
+                      className={`wf-btn${simpleMode ? '' : ' wf-btn-primary'}`}
+                      data-testid="wf-s2-goto-s3"
+                      disabled={running}
+                      onClick={onJumpToStage3}
+                    >
+                      <AppIcon name="arrowRight" className="h-3.5 w-3.5" />前往配图 (S3)
+                    </button>
+                  ) : null}
+                  {hasUpstreamSource ? (
+                    <button
+                      type="button"
+                      className="wf-btn wf-btn-subtle"
+                      disabled={running}
+                      onClick={() => void handleRerunRequest()}
+                    >
+                      <AppIcon name="sparkles" className="h-3.5 w-3.5" />改为执行改编
+                    </button>
+                  ) : null}
+                </>
+              ) : hasUpstreamSource ? (
+                <>
+                  <button
+                    type="button"
+                    className={`wf-btn${simpleMode ? '' : ' wf-btn-primary'}`}
+                    disabled={running}
+                    onClick={() => void handleRerunRequest()}
+                  >
+                    <AppIcon name="sparkles" className="h-3.5 w-3.5" />{simpleMode ? '开始改编' : '开始剧本洗稿'}
+                  </button>
+                  {onSkipStage && !isTrialView ? (
+                    <button
+                      type="button"
+                      className="wf-btn wf-btn-subtle"
+                      data-testid="wf-s2-skip-rewrite"
+                      disabled={running || saving}
+                      onClick={() => void onSkipStage()}
+                    >
+                      <AppIcon name="arrowRight" className="h-3.5 w-3.5" />跳过改编，直接配图
+                    </button>
+                  ) : null}
+                </>
               ) : (
-                <button type="button" className="wf-btn wf-btn-primary" onClick={onJumpToStage1}>
-                  <AppIcon name="arrowRight" className="h-3.5 w-3.5" />前往剧本解析
+                <button type="button" className={`wf-btn${simpleMode ? '' : ' wf-btn-primary'}`} onClick={onJumpToStage1}>
+                  <AppIcon name="arrowRight" className="h-3.5 w-3.5" />{simpleMode ? '去看懂视频' : '前往剧本解析'}
                 </button>
               )}
             </div>
@@ -592,19 +1081,34 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
       ) : (
         <>
           {/* Aligned Dual-Pane Split */}
-          <div className={`wf-s2-split${refCollapsed ? ' is-ref-collapsed' : ''}`}>
+          <div className={`wf-s2-split${editorMode === 'script' ? ' is-script-mode' : ''}${refCollapsed ? ' is-ref-collapsed' : ''}`}>
             {/* Left Reference: Original Script */}
             {!refCollapsed ? (
-              <section className="wf-s2-pane is-original" aria-label="原剧本参考">
+              <section className={`wf-s2-pane is-original${editorMode === 'script' ? ' is-script-pane' : ''}`} aria-label="原剧本参考">
                 <div className="wf-s2-pane-head">
                   <div className="wf-s2-pane-title">
                     <AppIcon name="fileText" className="h-3.5 w-3.5" />
-                    <span className="truncate">原剧本{originalArtifact?.title ? ` · ${originalArtifact.title}` : ''}</span>
+                    <span className="truncate">
+                      {editorMode === 'script'
+                        ? `原始剧本参考（左侧轨迹）${originalArtifact?.title ? ` · ${originalArtifact.title}` : ''}`
+                        : `原剧本${originalArtifact?.title ? ` · ${originalArtifact.title}` : ''}`}
+                    </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
                     <span className="wf-s2-pane-meta wf-num">
-                      {originalArtifact?.beats.length || 0} 拍 · {originalArtifact?.estimatedDurationSec || 0}s
+                      {originalArtifact?.beats.length || 0} 段 · {originalArtifact?.estimatedDurationSec || 0}s
                     </span>
+                    {editorMode === 'script' && originalScriptText ? (
+                      <button
+                        type="button"
+                        className="wf-btn wf-btn-ghost wf-btn-icon wf-btn-xs"
+                        title="复制原始剧本"
+                        aria-label="复制原始剧本"
+                        onClick={() => void handleCopyText(originalScriptText, '原始剧本')}
+                      >
+                        <AppIcon name="copy" className="h-3.5 w-3.5" />
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="wf-btn wf-btn-ghost wf-btn-icon wf-btn-xs"
@@ -617,37 +1121,78 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
                   </div>
                 </div>
                 <div className="wf-s2-pane-body">
-                  {originalArtifact?.hookAnalysis ? (
-                    <div className="wf-s2-beat-item">
-                      <span className="wf-param-label">原片钩子分析</span>
-                      <p className="wf-beat-text text-[12px]">{originalArtifact.hookAnalysis}</p>
-                    </div>
-                  ) : null}
-                  {originalArtifact && originalArtifact.beats.length > 0 ? (
-                    originalArtifact.beats.map((beat, idx) => (
-                      <div key={`orig-${beat.beatIndex}-${idx}`} className="wf-s2-beat-item">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="wf-beat-index">原拍 #{String(idx + 1).padStart(2, '0')} · {beat.sceneHeading}</span>
-                          {beat.timecode ? <span className="wf-badge is-muted wf-num">{beat.timecode}</span> : null}
-                        </div>
-                        {beat.visualAction ? (
-                          <div className="wf-beat-text text-[12px]">
-                            <span className="wf-param-label mr-1.5">画面</span>
-                            {beat.visualAction}
-                          </div>
-                        ) : null}
-                        {beat.dialogue ? (
-                          <div className="wf-beat-text text-[12px]">
-                            <span className="wf-param-label mr-1.5">对白</span>
-                            {beat.dialogue}
-                          </div>
-                        ) : null}
+                  {editorMode === 'script' ? (
+                    originalScriptText ? (
+                      <div className="wf-s2-script-ref-box" data-testid="wf-s2-original-script">
+                        {renderFormattedScriptBlocks(originalScriptText)}
                       </div>
-                    ))
+                    ) : (
+                      <div className="wf-empty" style={{ padding: '28px 16px' }}>
+                        <div className="wf-empty-desc">暂无原剧本参考内容。</div>
+                      </div>
+                    )
                   ) : (
-                    <div className="wf-empty" style={{ padding: '28px 16px' }}>
-                      <div className="wf-empty-desc">暂无原剧本节拍对照。</div>
-                    </div>
+                    <>
+                      {originalArtifact?.hookAnalysis ? (
+                        <div className="wf-s2-beat-item">
+                          <span className="wf-param-label">原片钩子分析</span>
+                          <p className="wf-beat-text text-[12px]">{originalArtifact.hookAnalysis}</p>
+                        </div>
+                      ) : null}
+                      {originalArtifact && originalArtifact.beats.length > 0 ? (
+                        originalArtifact.beats.map((beat, idx) => (
+                          <div key={`orig-${beat.beatIndex}-${idx}`} className="wf-s2-beat-item">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="wf-beat-index">原拍 #{String(idx + 1).padStart(2, '0')} · {beat.sceneHeading}</span>
+                              {beat.timecode ? <span className="wf-badge is-muted wf-num">{beat.timecode}</span> : null}
+                            </div>
+                            {beat.visualAction ? (
+                              <div className="wf-beat-text text-[12px]">
+                                <span className="wf-param-label mr-1.5">画面</span>
+                                {beat.visualAction}
+                              </div>
+                            ) : null}
+                            {(() => {
+                              const refLines = getBeatDialogueLines(beat)
+                              if (refLines.length > 0) {
+                                return (
+                                  <div className="wf-s2-ref-dialogue-list">
+                                    {refLines.map((line, lIdx) => (
+                                      <div key={`ref-dl-${beat.beatIndex}-${lIdx}`} className="wf-s2-ref-dialogue-line">
+                                        {line.speaker ? (
+                                          <span className="wf-s2-ref-speaker">{line.speaker}</span>
+                                        ) : null}
+                                        {line.delivery !== 'dialogue' ? (
+                                          <span className={`wf-s2-ref-tag is-${line.delivery}`}>
+                                            {SCRIPT_DIALOGUE_DELIVERY_LABELS[line.delivery]}
+                                          </span>
+                                        ) : null}
+                                        {line.span && line.span !== 'single' ? (
+                                          <span className="wf-s2-ref-tag is-cross">
+                                            {SCRIPT_DIALOGUE_SPAN_LABELS[line.span]}
+                                          </span>
+                                        ) : null}
+                                        <span className="wf-s2-ref-text">{line.text}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )
+                              }
+                              return beat.dialogue ? (
+                                <div className="wf-beat-text text-[12px]">
+                                  <span className="wf-param-label mr-1.5">对白</span>
+                                  {beat.dialogue}
+                                </div>
+                              ) : null
+                            })()}
+                          </div>
+                        ))
+                      ) : (
+                        <div className="wf-empty" style={{ padding: '28px 16px' }}>
+                          <div className="wf-empty-desc">暂无原剧本节拍对照。</div>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               </section>
@@ -655,27 +1200,119 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
 
             {/* Right Editor: Rewritten Script */}
             <section
-              className={`wf-s2-pane is-rewritten${isTrialView ? ' is-trial' : ''}`}
+              className={`wf-s2-pane is-rewritten${editorMode === 'script' ? ' is-script-pane' : ''}${isTrialView ? ' is-trial' : ''}`}
               aria-label="洗稿剧本编辑"
             >
               <div className="wf-s2-pane-head">
                 <div className="wf-s2-pane-title">
                   <AppIcon name="edit" className="h-3.5 w-3.5" />
-                  <span>{isTrialView ? '试跑产出（只读）' : '洗稿后 · 可直接修改'}</span>
+                  <span className={editorMode === 'script' ? 'wf-s2-script-accent-title' : undefined}>
+                    {isTrialView
+                      ? '试跑产出（只读）'
+                      : editorMode === 'script'
+                        ? '可视化二次定稿编修（右侧编排）'
+                        : simpleMode
+                          ? '新稿 · 可直接修改'
+                          : '洗稿后 · 可直接修改'}
+                  </span>
                   {draft.styleTag ? <span className="wf-badge">{draft.styleTag}</span> : null}
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    className={`wf-btn wf-btn-ghost wf-btn-xs${showDiff ? ' is-pressed' : ''}`}
-                    aria-pressed={showDiff}
-                    title="标出相对原剧本的改写之处"
-                    onClick={() => setShowDiff((v) => !v)}
-                  >
-                    <AppIcon name="sparkles" className="h-3 w-3" />
-                    <span>高亮改写</span>
-                  </button>
-                  {refCollapsed ? (
+                  <div className="wf-s2-mode-tabs" role="tablist" aria-label="剧本编辑视图">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={editorMode === 'script'}
+                      data-testid="wf-s2-mode-script"
+                      className={`wf-s2-mode-tab${editorMode === 'script' ? ' is-active' : ''}`}
+                      onClick={() => handleSwitchEditorMode('script')}
+                    >
+                      剧本全文
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={editorMode === 'cards'}
+                      data-testid="wf-s2-mode-cards"
+                      className={`wf-s2-mode-tab${editorMode === 'cards' ? ' is-active' : ''}`}
+                      onClick={() => handleSwitchEditorMode('cards')}
+                    >
+                      分场卡片
+                    </button>
+                  </div>
+                  {editorMode === 'script' ? (
+                    <>
+                      <button
+                        type="button"
+                        className={`wf-btn wf-btn-ghost wf-btn-xs${metaExpanded ? ' is-pressed' : ''}`}
+                        aria-expanded={metaExpanded}
+                        title="展开或收起剧名、改编摘要与冲突弧线"
+                        onClick={() => setMetaExpanded((v) => !v)}
+                      >
+                        <span>概要</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="wf-btn wf-btn-ghost wf-btn-icon wf-btn-xs"
+                        title="复制改编后剧本"
+                        aria-label="复制改编后剧本"
+                        onClick={() => void handleCopyText(scriptText, '改编剧本')}
+                      >
+                        <AppIcon name="copy" className="h-3.5 w-3.5" />
+                      </button>
+                      {canManageSkills && onQuoteSnippet ? (
+                        <button
+                          type="button"
+                          className="wf-btn wf-btn-ghost wf-btn-xs"
+                          data-expert-only
+                          title="引用改编剧本到右侧 Skill 调优"
+                          onClick={() => onQuoteSnippet({
+                            label: `S2 改编剧本 · ${draft.title || '全文'}`,
+                            text: scriptText.slice(0, 1500),
+                          })}
+                        >
+                          <AppIcon name="sparkles" className="h-3 w-3" />引用调优
+                        </button>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>
+                      {(() => {
+                        const d = diffS2Scenes(draft.scenes, originalArtifact?.beats || [])
+                        if (d.unaligned + d.added + d.removed === 0) return null
+                        return (
+                          <span className="wf-s2-diff-summary wf-num" data-expert-only>
+                            {d.unaligned > 0 ? <span className="is-warn" title="缺少或无法匹配 sourceBeatId">未对齐 {d.unaligned}</span> : null}
+                            {d.added > 0 ? <span>新增 {d.added}</span> : null}
+                            {d.removed > 0 ? <span>原拍未使用 {d.removed}</span> : null}
+                          </span>
+                        )
+                      })()}
+                      <button
+                        type="button"
+                        className={`wf-btn wf-btn-ghost wf-btn-xs${showDiff ? ' is-pressed' : ''}`}
+                        data-expert-only
+                        aria-pressed={showDiff}
+                        title="标出相对原剧本的改写之处"
+                        onClick={() => setShowDiff((v) => !v)}
+                      >
+                        <AppIcon name="sparkles" className="h-3 w-3" />
+                        <span>高亮改写</span>
+                      </button>
+                    </>
+                  )}
+                  {simpleMode ? (
+                    <button
+                      type="button"
+                      className={`wf-btn wf-btn-ghost wf-btn-xs${refCollapsed ? '' : ' is-pressed'}`}
+                      data-testid="wf-s2-compare"
+                      aria-pressed={!refCollapsed}
+                      onClick={() => setRefCollapsed(!refCollapsed)}
+                    >
+                      <AppIcon name="fileText" className="h-3 w-3" />
+                      <span>对照原稿</span>
+                    </button>
+                  ) : refCollapsed ? (
                     <button
                       type="button"
                       className="wf-btn wf-btn-ghost wf-btn-xs"
@@ -689,87 +1326,114 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
               </div>
 
               <div className="wf-s2-pane-body">
-                {/* Title + Hook Line + Rewrite Highlights */}
-                <div className="wf-s2-beat-item">
-                  <div className="wf-field-row">
-                    <div className="wf-field">
-                      <label className="wf-label">新剧标题</label>
-                      <input
-                        className="wf-input wf-input-sm"
-                        value={draft.title}
-                        readOnly={isTrialView}
-                        onChange={(e) => updateDraftField('title', e.target.value)}
-                      />
-                    </div>
-                    <div className="wf-field">
-                      <label className="wf-label">前 3 秒爆款抓手</label>
-                      <input
-                        className="wf-input wf-input-sm"
-                        value={draft.hookLine3s}
-                        readOnly={isTrialView}
-                        onChange={(e) => updateDraftField('hookLine3s', e.target.value)}
-                      />
-                    </div>
-                  </div>
-                  <div className="wf-field">
-                    <label className="wf-label">改编策略摘要</label>
-                    <textarea
-                      className="wf-textarea"
-                      rows={2}
-                      value={draft.rewriteSummary}
-                      readOnly={isTrialView}
-                      onChange={(e) => updateDraftField('rewriteSummary', e.target.value)}
-                    />
-                  </div>
-                  {showDiff && Array.isArray(draft.changeHighlights) && draft.changeHighlights.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {draft.changeHighlights.map((hl, idx) => (
-                        <span key={`${hl}-${idx}`} className="wf-s2-diff-chip is-changed">
-                          {hl}
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-
-                {/* Collapsible 5-Part Conflict Arc */}
-                <div className="wf-accordion">
-                  <button
-                    type="button"
-                    className="wf-accordion-trigger"
-                    aria-expanded={arcExpanded}
-                    onClick={() => setArcExpanded((v) => !v)}
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <AppIcon name="bolt" className="h-3.5 w-3.5" />
-                      <span>五段式冲突弧线（钩子 → 升级 → 反转 → 高潮 → 收尾）</span>
-                    </span>
-                    <AppIcon name={arcExpanded ? 'chevronUp' : 'chevronDown'} className="h-3.5 w-3.5" />
-                  </button>
-                  {arcExpanded ? (
-                    <div className="wf-accordion-body">
-                      {([
-                        { key: 'hook', label: '1. 开场钩子' },
-                        { key: 'escalation', label: '2. 冲突升级' },
-                        { key: 'twistOrReveal', label: '3. 核心反转 / 揭秘' },
-                        { key: 'climaxOrDemo', label: '4. 高潮 / 演示' },
-                        { key: 'ctaOrEnding', label: '5. 收尾 / 行动号召' },
-                      ] as const).map((arc) => (
-                        <div key={arc.key} className="wf-field">
-                          <label className="wf-label">{arc.label}</label>
+                {/* Title + Hook Line + Rewrite Highlights (collapsible in Script mode so screenplay gets full height) */}
+                {(editorMode === 'cards' || metaExpanded) ? (
+                  <>
+                    <div className="wf-s2-beat-item">
+                      <div className="wf-field-row">
+                        <div className="wf-field">
+                          <label className="wf-label" data-expert-only>新剧标题</label>
                           <input
                             className="wf-input wf-input-sm"
-                            value={draft.conflictArc?.[arc.key] || ''}
+                            value={draft.title}
                             readOnly={isTrialView}
-                            onChange={(e) => updateConflictArc(arc.key, e.target.value)}
+                            placeholder="剧名"
+                            onChange={(e) => updateDraftField('title', e.target.value)}
                           />
                         </div>
-                      ))}
+                        <div className="wf-field">
+                          <label className="wf-label" data-expert-only>前 3 秒爆款抓手</label>
+                          <input
+                            className="wf-input wf-input-sm"
+                            value={draft.hookLine3s}
+                            readOnly={isTrialView}
+                            placeholder="前 3 秒抓手"
+                            onChange={(e) => updateDraftField('hookLine3s', e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      <div className="wf-field">
+                        <label className="wf-label" data-expert-only>改编策略摘要</label>
+                        <textarea
+                          className="wf-textarea"
+                          rows={2}
+                          value={draft.rewriteSummary}
+                          readOnly={isTrialView}
+                          placeholder="这一版改了什么"
+                          onChange={(e) => updateDraftField('rewriteSummary', e.target.value)}
+                        />
+                      </div>
+                      {showDiff && Array.isArray(draft.changeHighlights) && draft.changeHighlights.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          {draft.changeHighlights.map((hl, idx) => (
+                            <span key={`${hl}-${idx}`} className="wf-s2-diff-chip is-changed">
+                              {hl}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
-                  ) : null}
-                </div>
 
-                {/* Editable Rewritten Scenes */}
+                    {/* Collapsible 5-Part Conflict Arc */}
+                    <div className="wf-accordion" data-expert-only>
+                      <button
+                        type="button"
+                        className="wf-accordion-trigger"
+                        aria-expanded={arcExpanded}
+                        onClick={() => setArcExpanded((v) => !v)}
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <AppIcon name="bolt" className="h-3.5 w-3.5" />
+                          <span>五段式冲突弧线（钩子 → 升级 → 反转 → 高潮 → 收尾）</span>
+                        </span>
+                        <AppIcon name={arcExpanded ? 'chevronUp' : 'chevronDown'} className="h-3.5 w-3.5" />
+                      </button>
+                      {arcExpanded ? (
+                        <div className="wf-accordion-body">
+                          {([
+                            { key: 'hook', label: '1. 开场钩子' },
+                            { key: 'escalation', label: '2. 冲突升级' },
+                            { key: 'twistOrReveal', label: '3. 核心反转 / 揭秘' },
+                            { key: 'climaxOrDemo', label: '4. 高潮 / 演示' },
+                            { key: 'ctaOrEnding', label: '5. 收尾 / 行动号召' },
+                          ] as const).map((arc) => (
+                            <div key={arc.key} className="wf-field">
+                              <label className="wf-label">{arc.label}</label>
+                              <input
+                                className="wf-input wf-input-sm"
+                                value={draft.conflictArc?.[arc.key] || ''}
+                                readOnly={isTrialView}
+                                onChange={(e) => updateConflictArc(arc.key, e.target.value)}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  </>
+                ) : null}
+
+                {editorMode === 'script' ? (
+                  <div className="wf-s2-script-editor-frame">
+                    <textarea
+                      className="wf-s2-script-textarea"
+                      data-testid="wf-s2-script-editor"
+                      aria-label="改编后剧本文本"
+                      value={scriptText}
+                      readOnly={isTrialView}
+                      spellCheck={false}
+                      placeholder={'### **第1段 [00:00-00:10]**\n【场景】：...\n【台词】：角色：“...”'}
+                      onChange={(e) => {
+                        if (isTrialView) return
+                        setScriptText(e.target.value)
+                        setDirty(true)
+                        draftVersionRef.current += 1
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <>
+                    {/* Editable Rewritten Scenes */}
                 {draft.scenes.map((scene, idx) => {
                   const alignment = alignSceneToBeat(scene, originalArtifact?.beats || [])
                   const origBeat = alignment.origBeat
@@ -780,49 +1444,48 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
                   )
                   return (
                     <article key={`sc-${scene.sceneIndex}-${idx}`} className="wf-s2-beat-item">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-                          <span className="wf-beat-index">场景 #{String(idx + 1).padStart(2, '0')}</span>
-                          {isUnaligned ? (
-                            <span className="wf-s2-diff-chip is-unaligned" title="该场景缺少 sourceBeatId，无法与原拍对齐">未对齐</span>
-                          ) : null}
-                          {isAdded ? (
-                            <span className="wf-s2-diff-chip is-added">+ 新增场次</span>
-                          ) : null}
-                          {origBeat ? (
-                            <span className="wf-s2-diff-chip is-aligned" title={`对齐原拍 #${origBeat.beatIndex}`}>对齐原拍 #{origBeat.beatIndex}</span>
-                          ) : null}
+                      <div className="wf-s2-scene-head">
+                        <div className="wf-s2-scene-head-main">
+                          <span className="wf-beat-index" title={`场景 #${String(idx + 1).padStart(2, '0')}`}>#{String(idx + 1).padStart(2, '0')}</span>
                           <input
-                            className="wf-input wf-input-sm"
-                            style={{ width: 150 }}
+                            className="wf-input wf-input-sm wf-input-quiet wf-s2-scene-location"
                             value={scene.location}
                             readOnly={isTrialView}
                             placeholder="场景地点"
                             onChange={(e) => updateScene(idx, { location: e.target.value })}
                           />
                           <input
-                            className="wf-input wf-input-sm"
-                            style={{ width: 96 }}
+                            className="wf-input wf-input-sm wf-input-quiet"
+                            style={{ width: 88 }}
                             value={scene.beat}
                             readOnly={isTrialView}
                             placeholder="节拍功能"
                             onChange={(e) => updateScene(idx, { beat: e.target.value })}
                           />
-                          <div className="inline-flex items-center gap-1">
+                          <div className="wf-s2-scene-duration">
                             <input
                               type="number"
                               min={2}
-                              max={60}
-                              className="wf-input wf-input-sm wf-num"
-                              style={{ width: 58 }}
+                              max={180}
+                              aria-label="时长（秒）"
+                              className="wf-input wf-input-sm wf-input-quiet wf-num"
+                              style={{ width: 50 }}
                               value={scene.durationSec}
                               readOnly={isTrialView}
-                              onChange={(e) => updateScene(idx, { durationSec: Math.max(2, Number(e.target.value) || 5) })}
+                              onChange={(e) => updateScene(idx, { durationSec: Math.max(2, Math.min(180, Number(e.target.value) || 5)) })}
                             />
-                            <span className="text-[11px] text-[var(--fos-text-4)]">秒</span>
+                            <span>秒</span>
                           </div>
+                          {isAdded ? (
+                            <span className="wf-s2-diff-chip is-added" data-expert-only title={`新增场景（sourceBeatId: ${scene.sourceBeatId}）`}>新增</span>
+                          ) : isUnaligned ? (
+                            <span className="wf-s2-diff-chip is-unaligned" data-expert-only title="该场景缺少 sourceBeatId，无法与原拍对齐">未对齐</span>
+                          ) : null}
+                          {origBeat ? (
+                            <span className="wf-s2-diff-chip is-aligned" data-expert-only title={`对齐原拍 #${origBeat.beatIndex}`}>原拍 #{origBeat.beatIndex}</span>
+                          ) : null}
                           {showDiff && dialogueChanged && !isUnaligned ? (
-                            <span className="wf-s2-diff-chip is-changed">已改写</span>
+                            <span className="wf-s2-diff-chip is-changed" data-expert-only>已改写</span>
                           ) : null}
                         </div>
 
@@ -830,7 +1493,8 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
                           {canManageSkills && onQuoteSnippet ? (
                             <button
                               type="button"
-                              className="wf-btn wf-btn-ghost wf-btn-xs"
+                              className="wf-btn wf-btn-ghost wf-btn-xs wf-reveal"
+                              data-expert-only
                               title="引用本场到右侧 Skill 调优"
                               onClick={() => onQuoteSnippet({
                                 label: `S2 场景 #${String(idx + 1).padStart(2, '0')} · ${scene.location}`,
@@ -843,7 +1507,8 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
                           {!isTrialView && draft.scenes.length > 1 ? (
                             <button
                               type="button"
-                              className="wf-btn wf-btn-ghost wf-btn-icon wf-btn-sm"
+                              className="wf-btn wf-btn-ghost wf-btn-icon wf-btn-xs is-danger wf-reveal"
+                              title="删除本场"
                               aria-label={`删除场景 ${idx + 1}`}
                               onClick={() => void removeScene(idx)}
                             >
@@ -854,7 +1519,7 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
                       </div>
 
                       {showDiff && origBeat && origBeat.dialogue?.trim() && dialogueChanged ? (
-                        <div className="text-[11.5px] leading-relaxed">
+                        <div className="text-[12px] leading-relaxed">
                           <span className="wf-s2-diff-mark-del mr-1.5">{origBeat.dialogue.slice(0, 72)}{origBeat.dialogue.length > 72 ? '…' : ''}</span>
                           <span className="wf-s2-diff-mark-add">{scene.dialogue.slice(0, 72)}{scene.dialogue.length > 72 ? '…' : ''}</span>
                         </div>
@@ -862,30 +1527,46 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
 
                       <div className="wf-beat-grid">
                         <div className="wf-field">
-                          <label className="wf-label">画面演出</label>
+                          <label className="wf-label" data-expert-only>画面演出</label>
                           <textarea
                             className="wf-textarea"
-                            rows={3}
+                            rows={2}
                             value={scene.visualAction}
                             readOnly={isTrialView}
+                            placeholder="画面"
+
                             onChange={(e) => updateScene(idx, { visualAction: e.target.value })}
                           />
                         </div>
                         <div className="wf-field">
-                          <label className="wf-label">对白 / 旁白</label>
+                          <label className="wf-label" data-expert-only>角色对白</label>
                           <textarea
                             className="wf-textarea"
-                            rows={3}
+                            rows={2}
                             value={scene.dialogue}
                             readOnly={isTrialView}
+                            placeholder="台词"
                             onChange={(e) => updateScene(idx, { dialogue: e.target.value })}
                           />
                         </div>
                       </div>
 
+                      {(!simpleMode || Boolean(scene.voiceover?.trim())) ? (
+                        <div className="wf-field">
+                          <label className="wf-label" data-expert-only>画外音 / 旁白</label>
+                          <input
+                            className="wf-input wf-input-sm"
+                            value={scene.voiceover || ''}
+                            readOnly={isTrialView}
+                            placeholder="旁白或口播解说（可留空）…"
+                            onChange={(e) => updateScene(idx, { voiceover: e.target.value })}
+                          />
+                        </div>
+                      ) : null}
+
                       <div className="wf-field-row">
                         <div className="wf-field">
-                          <label className="wf-label">屏幕花字 / 字幕</label>
+                          <label className="wf-label" data-expert-only>屏幕花字 / 字幕</label>
                           <input
                             className="wf-input wf-input-sm"
                             value={scene.onscreenText || ''}
@@ -894,7 +1575,7 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
                             onChange={(e) => updateScene(idx, { onscreenText: e.target.value })}
                           />
                         </div>
-                        <div className="wf-field">
+                        <div className="wf-field" data-expert-only>
                           <label className="wf-label">改编亮点备注</label>
                           <input
                             className="wf-input wf-input-sm"
@@ -916,6 +1597,8 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
                     </button>
                   </div>
                 ) : null}
+                  </>
+                )}
               </div>
             </section>
           </div>

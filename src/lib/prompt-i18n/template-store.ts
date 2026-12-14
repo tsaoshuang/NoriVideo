@@ -13,14 +13,22 @@ function buildCacheKey(promptId: PromptId, locale: PromptLocale) {
 }
 
 export function getPromptTemplate(promptId: PromptId, locale: PromptLocale): string {
-  const entry = PROMPT_CATALOG[promptId]
-  if (!entry) {
+  if (locale !== 'zh' && locale !== 'en') {
+    throw new PromptI18nError(
+      'PROMPT_TEMPLATE_NOT_FOUND',
+      promptId,
+      `Unsupported prompt locale: ${String(locale)}`,
+      { locale },
+    )
+  }
+  if (!Object.hasOwn(PROMPT_CATALOG, promptId)) {
     throw new PromptI18nError(
       'PROMPT_ID_UNREGISTERED',
       promptId,
       `Prompt is not registered: ${promptId}`,
     )
   }
+  const entry = PROMPT_CATALOG[promptId]
 
   // Check for user override from async context
   const overrides = getActivePromptOverrides()
@@ -33,7 +41,16 @@ export function getPromptTemplate(promptId: PromptId, locale: PromptLocale): str
   const cached = templateCache.get(cacheKey)
   if (cached) return cached
 
-  const filePath = path.join(process.cwd(), 'lib', 'prompts', `${entry.pathStem}.${locale}.txt`)
+  const promptsRoot = path.resolve(process.cwd(), 'lib', 'prompts')
+  const filePath = path.resolve(promptsRoot, `${entry.pathStem}.${locale}.txt`)
+  if (!filePath.startsWith(`${promptsRoot}${path.sep}`)) {
+    throw new PromptI18nError(
+      'PROMPT_TEMPLATE_NOT_FOUND',
+      promptId,
+      `Prompt template not found: ${promptId}`,
+      { locale },
+    )
+  }
   let template = ''
   try {
     template = fs.readFileSync(filePath, 'utf-8')
@@ -41,8 +58,8 @@ export function getPromptTemplate(promptId: PromptId, locale: PromptLocale): str
     throw new PromptI18nError(
       'PROMPT_TEMPLATE_NOT_FOUND',
       promptId,
-      `Prompt template not found: ${filePath}`,
-      { filePath, locale },
+      `Prompt template not found: ${promptId} (${locale})`,
+      { locale },
     )
   }
 

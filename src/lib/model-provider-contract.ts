@@ -6,6 +6,9 @@ export const MODEL_PROVIDER = {
   HUIMENGI: 'huimengi',
   AILINK: 'ailink',
   TOPENROUTER: 'topenrouter',
+  ARK: 'ark',
+  BOPBOP: 'bopbop',
+  BYTESTREAM: 'bytestream',
 } as const
 
 export type ModelProviderKey = (typeof MODEL_PROVIDER)[keyof typeof MODEL_PROVIDER]
@@ -31,6 +34,9 @@ export const MODEL_PROVIDER_PRESETS: readonly ModelProviderPreset[] = [
   { id: MODEL_PROVIDER.HUIMENGI, name: '绘梦工坊 API', baseUrl: 'https://api.huimengi.com' },
   { id: MODEL_PROVIDER.AILINK, name: 'AILink API', baseUrl: 'https://ailink.jinghua.security' },
   { id: MODEL_PROVIDER.TOPENROUTER, name: 'TopenRouter API', baseUrl: 'https://tp-api.chinadatapay.com:8000' },
+  { id: MODEL_PROVIDER.ARK, name: '火山方舟 Ark', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3' },
+  { id: MODEL_PROVIDER.BOPBOP, name: 'BopBop API', baseUrl: 'https://bopbop.tv' },
+  { id: MODEL_PROVIDER.BYTESTREAM, name: 'ByteStream API', baseUrl: 'https://aiapi.bytestream.com.cn' },
 ]
 
 export const MODEL_PROVIDER_NAME_ZH: Readonly<Record<string, string>> = Object.fromEntries(
@@ -44,6 +50,14 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
   { modelId: 'qwen3.8-max', name: 'Qwen 3.8 Max', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
   { modelId: 'kimi-k2.6', name: 'Kimi K2.6', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
   { modelId: 'claude-sonnet-5', name: 'Claude Sonnet 5', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
+  { modelId: 'gpt-5.6-luna', name: 'GPT-5.6 Luna', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
+  { modelId: 'gpt-5.6-terra', name: 'GPT-5.6 Terra', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
+  { modelId: 'gpt-5.6-sol', name: 'GPT-5.6 Sol', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
+  { modelId: 'gpt-6-luna', name: 'GPT-6 Luna', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
+  { modelId: 'gpt-6-sol', name: 'GPT-6 Sol', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
+  { modelId: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
+  { modelId: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
+  { modelId: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', type: 'llm', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'text' },
   { modelId: 'gpt-image-2.5-flare', name: 'GPT Image 2.5 Flare', type: 'image', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'image' },
   { modelId: 'gpt-image-2.5-sunburst', name: 'GPT Image 2.5 Sunburst', type: 'image', provider: MODEL_PROVIDER.OPENLUX, capabilityGroup: 'image' },
 ]
@@ -56,11 +70,13 @@ export function getRawProviderKey(providerId?: string): string {
 
 export function normalizeModelProviderKey(providerId?: string): ModelProviderKey | null {
   const rawKey = getRawProviderKey(providerId).toLowerCase()
+  // BILL-037: huimengi & ailink have been delisted; ark is enabled for S1 video understanding pricing/routes
   return rawKey === MODEL_PROVIDER.OPENLUX
     || rawKey === MODEL_PROVIDER.KUAIZI
-    || rawKey === MODEL_PROVIDER.HUIMENGI
-    || rawKey === MODEL_PROVIDER.AILINK
     || rawKey === MODEL_PROVIDER.TOPENROUTER
+    || rawKey === MODEL_PROVIDER.ARK
+    || rawKey === MODEL_PROVIDER.BOPBOP
+    || rawKey === MODEL_PROVIDER.BYTESTREAM
     ? rawKey
     : null
 }

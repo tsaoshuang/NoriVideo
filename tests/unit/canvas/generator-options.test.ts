@@ -6,14 +6,19 @@ import {
   CANVAS_LEGACY_PANORAMA_ASPECT_RATIO,
   CANVAS_PANORAMA_ASPECT_RATIO,
   CANVAS_VIDEO_ASPECT_RATIOS,
+  CANVAS_VIDEO_DURATION_MAX,
   CANVAS_VIDEO_RESOLUTIONS,
   canvasVideoAspectRatioOptions,
   canvasPanoramaEditorAspectRatio,
   canvasVideoEditorMode,
+  isBopbopHappywanVideoModelKey,
+  isBopbopModelKey,
+  isBopbopSeedanceVideoModelKey,
   normalizeCanvasImageGenerationOptions,
   normalizeCanvasVideoGenerationOptions,
   resolveCanvasSuperresolveGenerationResolution,
   resolveSupportedResolution,
+  resolveVideoModelSurfaceFlags,
 } from '@/lib/canvas/generator-options'
 
 describe('canvas generator surface option contract', () => {
@@ -54,6 +59,21 @@ describe('canvas generator surface option contract', () => {
       generateAudio: true,
       inputMode: 'firstlastframe',
     })
+    expect(CANVAS_VIDEO_DURATION_MAX).toBe(45)
+    expect(normalizeCanvasVideoGenerationOptions({ duration: 45 }, 'text').duration).toBe(45)
+    expect(isBopbopModelKey('bopbop::happywan')).toBe(true)
+    expect(isBopbopHappywanVideoModelKey('bopbop::happywan')).toBe(true)
+    expect(isBopbopHappywanVideoModelKey('bopbop::happywan-nv')).toBe(true)
+    expect(isBopbopHappywanVideoModelKey('bopbop::happywan-fixed-nv')).toBe(true)
+    expect(isBopbopSeedanceVideoModelKey('bopbop::happywan')).toBe(false)
+    expect(resolveVideoModelSurfaceFlags('bopbop::happywan')).toEqual({
+      supportsOmniReferenceTaskMode: false,
+      omniReferenceTaskModes: [],
+      supportsAdaptiveAspectRatio: false,
+      supportsAudioOnlyReference: false,
+      supportsFirstFrame: false,
+    })
+    expect(canvasVideoAspectRatioOptions('bopbop::happywan', 'text')).not.toContain('adaptive')
     expect(canvasVideoAspectRatioOptions('nori::norivideo2.5', 'firstlastframe')).toEqual(['adaptive'])
     expect(canvasVideoAspectRatioOptions('nori::norivideo2.5', 'text')).toContain('adaptive')
     expect(canvasVideoAspectRatioOptions('nori::seedance2.0', 'text')).not.toContain('adaptive')
@@ -105,8 +125,8 @@ describe('canvas generator surface option contract', () => {
   it('rejects values outside the replicated surface before task submission', () => {
     expect(() => normalizeCanvasImageGenerationOptions({ quality: 'ultra' })).toThrow('图片质量仅支持')
     expect(() => normalizeCanvasVideoGenerationOptions({ resolution: '2K' }, 'text')).toThrow('视频分辨率仅支持')
-    expect(() => normalizeCanvasVideoGenerationOptions({ duration: 3 }, 'text')).toThrow('4–30 秒')
-    expect(() => normalizeCanvasVideoGenerationOptions({ duration: 31 }, 'text')).toThrow('4–30 秒')
+    expect(() => normalizeCanvasVideoGenerationOptions({ duration: 3 }, 'text')).toThrow('4–45 秒')
+    expect(() => normalizeCanvasVideoGenerationOptions({ duration: 46 }, 'text')).toThrow('4–45 秒')
     expect(() => normalizeCanvasVideoGenerationOptions({ generateAudio: 'yes' }, 'text')).toThrow('布尔值')
     expect(() => normalizeCanvasVideoGenerationOptions({ fps: 0 }, 'text')).toThrow('视频帧率')
     expect(() => normalizeCanvasVideoGenerationOptions({}, 'image-to-video')).toThrow('视频模式仅支持')

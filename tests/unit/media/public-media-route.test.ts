@@ -5,8 +5,11 @@ const getMediaObjectByPublicIdMock = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/media/service', () => ({ getMediaObjectByPublicId: getMediaObjectByPublicIdMock }))
 
 const storageMocks = vi.hoisted(() => ({
+  getCdnReadUrl: vi.fn<(...args: unknown[]) => string | null>(() => null),
   getSignedObjectUrl: vi.fn(),
   getSignedUrl: vi.fn(() => '/api/storage/sign?key=images%2Fa.png'),
+  getObjectBuffer: vi.fn(async () => Buffer.from('bytes')),
+  getStorageType: vi.fn(() => 'tos'),
   toFetchableUrl: vi.fn((url: string) => url),
 }))
 vi.mock('@/lib/storage', () => storageMocks)
@@ -61,7 +64,7 @@ describe('public media route', () => {
     const response = await get('https://lanmiaoai.com/m/abc?proxy=1')
     expect(response.status).toBe(200)
     expect(response.headers.get('content-type')).toBe('video/mp4')
-    expect(storageMocks.getSignedObjectUrl).not.toHaveBeenCalled()
+    expect(storageMocks.getSignedObjectUrl).toHaveBeenCalledWith('images/a.png', 3600)
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
@@ -69,7 +72,7 @@ describe('public media route', () => {
     process.env.PUBLIC_MEDIA_REDIRECT = '0'
     const response = await get('https://lanmiaoai.com/m/abc')
     expect(response.status).toBe(200)
-    expect(storageMocks.getSignedObjectUrl).not.toHaveBeenCalled()
+    expect(storageMocks.getSignedObjectUrl).toHaveBeenCalledWith('images/a.png', 3600)
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 

@@ -1,6 +1,10 @@
 import type { FrameosMaterialItem, MaterialType } from '../materials/contracts'
 import type { CanvasGenerationMaterialReference } from '@/lib/canvas/generation-reference-contract'
 import {
+  CANVAS_VIDEO_DURATION_MAX,
+  CANVAS_VIDEO_DURATION_MIN,
+} from '@/lib/canvas/generator-options'
+import {
   isFrameosAssetCategory,
   type FrameosAssetCategory,
 } from '@/lib/frameos/material-category'
@@ -138,6 +142,28 @@ function regenerationMaterial(source: Record<string, unknown>, index: number): F
   }
 }
 
+export interface BuildToolboxRegenerationDraftOptions {
+  /** Supported video durations (seconds) from `/api/frameos/generation-config` for the matched model. */
+  durationOptions?: readonly number[] | null
+}
+
+function resolveToolboxRegenerationDuration(
+  rawDuration: unknown,
+  durationOptions?: readonly number[] | null,
+): number {
+  const validOptions = (durationOptions || [])
+    .filter((value): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0)
+  if (validOptions.length > 0) {
+    const parsed = finiteNumber(rawDuration)
+    const integer = parsed !== null ? Math.trunc(parsed) : null
+    if (integer !== null && validOptions.includes(integer)) {
+      return integer
+    }
+    return validOptions.includes(5) ? 5 : Math.min(...validOptions)
+  }
+  return clampInteger(rawDuration, CANVAS_VIDEO_DURATION_MIN, CANVAS_VIDEO_DURATION_MAX) ?? 5
+}
+
 /**
  * Builds a regeneration draft that is deliberately not an identity of the source
  * asset. It never restores idempotency keys, request hashes, canvas/node bindings
@@ -147,10 +173,12 @@ function regenerationMaterial(source: Record<string, unknown>, index: number): F
 export function buildToolboxRegenerationDraft(
   asset: ToolboxRegenerationAsset,
   type: ToolboxRegenerationType,
+  options?: BuildToolboxRegenerationDraftOptions,
 ): ToolboxRegenerationDraft | null {
   if (asset.type !== type) return null
   const params = record(asset.params)
-  const duration = clampInteger(params.duration, 4, 30)
+  const modelKey = text(params.modelKey) || text(asset.modelId)
+  const duration = resolveToolboxRegenerationDuration(params.duration, options?.durationOptions)
   const fps = clampInteger(params.fps, 1, 120)
   const quality = params.quality === 'low' || params.quality === 'medium' || params.quality === 'high'
     ? params.quality
@@ -158,7 +186,7 @@ export function buildToolboxRegenerationDraft(
   return {
     title: text(params.title),
     prompt: text(params.prompt),
-    modelKey: text(params.modelKey) || text(asset.modelId),
+    modelKey,
     ratio: text(params.aspectRatio) || '16:9',
     resolution: text(params.resolution),
     quality,

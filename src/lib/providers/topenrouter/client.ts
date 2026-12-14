@@ -71,13 +71,22 @@ function extractErrorDetails(payload: unknown, fallback: string): {
     }
   }
   const topLevelMessage = readString(root?.message)
-  if (topLevelMessage) {
+  const topLevelCode = readString(root?.code) || undefined
+  const topLevelRequestId = readString(root?.request_id) || undefined
+  if (topLevelMessage || topLevelCode) {
+    const rawMsg = topLevelCode && topLevelMessage && !topLevelMessage.includes(topLevelCode)
+      ? `${topLevelCode}: ${topLevelMessage}`
+      : (topLevelMessage || topLevelCode || fallback)
     return {
-      message: sanitizePublicError(topLevelMessage),
-      errorCode: readString(root?.code) || undefined,
+      message: sanitizePublicError(rawMsg),
+      errorCode: topLevelCode,
+      requestId: topLevelRequestId,
     }
   }
-  return { message: sanitizePublicError(fallback) }
+  return {
+    message: sanitizePublicError(fallback),
+    requestId: topLevelRequestId,
+  }
 }
 
 async function readJsonResponse(response: Response): Promise<unknown> {

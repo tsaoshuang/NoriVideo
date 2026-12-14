@@ -3,6 +3,8 @@ import { prisma } from '@/lib/prisma'
 import type { TaskJobData } from '@/lib/task/types'
 import {
   audioCapabilitiesForModel,
+  estimateAudioSecondsFromBytes,
+  estimateTtsMaxSeconds,
   normalizeAudioGenerationRequest,
 } from '@/lib/audio/generation-contract'
 import { generateProviderAudio } from '@/lib/audio/provider'
@@ -65,6 +67,8 @@ export async function handleToolboxAudioTask(job: Job<TaskJobData>) {
       assetId: asset.id,
       materialId: asset.materialId,
       audioUrl: asset.resultUrl,
+      skippedBilling: true,
+      actualQuantity: 0,
     }
   }
 
@@ -152,11 +156,20 @@ export async function handleToolboxAudioTask(job: Job<TaskJobData>) {
       materialId: material.id,
       materialMetadata: material.metadata,
     })
+    // BILL-050: When ffprobe returns null, use conservative byte/char fallback so audio never silently settles at 5s
+    const settledDurationSeconds = persisted.durationSeconds !== null
+      ? persisted.durationSeconds
+      : (request.mode === 'tts'
+        ? Math.max(
+            estimateTtsMaxSeconds(request.prompt),
+            estimateAudioSecondsFromBytes(persisted.byteLength ?? 0, persisted.contentType),
+          )
+        : (request.durationSeconds ?? estimateAudioSecondsFromBytes(persisted.byteLength ?? 0, persisted.contentType)))
     return {
       assetId: asset.id,
       materialId: material.id,
       audioUrl: persisted.storageKey,
-      ...(persisted.durationSeconds !== null ? { actualDurationSeconds: persisted.durationSeconds } : {}),
+      actualDurationSeconds: settledDurationSeconds,
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)

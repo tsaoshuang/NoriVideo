@@ -635,12 +635,8 @@
 
 .nori-admin .nori-admin-provider.is-openlux::before { background: var(--fos-hue-image); }
 .nori-admin .nori-admin-provider.is-openlux .nori-admin-provider-icon { color: var(--fos-hue-image); background: color-mix(in srgb, var(--fos-hue-image) 14%, transparent); }
-.nori-admin .nori-admin-provider.is-huimengi::before { background: var(--fos-warning); }
-.nori-admin .nori-admin-provider.is-huimengi .nori-admin-provider-icon { color: var(--fos-warning); background: color-mix(in srgb, var(--fos-warning) 14%, transparent); }
-.nori-admin .nori-admin-provider.is-ailink::before,
 .nori-admin .nori-admin-provider.is-topenrouter::before { background: var(--fos-hue-video); }
-.nori-admin .nori-admin-provider.is-openai::before { background: var(--fos-success); }
-.nori-admin .nori-admin-provider.is-openai .nori-admin-provider-icon { color: var(--fos-success); background: color-mix(in srgb, var(--fos-success) 14%, transparent); }
+.nori-admin .nori-admin-provider.is-bytestream::before { background: var(--fos-hue-video); }
 
 .nori-admin .nori-admin-secret-status {
   display: inline-flex;
@@ -1601,4 +1597,313 @@
   justify-content: center;
   gap: 8px;
   margin-top: 4px;
+}
+
+/* ===== Reconciliation Consumption Ledger (Dark + Day/Light safe) ===== */
+.nori-ledger-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--adm-border);
+  background: var(--adm-surface-2);
+}
+
+.nori-ledger-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fos-text-3);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.nori-ledger-tab:hover {
+  color: var(--fos-text-1);
+}
+
+.nori-ledger-tab.is-active {
+  background: var(--fos-brand-solid);
+  color: #ffffff;
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--fos-primary) 35%, transparent);
+}
+
+.nori-ledger-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.nori-ledger-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 900px) {
+  .nori-ledger-kpis {
+    grid-template-columns: 1fr;
+  }
+}
+
+.nori-ledger-kpi {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--adm-border);
+  background: var(--adm-surface-2);
+  transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.16s ease;
+}
+
+.nori-ledger-kpi.is-clickable {
+  cursor: pointer;
+}
+
+.nori-ledger-kpi.is-clickable:hover {
+  border-color: color-mix(in srgb, var(--fos-primary) 42%, var(--adm-border));
+  transform: translateY(-1px);
+}
+
+.nori-ledger-kpi.is-selected {
+  border-color: color-mix(in srgb, var(--fos-primary) 55%, transparent);
+  background: color-mix(in srgb, var(--fos-primary) 7%, var(--adm-surface-2));
+}
+
+.nori-ledger-kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fos-text-3);
+}
+
+.nori-ledger-kpi-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 99px;
+  border: 1px solid var(--adm-border);
+  background: var(--adm-surface-1);
+  color: var(--fos-text-2);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.nori-ledger-kpi-value {
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--fos-text-1);
+  font-variant-numeric: tabular-nums;
+}
+
+.nori-ledger-kpi-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fos-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.nori-ledger-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--adm-hairline);
+  background: var(--adm-surface-2);
+}
+
+.nori-ledger-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--adm-border);
+  background: var(--adm-surface-1);
+  color: var(--fos-text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.nori-ledger-filter-btn.is-active {
+  border-color: color-mix(in srgb, var(--fos-primary) 50%, transparent);
+  background: var(--fos-primary-soft);
+  color: var(--fos-primary-text);
+  font-weight: 600;
+}
+
+.nori-ledger-table-wrap {
+  overflow-x: auto;
+  border-radius: 12px;
+  border: 1px solid var(--adm-border);
+  background: var(--adm-surface-1);
+}
+
+.nori-ledger-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 12px;
+}
+
+.nori-ledger-table thead th {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--adm-hairline);
+  background: var(--adm-surface-2);
+  color: var(--fos-text-3);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.nori-ledger-table tbody td {
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--adm-hairline);
+  color: var(--fos-text-1);
+  vertical-align: middle;
+}
+
+.nori-ledger-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.nori-ledger-table tbody tr.is-main-row:hover {
+  background: color-mix(in srgb, var(--fos-primary) 4%, var(--adm-surface-2));
+}
+
+.nori-ledger-table tfoot td {
+  padding: 10px 14px;
+  border-top: 1px solid var(--adm-border);
+  background: var(--adm-surface-2);
+  color: var(--fos-text-1);
+  font-weight: 600;
+}
+
+.nori-ledger-subrow td {
+  padding: 0 !important;
+  background: color-mix(in srgb, var(--fos-bg-1) 65%, var(--adm-surface-2)) !important;
+}
+
+.nori-ledger-subbox {
+  padding: 12px 16px 14px;
+  border-top: 1px dashed var(--adm-border);
+}
+
+.nori-ledger-subscroll {
+  max-height: 340px;
+  overflow-y: auto;
+  border-radius: 9px;
+  border: 1px solid var(--adm-hairline);
+  background: var(--adm-surface-1);
+}
+
+.nori-ledger-subtable {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 11.5px;
+}
+
+.nori-ledger-subtable thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--adm-hairline);
+  background: var(--adm-surface-2);
+  color: var(--fos-text-3);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.nori-ledger-subtable tbody td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--adm-hairline);
+  color: var(--fos-text-1);
+}
+
+.nori-ledger-subtable tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.nori-ledger-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 2px;
+  font-size: 12px;
+  color: var(--fos-text-3);
+}
+
+.nori-ledger-page-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--adm-border);
+  background: var(--adm-surface-1);
+  color: var(--fos-text-2);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.nori-ledger-page-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--fos-primary) 42%, var(--adm-border));
+  color: var(--fos-text-1);
+}
+
+.nori-ledger-page-btn.is-active {
+  border-color: var(--fos-brand-solid);
+  background: var(--fos-brand-solid);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.nori-ledger-page-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }

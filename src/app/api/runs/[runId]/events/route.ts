@@ -21,6 +21,10 @@ export const GET = apiHandler(async (
   if (!run || run.userId !== session.user.id || !isPublicRunApiVisible(run)) {
     throw new ApiError('NOT_FOUND')
   }
+  const { getWorkspaceActor, isProjectHiddenFromActor } = await import('@/lib/collaboration/access')
+  if (await isProjectHiddenFromActor(getWorkspaceActor(session), run.projectId)) {
+    throw new ApiError('NOT_FOUND')
+  }
 
   const events = await listRunEventsAfterSeq({
     runId,

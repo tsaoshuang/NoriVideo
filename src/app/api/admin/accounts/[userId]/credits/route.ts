@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError, getIdempotencyKey } from '@/lib/api-errors'
 import { forbidden, isErrorResponse, requireAdminAuth } from '@/lib/api-auth'
+import { canAccessTeamWorkspaceManagement } from '@/lib/account/hierarchy'
 import { normalizeAccountRole, isSubaccountRole } from '@/lib/account/permissions'
 import { isDirectSubaccountOf, managedAccountSelect, serializeManagedAccount } from '@/lib/account/management'
 import {
@@ -11,6 +12,7 @@ import {
   rechargeAccountPoints,
   type CreditOperation,
 } from '@/lib/billing/credit-ledger'
+import { grantCreditBucketInTx } from '@/lib/billing/credit-buckets'
 import { prisma } from '@/lib/prisma'
 import { logInfo } from '@/lib/logging/core'
 import { cnyToPoints } from '@/lib/billing/credit-policy'
@@ -60,6 +62,7 @@ export const GET = apiHandler(async (
 
   const operatorId = authResult.session.user.actorId || authResult.session.user.id
   const operatorRole = normalizeAccountRole(authResult.session.user.role)
+  const canManageTeam = canAccessTeamWorkspaceManagement(authResult.session.user)
   const { userId } = await context.params
   const target = await prisma.user.findUnique({
     where: { id: userId },
@@ -69,8 +72,8 @@ export const GET = apiHandler(async (
 
   const targetRole = normalizeAccountRole(target.role)
   const allowed = target.id === operatorId
-    || (operatorRole === 'super_admin' && targetRole === 'admin' && target.parentAccountId === operatorId)
-    || (operatorRole === 'admin' && isSubaccountRole(targetRole) && isDirectSubaccountOf(target, operatorId))
+    || (operatorRole === 'super_admin' && targetRole === 'admin' && (target.parentAccountId === operatorId || target.parentAccountId === null))
+    || (canManageTeam && isSubaccountRole(targetRole) && isDirectSubaccountOf(target, operatorId))
   if (!allowed) return forbidden('只能查看自己直接管理账号的积分流水。')
 
   // A manager's self-scope would mark its own consume rows as manager-paid;
@@ -156,6 +159,7 @@ export const POST = apiHandler(async (
 
   const operatorId = authResult.session.user.actorId || authResult.session.user.id
   const operatorRole = normalizeAccountRole(authResult.session.user.role)
+  const canManageTeam = canAccessTeamWorkspaceManagement(authResult.session.user)
   const { userId } = await context.params
   const body = await request.json().catch(() => ({})) as Record<string, unknown>
   const operation = readOperation(body.operation)
@@ -174,14 +178,45 @@ export const POST = apiHandler(async (
   try {
     const result = operation === 'recharge'
       ? (() => {
-          if (operatorRole !== 'super_admin' || targetRole !== 'admin' || target.parentAccountId !== operatorId) {
+          if (
+            operatorRole !== 'super_admin'
+            || targetRole !== 'admin'
+            || (target.parentAccountId !== operatorId && target.parentAccountId !== null)
+          ) {
             return null
+          }
+          if (target.parentAccountId === null) {
+            return prisma.$transaction(async (tx) => {
+              const res = await grantCreditBucketInTx(tx, {
+                userId: target.id,
+                sourceType: 'admin_grant',
+                sourceId: operatorId,
+                points,
+                expiresAt: null,
+                refundable: false,
+                operatorId,
+                idempotencyKey,
+                description: note || `平台 Admin 手工充值 (+${points} 永久积分)`,
+              })
+              return {
+                operation: 'recharge' as const,
+                points,
+                amountCny: res.amountCny,
+                source: null,
+                target: {
+                  userId: target.id,
+                  balanceCny: res.balanceAfter,
+                  balancePoints: cnyToPoints(res.balanceAfter),
+                },
+                idempotent: res.idempotent,
+              }
+            })
           }
           return rechargeAccountPoints(target.id, points, { operatorId, idempotencyKey, note })
         })()
       : (() => {
           if (
-            operatorRole !== 'admin'
+            !canManageTeam
             || !isSubaccountRole(targetRole)
             || !isDirectSubaccountOf(target, operatorId)
           ) {

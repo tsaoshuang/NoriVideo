@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const prismaMock = vi.hoisted(() => ({
-  mpWork: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
+  mpWork: { findMany: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
   mpSubscription: { findMany: vi.fn(), update: vi.fn() },
   consumerUser: { findUnique: vi.fn() },
   storyRelease: { findUnique: vi.fn() },
@@ -10,6 +10,7 @@ const prismaMock = vi.hoisted(() => ({
   mpWorkDailyStat: { upsert: vi.fn() },
   consumerSave: { groupBy: vi.fn() },
   consumerFavorite: { groupBy: vi.fn() },
+  consumerRating: { groupBy: vi.fn() },
   mpReservation: { groupBy: vi.fn() },
   $queryRaw: vi.fn(),
   $executeRaw: vi.fn(),
@@ -53,12 +54,14 @@ beforeEach(() => {
   redisMock.lpop.mockResolvedValue(QUEUE_ITEM)
   prismaMock.mpWork.findMany.mockResolvedValue([])
   prismaMock.mpWork.findUnique.mockResolvedValue({ id: 'mpw1', slug: 'abcd1234', title: '测试作品' })
+  prismaMock.mpWork.findFirst.mockResolvedValue({ id: 'mpw1', slug: 'abcd1234', title: '测试作品' })
   prismaMock.mpWork.update.mockResolvedValue({ id: 'mpw1' })
   prismaMock.mpJobState.findUnique.mockResolvedValue(null)
   prismaMock.mpEvent.findMany.mockResolvedValue([])
   prismaMock.mpWorkDailyStat.upsert.mockResolvedValue({})
   prismaMock.consumerSave.groupBy.mockResolvedValue([])
   prismaMock.consumerFavorite.groupBy.mockResolvedValue([])
+  prismaMock.consumerRating.groupBy.mockResolvedValue([])
   prismaMock.mpReservation.groupBy.mockResolvedValue([])
   prismaMock.$queryRaw.mockResolvedValue([])
   prismaMock.$executeRaw.mockResolvedValue(0)
@@ -134,7 +137,7 @@ describe('sendNotifications', () => {
   })
 
   it('drops the item when the work no longer exists', async () => {
-    prismaMock.mpWork.findUnique.mockResolvedValue(null)
+    prismaMock.mpWork.findFirst.mockResolvedValue(null)
     redisMock.lindex.mockResolvedValue(QUEUE_ITEM)
     await sendNotifications()
     expect(sendSubscribe).not.toHaveBeenCalled()
@@ -196,7 +199,7 @@ describe('sendNotifications', () => {
 
   it('truncates long titles to 20 characters', async () => {
     redisMock.lindex.mockResolvedValue(QUEUE_ITEM)
-    prismaMock.mpWork.findUnique.mockResolvedValue({ id: 'mpw1', slug: 'abcd1234', title: '一二三四五六七八九十一二三四五六七八九十一二三四' })
+    prismaMock.mpWork.findFirst.mockResolvedValue({ id: 'mpw1', slug: 'abcd1234', title: '一二三四五六七八九十一二三四五六七八九十一二三四' })
     prismaMock.mpSubscription.findMany.mockResolvedValue([{ id: 'sub1', consumerId: 'c1' }])
     await sendNotifications()
     const data = sendSubscribe.mock.calls[0][3] as Record<string, { value: string }>
@@ -295,10 +298,16 @@ describe('aggregateDaily', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-11-17T12:00:00Z'))
     prismaMock.$queryRaw
-      .mockResolvedValueOnce([{ mpWorkId: 'w1', views: 10, starts: 5, players: 4, completions: 2, shares: 1, watchSec: 600, favorites: 1, reserves: 0 }])
+      .mockResolvedValueOnce([{ mpWorkId: 'w1', views: 10, starts: 5, players: 4, completions: 2, shares: 1, watchSec: 600 }])
       .mockResolvedValueOnce([{ mpWorkId: 'w1', n: 2 }])
       .mockResolvedValueOnce([{ mpWorkId: 'w1', n: 3 }])
       .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+    prismaMock.consumerFavorite.groupBy
+      .mockResolvedValueOnce([{ mpWorkId: 'w1', _count: { _all: 1 } }])
+      .mockResolvedValueOnce([])
+    prismaMock.mpReservation.groupBy
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([])
     await aggregateDaily()
@@ -325,7 +334,8 @@ describe('refreshWorkCounters', () => {
       { id: 'w2', firstLiveAt: null, ratingCount: 0, ratingSum: 0 },
     ])
     prismaMock.consumerSave.groupBy.mockResolvedValue([{ mpWorkId: 'w1', _count: { _all: 7 } }])
-    prismaMock.$queryRaw.mockResolvedValue([{ mpWorkId: 'w1', players: 5, completions: 2, shares: 1, favorites: 3 }])
+    prismaMock.consumerFavorite.groupBy.mockResolvedValue([{ mpWorkId: 'w1', _count: { _all: 3 } }])
+    prismaMock.$queryRaw.mockResolvedValue([{ mpWorkId: 'w1', players: 5, completions: 2, shares: 1 }])
     await refreshWorkCounters()
     expect(prismaMock.mpWork.update).toHaveBeenCalledTimes(2)
     const w1 = prismaMock.mpWork.update.mock.calls[0][0] as { where: { id: string }; data: Record<string, number> }
@@ -359,15 +369,16 @@ describe('dailyMaintenance', () => {
   it('recounts favorites and reserves and deletes old events in batches', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-11-16T19:05:00Z'))
-    prismaMock.mpWork.findMany.mockResolvedValue([{ id: 'w1', favoriteCount: 5, reserveCount: 2 }])
+    prismaMock.mpWork.findMany.mockResolvedValue([{ id: 'w1', favoriteCount: 5, reserveCount: 2, ratingCount: 0, ratingSum: 0 }])
     prismaMock.consumerFavorite.groupBy.mockResolvedValue([{ mpWorkId: 'w1', _count: { _all: 3 } }])
     prismaMock.mpReservation.groupBy.mockResolvedValue([])
+    prismaMock.consumerRating.groupBy.mockResolvedValue([])
     prismaMock.$executeRaw.mockResolvedValueOnce(5000).mockResolvedValueOnce(12)
     const done = dailyMaintenance()
     await vi.advanceTimersByTimeAsync(400)
     await done
     expect(redisMock.set).toHaveBeenCalledWith('mp:job:maint:2026-11-17', '1', 'EX', 86400, 'NX')
-    expect(prismaMock.mpWork.update).toHaveBeenCalledWith({ where: { id: 'w1' }, data: { favoriteCount: 3, reserveCount: 0 } })
+    expect(prismaMock.mpWork.update).toHaveBeenCalledWith({ where: { id: 'w1' }, data: { favoriteCount: 3, reserveCount: 0, ratingCount: 0, ratingSum: 0 } })
     expect(prismaMock.$executeRaw).toHaveBeenCalledTimes(3)
     const cutoff = prismaMock.$executeRaw.mock.calls[0][1] as Date
     expect(cutoff.toISOString()).toBe('2026-08-18T19:05:00.000Z')

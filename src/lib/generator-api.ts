@@ -15,19 +15,81 @@ import { generateHuimengiImage, generateHuimengiVideo } from './providers/huimen
 import { generateOpenLuxImage } from './providers/openlux'
 import { generateAilinkVideo } from './providers/ailink'
 import { generateTopenrouterVideo } from './providers/topenrouter'
+import { generateBopbopImage } from './providers/bopbop/image'
+import { generateBopbopVideo } from './providers/bopbop/video'
+import { generateBytestreamVideo } from './providers/bytestream'
 import { resolveRuntimeModelKey } from './nori-model-catalog'
 import { parseModelKeyStrict } from './model-config-contract'
 import { recordServiceUsageInBackground } from './platform-services/usage'
 import { assertCanvasImageInpaintSupported } from './canvas/image-edit-contract'
+import { getAccountActorContext } from './account/request-context'
+import type { ModelViewerContext } from './platform-services/model-selection'
 
-const IMAGE_PROVIDER_IDS = ['openlux', 'huimengi'] as const
-const VIDEO_PROVIDER_IDS = ['kuaizi', 'huimengi', 'ailink', 'topenrouter'] as const
+function resolveGeneratorContext(userId: string): { actorId: string; viewer: ModelViewerContext } {
+    const als = getAccountActorContext()
+    const alsMatchesUser = Boolean(als && (als.workspaceOwnerId === userId || als.actorId === userId))
+    const actorId = (alsMatchesUser ? als?.actorId : undefined) || userId
+    const workspaceOwnerId = (alsMatchesUser ? als?.workspaceOwnerId : undefined) || userId
+    return {
+        actorId,
+        viewer: {
+            userId: actorId,
+            actorId,
+            workspaceOwnerId,
+        },
+    }
+}
+
+function buildMediaUsagePayload(input: {
+    requestedModelKey: string
+    fallbackRuntimeKey: string
+    resolvedSelection: ModelSelection | null
+    serviceType: 'image' | 'video' | 'audio'
+    operation: string
+    status: 'success' | 'failed'
+    actorId: string
+    latencyMs: number
+    units: number
+    metadata?: Record<string, unknown>
+    errorCode: string | null
+}) {
+    const requestedModel = parseModelKeyStrict(input.requestedModelKey)
+    const fallbackParsed = parseModelKeyStrict(input.fallbackRuntimeKey)
+    const resolvedKey = input.resolvedSelection?.modelKey || fallbackParsed?.modelKey || input.fallbackRuntimeKey
+    const resolvedParsed = parseModelKeyStrict(resolvedKey)
+    const resolvedProvider = input.resolvedSelection?.provider
+        || resolvedParsed?.provider
+        || fallbackParsed?.provider
+        || 'unknown'
+    const mergedMetadata: Record<string, unknown> = {
+        ...(input.metadata || {}),
+        ...(requestedModel && requestedModel.modelKey !== resolvedKey
+            ? { businessModelKey: requestedModel.modelKey }
+            : {}),
+    }
+    return {
+        provider: resolvedProvider,
+        modelKey: resolvedKey,
+        serviceType: input.serviceType,
+        operation: input.operation,
+        status: input.status,
+        userId: input.actorId,
+        latencyMs: input.latencyMs,
+        units: input.units,
+        metadata: Object.keys(mergedMetadata).length > 0 ? mergedMetadata : undefined,
+        errorCode: input.errorCode,
+    }
+}
+
+const IMAGE_PROVIDER_IDS = ['openlux', 'huimengi', 'bopbop'] as const
+const VIDEO_PROVIDER_IDS = ['kuaizi', 'huimengi', 'ailink', 'topenrouter', 'bopbop', 'bytestream'] as const
 const AUDIO_PROVIDER_IDS = ['kuaizi'] as const
 
 /**
- * New media generation must run on the fixed platform providers: OpenLux or
- * HuiMeng for images, Kuaizi, HuiMeng, AILink or TopenRouter for video, Kuaizi for audio.
- * Historical provider branches are intentionally not reachable from this entry point.
+ * New media generation must run on the fixed platform providers: OpenLux,
+ * HuiMeng or BopBop for images; Kuaizi, HuiMeng, AILink, TopenRouter, BopBop
+ * or ByteStream for video; Kuaizi for audio. Historical provider branches are
+ * intentionally not reachable from this entry point.
  */
 function assertMediaProviderSelection(selection: ModelSelection, allowedProviders: readonly string[]): void {
     const providerKey = getProviderKey(selection.provider).toLowerCase()
@@ -64,9 +126,12 @@ async function generateImageInternal(
         moderation?: 'auto' | 'low'
         editMode?: 'inpaint'
         maskImage?: string
-    }
+    },
+    viewer?: ModelViewerContext,
+    onSelection?: (selection: ModelSelection) => void,
 ): Promise<GenerateResult> {
-    const selection = await resolveModelSelection(userId, modelKey, 'image')
+    const selection = await resolveModelSelection(userId, modelKey, 'image', viewer)
+    onSelection?.(selection)
     assertMediaProviderSelection(selection, IMAGE_PROVIDER_IDS)
     _ulogInfo(`[generateImage] resolved model selection: ${selection.modelKey}`)
     const { referenceImages, editMode, maskImage, ...generatorOptions } = options || {}
@@ -88,10 +153,21 @@ async function generateImageInternal(
         modelId: selection.modelId,
         modelKey: selection.modelKey,
     }
-    if (getProviderKey(selection.provider).toLowerCase() === 'huimengi') {
+    const imageProviderKey = getProviderKey(selection.provider).toLowerCase()
+    if (imageProviderKey === 'huimengi') {
         // HuiMeng has no mask-based inpaint, so the canvas contract above
         // already rejected editMode=inpaint before reaching this branch.
         return await generateHuimengiImage({ userId, prompt, referenceImages, options: providerOptions })
+    }
+    if (imageProviderKey === 'bopbop') {
+        return await generateBopbopImage({
+            userId,
+            prompt,
+            referenceImages,
+            ...(maskImage?.trim() ? { maskImage } : {}),
+            ...(editMode === 'inpaint' ? { editMode } : {}),
+            options: providerOptions,
+        })
     }
     return await generateOpenLuxImage({
         userId,
@@ -121,42 +197,64 @@ export async function generateImage(
         moderation?: 'auto' | 'low'
         editMode?: 'inpaint'
         maskImage?: string
+        usageOperation?: string
+        usageTaskId?: string
+        usageBillingOrigin?: string
     },
 ): Promise<GenerateResult> {
     const startedAt = Date.now()
-    const runtimeModelKey = resolveRuntimeModelKey(modelKey) || modelKey
-    const parsed = parseModelKeyStrict(runtimeModelKey)
-    const requestedModel = parseModelKeyStrict(modelKey)
-    const usageModelKey = requestedModel?.provider === 'nori'
-        ? requestedModel.modelKey
-        : parsed?.modelKey || runtimeModelKey
+    const {
+        usageOperation,
+        usageTaskId,
+        usageBillingOrigin,
+        ...providerOptions
+    } = options || {}
+    const { actorId, viewer } = resolveGeneratorContext(userId)
+    const runtimeModelKey = resolveRuntimeModelKey(modelKey, viewer) || modelKey
+    const resolvedOperation = usageOperation?.trim() || 'generate-image'
+    const usageMetadata: Record<string, unknown> = {
+        ...(providerOptions.resolution ? { resolution: providerOptions.resolution } : {}),
+        ...(usageTaskId ? { taskId: usageTaskId } : {}),
+        ...(usageBillingOrigin ? { billingOrigin: usageBillingOrigin, ...(usageBillingOrigin === 'batch-workflow' ? { workflowSource: 'batch_workflow' } : {}) } : {}),
+    }
+    let resolvedSelection: ModelSelection | null = null
     try {
-        const result = await generateImageInternal(userId, modelKey, prompt, options)
-        recordServiceUsageInBackground({
-            provider: parsed?.provider || 'unknown',
-            modelKey: usageModelKey,
-            serviceType: 'image',
-            operation: 'generate-image',
-            status: result.success ? 'success' : 'failed',
+        const result = await generateImageInternal(
             userId,
+            modelKey,
+            prompt,
+            options ? providerOptions : undefined,
+            viewer,
+            (selection) => { resolvedSelection = selection },
+        )
+        recordServiceUsageInBackground(buildMediaUsagePayload({
+            requestedModelKey: modelKey,
+            fallbackRuntimeKey: runtimeModelKey,
+            resolvedSelection,
+            serviceType: 'image',
+            operation: resolvedOperation,
+            status: result.success ? 'success' : 'failed',
+            actorId,
             latencyMs: Date.now() - startedAt,
             units: result.imageUrls?.length || (result.success ? 1 : 0),
-            metadata: options?.resolution ? { resolution: options.resolution } : undefined,
+            metadata: usageMetadata,
             errorCode: result.success ? null : 'GENERATION_FAILED',
-        })
+        }))
         return result
     } catch (error) {
-        recordServiceUsageInBackground({
-            provider: parsed?.provider || 'unknown',
-            modelKey: usageModelKey,
+        recordServiceUsageInBackground(buildMediaUsagePayload({
+            requestedModelKey: modelKey,
+            fallbackRuntimeKey: runtimeModelKey,
+            resolvedSelection,
             serviceType: 'image',
-            operation: 'generate-image',
+            operation: resolvedOperation,
             status: 'failed',
-            userId,
+            actorId,
             latencyMs: Date.now() - startedAt,
             units: 0,
+            metadata: usageMetadata,
             errorCode: error instanceof Error ? error.name : 'GENERATION_ERROR',
-        })
+        }))
         throw error
     }
 }
@@ -190,9 +288,12 @@ async function generateVideoInternal(
         outputFormat?: string
         omniReferenceTaskType?: 'auto' | 'reference' | 'edit' | 'extend'
         [key: string]: string | number | boolean | string[] | undefined
-    }
+    },
+    viewer?: ModelViewerContext,
+    onSelection?: (selection: ModelSelection) => void,
 ): Promise<GenerateResult> {
-    const selection = await resolveModelSelection(userId, modelKey, 'video')
+    const selection = await resolveModelSelection(userId, modelKey, 'video', viewer)
+    onSelection?.(selection)
     assertMediaProviderSelection(selection, VIDEO_PROVIDER_IDS)
     _ulogInfo(`[generateVideo] resolved model selection: ${selection.modelKey}`)
     const providerOptions = {
@@ -201,7 +302,8 @@ async function generateVideoInternal(
         modelId: selection.modelId,
         modelKey: selection.modelKey,
     }
-    if (getProviderKey(selection.provider).toLowerCase() === 'huimengi') {
+    const videoProviderKey = getProviderKey(selection.provider).toLowerCase()
+    if (videoProviderKey === 'huimengi') {
         return await generateHuimengiVideo({
             userId,
             imageUrl,
@@ -209,7 +311,7 @@ async function generateVideoInternal(
             options: providerOptions,
         })
     }
-    if (getProviderKey(selection.provider).toLowerCase() === 'ailink') {
+    if (videoProviderKey === 'ailink') {
         return await generateAilinkVideo({
             userId,
             imageUrl,
@@ -217,8 +319,24 @@ async function generateVideoInternal(
             options: providerOptions,
         })
     }
-    if (getProviderKey(selection.provider).toLowerCase() === 'topenrouter') {
+    if (videoProviderKey === 'topenrouter') {
         return await generateTopenrouterVideo({
+            userId,
+            imageUrl,
+            prompt: options?.prompt,
+            options: providerOptions,
+        })
+    }
+    if (videoProviderKey === 'bopbop') {
+        return await generateBopbopVideo({
+            userId,
+            imageUrl,
+            prompt: options?.prompt,
+            options: providerOptions,
+        })
+    }
+    if (videoProviderKey === 'bytestream') {
+        return await generateBytestreamVideo({
             userId,
             imageUrl,
             prompt: options?.prompt,
@@ -257,13 +375,21 @@ export async function generateVideo(
     },
 ): Promise<GenerateResult> {
     const startedAt = Date.now()
-    const runtimeModelKey = resolveRuntimeModelKey(modelKey) || modelKey
-    const parsed = parseModelKeyStrict(runtimeModelKey)
+    const { actorId, viewer } = resolveGeneratorContext(userId)
+    const runtimeModelKey = resolveRuntimeModelKey(modelKey, viewer) || modelKey
     const requestedDuration = typeof options?.duration === 'number' && Number.isFinite(options.duration) && options.duration > 0
         ? options.duration
         : 0
+    let resolvedSelection: ModelSelection | null = null
     try {
-        const result = await generateVideoInternal(userId, modelKey, imageUrl, options)
+        const result = await generateVideoInternal(
+            userId,
+            modelKey,
+            imageUrl,
+            options,
+            viewer,
+            (selection) => { resolvedSelection = selection },
+        )
         const asyncSubmission = result.success
             && !result.videoUrl
             && Boolean(result.externalId || result.requestId || result.async)
@@ -271,34 +397,36 @@ export async function generateVideo(
         // terminal success and Ark's exact completion_tokens are available.
         // Recording the submission here would double-count every Seedance job.
         if (!asyncSubmission) {
-            recordServiceUsageInBackground({
-                provider: parsed?.provider || 'unknown',
-                modelKey: parsed?.modelKey || runtimeModelKey,
+            recordServiceUsageInBackground(buildMediaUsagePayload({
+                requestedModelKey: modelKey,
+                fallbackRuntimeKey: runtimeModelKey,
+                resolvedSelection,
                 serviceType: 'video',
                 operation: 'generate-video',
                 status: result.success ? 'success' : 'failed',
-                userId,
+                actorId,
                 latencyMs: Date.now() - startedAt,
                 // Video units are duration seconds. Call count is derived from
                 // successful record rows, so these two metrics no longer
                 // overwrite each other in the usage report.
                 units: result.success ? requestedDuration : 0,
                 errorCode: result.success ? null : 'GENERATION_FAILED',
-            })
+            }))
         }
         return result
     } catch (error) {
-        recordServiceUsageInBackground({
-            provider: parsed?.provider || 'unknown',
-            modelKey: parsed?.modelKey || runtimeModelKey,
+        recordServiceUsageInBackground(buildMediaUsagePayload({
+            requestedModelKey: modelKey,
+            fallbackRuntimeKey: runtimeModelKey,
+            resolvedSelection,
             serviceType: 'video',
             operation: 'generate-video',
             status: 'failed',
-            userId,
+            actorId,
             latencyMs: Date.now() - startedAt,
             units: 0,
             errorCode: error instanceof Error ? error.name : 'GENERATION_ERROR',
-        })
+        }))
         throw error
     }
 }
@@ -316,10 +444,12 @@ export async function generateAudio(
     }
 ): Promise<GenerateResult> {
     const startedAt = Date.now()
-    const runtimeModelKey = resolveRuntimeModelKey(modelKey) || modelKey
-    const parsed = parseModelKeyStrict(runtimeModelKey)
+    const { actorId, viewer } = resolveGeneratorContext(userId)
+    const runtimeModelKey = resolveRuntimeModelKey(modelKey, viewer) || modelKey
+    let resolvedSelection: ModelSelection | null = null
     try {
-        const selection = await resolveModelSelection(userId, modelKey, 'audio')
+        const selection = await resolveModelSelection(userId, modelKey, 'audio', viewer)
+        resolvedSelection = selection
         assertMediaProviderSelection(selection, AUDIO_PROVIDER_IDS)
         const result = await generateKuaiziAudio({
             userId,
@@ -339,31 +469,33 @@ export async function generateAudio(
         // actual duration. Recording the submission here would count 1s
         // and then double-count the completed clip.
         if (!asyncSubmission) {
-            recordServiceUsageInBackground({
-                provider: parsed?.provider || 'unknown',
-                modelKey: parsed?.modelKey || runtimeModelKey,
+            recordServiceUsageInBackground(buildMediaUsagePayload({
+                requestedModelKey: modelKey,
+                fallbackRuntimeKey: runtimeModelKey,
+                resolvedSelection,
                 serviceType: 'audio',
                 operation: 'generate-audio',
                 status: result.success ? 'success' : 'failed',
-                userId,
+                actorId,
                 latencyMs: Date.now() - startedAt,
                 units: result.success ? 1 : 0,
                 errorCode: result.success ? null : 'GENERATION_FAILED',
-            })
+            }))
         }
         return result
     } catch (error) {
-        recordServiceUsageInBackground({
-            provider: parsed?.provider || 'unknown',
-            modelKey: parsed?.modelKey || runtimeModelKey,
+        recordServiceUsageInBackground(buildMediaUsagePayload({
+            requestedModelKey: modelKey,
+            fallbackRuntimeKey: runtimeModelKey,
+            resolvedSelection,
             serviceType: 'audio',
             operation: 'generate-audio',
             status: 'failed',
-            userId,
+            actorId,
             latencyMs: Date.now() - startedAt,
             units: 0,
             errorCode: error instanceof Error ? error.name : 'GENERATION_ERROR',
-        })
+        }))
         throw error
     }
 }

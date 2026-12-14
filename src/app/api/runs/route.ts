@@ -8,6 +8,7 @@ import {
   isInternalAgentWorkflowType,
   isPublicRunApiVisible,
 } from '@/lib/super-agent/internal-run-visibility'
+import { sanitizePublicRun } from '@/lib/task/public-presentation'
 
 function readString(value: unknown): string | null {
   if (typeof value !== 'string') return null
@@ -70,6 +71,10 @@ export const GET = apiHandler(async (request: NextRequest) => {
   if (isInternalAgentWorkflowType(workflowType) && !isPublicRunApiVisible({ workflowType })) {
     return NextResponse.json({ runs: [] })
   }
+  const { findHiddenProjectIds, getWorkspaceActor, isProjectHiddenFromActor } = await import('@/lib/collaboration/access')
+  if (projectId && await isProjectHiddenFromActor(getWorkspaceActor(session), projectId)) {
+    return NextResponse.json({ runs: [] })
+  }
   const runs = await listRuns({
     userId: session.user.id,
     projectId: projectId || undefined,
@@ -82,7 +87,16 @@ export const GET = apiHandler(async (request: NextRequest) => {
     recoverableOnly: scopedActiveRecoveryQuery,
     latestOnly: scopedActiveRecoveryQuery,
   })
-  return NextResponse.json({ runs: runs.filter(isPublicRunApiVisible) })
+  const publicRuns = runs.filter(isPublicRunApiVisible)
+  const hiddenProjectIds = projectId
+    ? new Set<string>()
+    : await findHiddenProjectIds(session, publicRuns.map((run) => run.projectId))
+  const visibleRuns = hiddenProjectIds.size > 0
+    ? publicRuns.filter((run) => !hiddenProjectIds.has(run.projectId))
+    : publicRuns
+  return NextResponse.json({
+    runs: visibleRuns.map(sanitizePublicRun),
+  })
 })
 
 export const POST = apiHandler(async (request: NextRequest) => {
@@ -151,6 +165,6 @@ export const POST = apiHandler(async (request: NextRequest) => {
   return NextResponse.json({
     success: true,
     runId: run.id,
-    run,
+    run: sanitizePublicRun(run),
   })
 })

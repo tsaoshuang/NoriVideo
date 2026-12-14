@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
@@ -146,7 +147,19 @@ export function FosAssignmentsClient() {
   const [actionId, setActionId] = useState<string | null>(null)
   const [navigationId, setNavigationId] = useState<string | null>(null)
   const [refreshToken, setRefreshToken] = useState(0)
+  const [backgroundRefreshToken, setBackgroundRefreshToken] = useState(0)
   const [toast, setToast] = useState<ToastState | null>(null)
+
+  const hasLoadedListRef = useRef(false)
+  const lastLoadedQueryKeyRef = useRef<string | null>(null)
+  const lastForegroundRefreshRef = useRef(0)
+  const listLoadingRef = useRef(true)
+  listLoadingRef.current = listLoading
+  const listErrorRef = useRef<string | null>(null)
+  listErrorRef.current = listError
+  const countsReadyRef = useRef(false)
+  countsReadyRef.current = countsReady
+  const lastBackgroundRefreshAtRef = useRef(0)
 
   const currentPage = pages[activeTab]
 
@@ -274,7 +287,11 @@ export function FosAssignmentsClient() {
   useEffect(() => {
     if (!authReady) return
     const refreshVisibleAssignments = () => {
-      if (document.visibilityState === 'visible') setRefreshToken((value) => value + 1)
+      if (document.visibilityState !== 'visible') return
+      const now = Date.now()
+      if (now - lastBackgroundRefreshAtRef.current < 1_000) return
+      lastBackgroundRefreshAtRef.current = now
+      setBackgroundRefreshToken((value) => value + 1)
     }
     const timer = window.setInterval(refreshVisibleAssignments, 15_000)
     window.addEventListener('focus', refreshVisibleAssignments)
@@ -295,7 +312,8 @@ export function FosAssignmentsClient() {
     let timedOut = false
     const timeout = window.setTimeout(() => { timedOut = true; controller.abort() }, REQUEST_TIMEOUT_MS)
     const query = new URLSearchParams(filterSignature)
-    setCountsError(null)
+    const isSilent = countsReadyRef.current && backgroundRefreshToken > 0
+    if (!isSilent) setCountsError(null)
     void apiFetch(`/api/collaboration/assignments/counts${query.size ? `?${query}` : ''}`, { signal: controller.signal })
       .then((response) => readJson<AssignmentCountsResponse>(response, '加载任务计数失败'))
       .then((payload) => {
@@ -307,15 +325,18 @@ export function FosAssignmentsClient() {
         })
         setShowPendingReviewTab(payload.showPendingReviewTab === true)
         setCountsReady(true)
+        setCountsError(null)
       })
       .catch((error) => {
         if (controller.signal.aborted && !timedOut) return
         logError('[FosAssignmentsClient] 获取任务计数失败', error)
-        setCountsError(timedOut ? '任务计数加载超时' : error instanceof Error ? error.message : '任务计数加载失败')
+        if (!countsReadyRef.current) {
+          setCountsError(timedOut ? '任务计数加载超时' : error instanceof Error ? error.message : '任务计数加载失败')
+        }
       })
       .finally(() => window.clearTimeout(timeout))
     return () => { window.clearTimeout(timeout); controller.abort() }
-  }, [authReady, filterSignature, refreshToken, status])
+  }, [authReady, backgroundRefreshToken, filterSignature, refreshToken, status])
 
   useEffect(() => {
     if (!authReady) return
@@ -329,14 +350,27 @@ export function FosAssignmentsClient() {
     const endpoint = activeTab === 'pending_review'
       ? '/api/collaboration/assignments/pending-review'
       : '/api/collaboration/assignments/my'
-    setListLoading(true)
-    setListError(null)
+    const queryKey = `${activeTab}|${currentPage}|${filterSignature}`
+    // Background polling / focus refresh updates rows in place without flashing the full-table loading mask.
+    const isSilentBackgroundRefresh = hasLoadedListRef.current
+      && !listLoadingRef.current
+      && lastLoadedQueryKeyRef.current === queryKey
+      && lastForegroundRefreshRef.current === refreshToken
+      && !listErrorRef.current
+    if (!isSilentBackgroundRefresh) {
+      setListLoading(true)
+      setListError(null)
+    }
     void apiFetch(`${endpoint}?${query}`, { signal: controller.signal })
       .then((response) => readJson<AssignmentListResponse>(response, '加载任务失败'))
       .then((payload) => {
         const nextAssignments = Array.isArray(payload.assignments) ? payload.assignments : []
         const listTotal = finiteCount(payload.total)
         const lastPage = Math.max(1, Math.ceil(listTotal / PAGE_SIZE))
+        hasLoadedListRef.current = true
+        lastLoadedQueryKeyRef.current = queryKey
+        lastForegroundRefreshRef.current = refreshToken
+        setListError(null)
         setTotal(listTotal)
         if (typeof payload.showPendingReviewTab === 'boolean') setShowPendingReviewTab(payload.showPendingReviewTab)
         setCounts((current) => {
@@ -353,6 +387,7 @@ export function FosAssignmentsClient() {
       .catch((error) => {
         if (controller.signal.aborted && !timedOut) return
         logError('[FosAssignmentsClient] 获取任务失败', error)
+        if (isSilentBackgroundRefresh) return
         setAssignments([])
         setTotal(0)
         setListError(timedOut ? '加载任务超时，请稍后重试。' : error instanceof Error ? error.message : '加载任务失败，请稍后重试。')
@@ -362,7 +397,7 @@ export function FosAssignmentsClient() {
         if (!controller.signal.aborted || timedOut) setListLoading(false)
       })
     return () => { window.clearTimeout(timeout); controller.abort() }
-  }, [activeTab, authReady, currentPage, filterSignature, refreshToken])
+  }, [activeTab, authReady, backgroundRefreshToken, currentPage, filterSignature, refreshToken])
 
   useEffect(() => {
     if (hasExplicitTab) return

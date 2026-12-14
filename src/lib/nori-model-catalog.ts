@@ -1,8 +1,14 @@
 import { parseModelKeyStrict, type UnifiedModelType } from '@/lib/model-config-contract'
-import { getServiceLlmConfig } from '@/lib/service-config'
+import { getServiceLlmConfig, type PlatformModelRouteEntry, type ServiceConfigLlm } from '@/lib/service-config'
 import { getAccountActorContext } from '@/lib/account/request-context'
+import {
+  getActiveTeamMappingForSubaccount,
+  parseTeamModelKey,
+  resolveEffectiveTeamEntriesForSubaccount,
+} from '@/lib/platform-services/team-model-mappings-contract'
+import { readTeamModelMappingsStore } from '@/lib/platform-services/team-model-mappings-store'
 import { getRawProviderKey } from '@/lib/model-provider-contract'
-import { fixedPlatformModels, isPlatformVideoModelEnabled } from '@/lib/platform-services/config'
+import { fixedPlatformModels } from '@/lib/platform-services/config'
 import { findBuiltinPricingCatalogEntry, type PricingApiType } from '@/lib/model-pricing/catalog'
 
 export const NORI_PROVIDER_ID = 'nori'
@@ -43,10 +49,10 @@ export const NORI_BUSINESS_MODELS = [
     modelId: 'nori-gemini',
     name: 'nori-gemini',
     customerName: 'Nori Gemini',
-    description: 'Gemini 3.8 多模态文本模型',
+    description: 'Gemini 3.6 Flash 高性价比多模态文本模型',
     type: 'llm',
-    tier: 'pro',
-    suggestedRoute: 'openlux::gemini-3.8-flash',
+    tier: 'fast',
+    suggestedRoute: 'openlux::gemini-3.6-flash',
   },
   {
     key: 'nori::nori-deepseek',
@@ -79,6 +85,106 @@ export const NORI_BUSINESS_MODELS = [
     suggestedRoute: 'openlux::kimi-k2.6',
   },
   {
+    key: 'nori::gpt-5.6-luna',
+    modelId: 'gpt-5.6-luna',
+    name: 'gpt-5.6-luna',
+    customerName: 'GPT-5.6 Luna',
+    description: 'GPT-5.6 轻量高性价比文本与多模态模型',
+    type: 'llm',
+    tier: 'mini',
+    suggestedRoute: 'openlux::gpt-5.6-luna',
+  },
+  {
+    key: 'nori::gpt-5.6-terra',
+    modelId: 'gpt-5.6-terra',
+    name: 'gpt-5.6-terra',
+    customerName: 'GPT-5.6 Terra',
+    description: 'GPT-5.6 标准均衡文本与多模态理解模型',
+    type: 'llm',
+    tier: 'standard',
+    suggestedRoute: 'openlux::gpt-5.6-terra',
+  },
+  {
+    key: 'nori::gpt-5.6-sol',
+    modelId: 'gpt-5.6-sol',
+    name: 'gpt-5.6-sol',
+    customerName: 'GPT-5.6 Sol',
+    description: 'GPT-5.6 旗舰长文本与复杂剧情推理模型',
+    type: 'llm',
+    tier: 'pro',
+    suggestedRoute: 'openlux::gpt-5.6-sol',
+  },
+  {
+    key: 'nori::gpt-6-luna',
+    modelId: 'gpt-6-luna',
+    name: 'gpt-6-luna',
+    customerName: 'GPT-6 Luna',
+    description: 'GPT-6 极速低成本文本与分镜处理模型',
+    type: 'llm',
+    tier: 'fast',
+    suggestedRoute: 'openlux::gpt-6-luna',
+  },
+  {
+    key: 'nori::gpt-6-sol',
+    modelId: 'gpt-6-sol',
+    name: 'gpt-6-sol',
+    customerName: 'GPT-6 Sol',
+    description: 'GPT-6 标准多模态文本与剧本创作模型',
+    type: 'llm',
+    tier: 'standard',
+    suggestedRoute: 'openlux::gpt-6-sol',
+  },
+  {
+    key: 'nori::gpt-6.1-terra',
+    modelId: 'gpt-6.1-terra',
+    name: 'gpt-6.1-terra',
+    customerName: 'GPT-6.1 Terra',
+    description: 'GPT-6.1 快速均衡文本与多模态理解模型',
+    type: 'llm',
+    tier: 'fast',
+    suggestedRoute: 'openlux::gpt-6.1-terra',
+  },
+  {
+    key: 'nori::gpt-6.1-sol',
+    modelId: 'gpt-6.1-sol',
+    name: 'gpt-6.1-sol',
+    customerName: 'GPT-6.1 Sol',
+    description: 'GPT-6.1 标准增强文本与分镜提示词模型',
+    type: 'llm',
+    tier: 'standard',
+    suggestedRoute: 'openlux::gpt-6.1-sol',
+  },
+  {
+    key: 'nori::gpt-6.2-sol',
+    modelId: 'gpt-6.2-sol',
+    name: 'gpt-6.2-sol',
+    customerName: 'GPT-6.2 Sol',
+    description: 'GPT-6.2 新一代标准多模态文本创作模型',
+    type: 'llm',
+    tier: 'standard',
+    suggestedRoute: 'openlux::gpt-6.2-sol',
+  },
+  {
+    key: 'nori::doubao-seed-2-1-pro',
+    modelId: 'doubao-seed-2-1-pro',
+    name: 'doubao-seed-2-1-pro',
+    customerName: '豆包 Seed 2.1 Pro（视频理解）',
+    description: '火山方舟 S1 视频理解专用模型（配置价格与启停，不进文本对话下拉）',
+    type: 'llm',
+    tier: 'pro',
+    suggestedRoute: 'ark::doubao-seed-2-1-pro-260628',
+  },
+  {
+    key: 'nori::nori-image-2',
+    modelId: 'nori-image-2',
+    name: 'nori-image-2',
+    customerName: 'GPT Image 2',
+    description: 'OpenLux 按次计费最省渠道（Gpt-Image-1 优先级最低价）',
+    type: 'image',
+    tier: 'mini',
+    suggestedRoute: 'openlux::gpt-image-2-c',
+  },
+  {
     key: 'nori::nori-image-mini',
     modelId: 'nori-image-mini',
     name: 'nori-image-mini',
@@ -106,7 +212,7 @@ export const NORI_BUSINESS_MODELS = [
     description: '标准图片模型',
     type: 'image',
     tier: 'standard',
-    suggestedRoute: 'openlux::gpt-image-2.5-sunburst',
+    suggestedRoute: 'openlux::gpt-image-2.6-sunburst-c',
   },
   {
     key: 'nori::nori-image-pro',
@@ -116,7 +222,7 @@ export const NORI_BUSINESS_MODELS = [
     description: '高质量图片模型',
     type: 'image',
     tier: 'pro',
-    suggestedRoute: 'openlux::gpt-image-2.5-sunburst',
+    suggestedRoute: 'openlux::gpt-image-2.6-sunburst-c',
   },
   {
     key: 'nori::nori-image-2.6',
@@ -159,6 +265,56 @@ export const NORI_BUSINESS_MODELS = [
     suggestedRoute: 'kuaizi::doubao-seedance-2-5-260628-intl',
   },
   {
+    key: 'nori::seedance2.5-flash',
+    modelId: 'seedance2.5-flash',
+    name: 'seedance2.5-flash',
+    customerName: 'Seedance 2.5 Flash',
+    description: 'Seedance 2.5 轻量版（最长 30 秒，多模态参考，高性价比）',
+    type: 'video',
+    tier: 'fast',
+    suggestedRoute: 'bopbop::seedance2.5-flash',
+  },
+  {
+    key: 'nori::happywan',
+    modelId: 'happywan',
+    name: 'happywan',
+    customerName: 'HappyWan 全能',
+    description: 'HappyWan 全能视频生成（4–45 秒，480p/720p/1080p，支持图/视频/音频参考）',
+    type: 'video',
+    tier: 'pro',
+    suggestedRoute: 'bopbop::happywan',
+  },
+  {
+    key: 'nori::happywan-prime',
+    modelId: 'happywan-prime',
+    name: 'happywan-prime',
+    customerName: 'HappyWan Prime',
+    description: 'HappyWan Prime 高质量音画同步视频生成（2–45 秒，480p/720p/1080p，支持首尾帧与多图/视频/音频参考）',
+    type: 'video',
+    tier: 'pro',
+    suggestedRoute: 'bytestream::Happywan-prime',
+  },
+  {
+    key: 'nori::happywan-nv',
+    modelId: 'happywan-nv',
+    name: 'happywan-nv',
+    customerName: 'HappyWan 仅文生',
+    description: 'HappyWan 无视频参考版（4–45 秒，480p/720p/1080p，支持图/音频参考）',
+    type: 'video',
+    tier: 'fast',
+    suggestedRoute: 'bopbop::happywan-nv',
+  },
+  {
+    key: 'nori::happywan-fixed-nv',
+    modelId: 'happywan-fixed-nv',
+    name: 'happywan-fixed-nv',
+    customerName: 'HappyWan 仅文生按条',
+    description: 'HappyWan 按条固定计费版（4–45 秒同价，支持图/音频参考，不支持视频参考）',
+    type: 'video',
+    tier: 'standard',
+    suggestedRoute: 'bopbop::happywan-fixed-nv',
+  },
+  {
     key: 'nori::seedance2.0-mini',
     modelId: 'seedance2.0-mini',
     name: 'seedance2.0-mini',
@@ -187,6 +343,26 @@ export const NORI_BUSINESS_MODELS = [
     type: 'video',
     tier: 'pro',
     suggestedRoute: 'kuaizi::doubao-seedance-2-0-260128',
+  },
+  {
+    key: 'nori::wan3.0',
+    modelId: 'wan3.0',
+    name: 'wan3.0',
+    customerName: 'Wan 3.0',
+    description: 'Wan 3.0 音画同步视频生成（支持 2–30 秒、首尾帧与多图/视频/音频参考）',
+    type: 'video',
+    tier: 'standard',
+    suggestedRoute: 'topenrouter::wan3.0-video',
+  },
+  {
+    key: 'nori::wan3.0-prime',
+    modelId: 'wan3.0-prime',
+    name: 'wan3.0-prime',
+    customerName: 'Wan 3.0 Prime',
+    description: 'Wan 3.0 Prime 高质量音画同步视频生成（支持 2–30 秒与多模态参考）',
+    type: 'video',
+    tier: 'pro',
+    suggestedRoute: 'topenrouter::wan3.0-video-prime',
   },
   {
     key: 'nori::nori-audio',
@@ -234,9 +410,9 @@ export type NoriBusinessModelKey = NoriBusinessModel['key']
 export type NoriBusinessModelType = NoriBusinessModel['type']
 
 export const NORI_DEFAULT_MODEL_KEYS = {
-  llm: 'nori::nori-gpt',
-  image: 'nori::nori-image',
-  video: 'nori::norivideo2.5',
+  llm: 'nori::nori-gemini',
+  image: 'nori::nori-image-fast',
+  video: 'nori::wan3.0',
   audio: 'nori::nori-audio',
 } as const satisfies Record<NoriBusinessModelType, NoriBusinessModelKey>
 
@@ -272,53 +448,221 @@ export type NoriModelRouteViewer = {
   workspaceOwnerId?: string | null
 }
 
+export function findCatalogRouteEntry(
+  modelKey: string | null | undefined,
+  llmConfig?: ServiceConfigLlm | null,
+): PlatformModelRouteEntry | null {
+  const key = compact(modelKey)
+  if (!key) return null
+  const llm = llmConfig === undefined ? getServiceLlmConfig() : llmConfig
+  if (Array.isArray(llm?.catalogRoutes) && llm.catalogRoutes.length > 0) {
+    const hit = llm.catalogRoutes.find((route) => route.key === key)
+    if (hit) return hit
+  }
+  return null
+}
+
+export function isNoriCatalogRouteKey(
+  modelKey: string | null | undefined,
+  llmConfig?: ServiceConfigLlm | null,
+): boolean {
+  return Boolean(findCatalogRouteEntry(modelKey, llmConfig) || findNoriBusinessModel(modelKey))
+}
+
+export function resolveNoriModelDisplayName(
+  modelKey: string | null | undefined,
+  viewer?: NoriModelRouteViewer | null,
+  llmConfig?: ServiceConfigLlm | null,
+): string | null {
+  const key = compact(modelKey)
+  if (!key) return null
+  const llm = llmConfig === undefined ? getServiceLlmConfig() : llmConfig
+  const activeViewer: NoriModelRouteViewer | null | undefined = viewer === undefined ? getAccountActorContext() : viewer
+  const customerOverrides = llm?.customerRouteOverrides
+  if (activeViewer && customerOverrides) {
+    const actorId = compact(activeViewer.actorId || activeViewer.userId)
+    const actorName = actorId ? compact(customerOverrides[actorId]?.[key]?.displayName) : ''
+    if (actorName) return actorName
+    const ownerId = compact(activeViewer.workspaceOwnerId)
+    const ownerName = ownerId ? compact(customerOverrides[ownerId]?.[key]?.displayName) : ''
+    if (ownerName) return ownerName
+  }
+  const routeEntry = findCatalogRouteEntry(key, llm)
+  if (routeEntry?.displayName) return routeEntry.displayName
+  const businessModel = findNoriBusinessModel(key)
+  if (businessModel) return businessModel.customerName
+  return null
+}
+
 export function resolveNoriModelRoute(
   modelKey: string | null | undefined,
   viewer?: NoriModelRouteViewer | null,
 ): string | null {
-  const businessModel = findNoriBusinessModel(modelKey)
-  if (!businessModel) return null
+  const key = compact(modelKey)
+  if (!key) return null
   const llmConfig = getServiceLlmConfig()
-  const routingOverrides = llmConfig?.customerModelRoutingOverrides
+  const catalogRoute = findCatalogRouteEntry(key, llmConfig)
+  const businessModel = findNoriBusinessModel(key)
+  if (!catalogRoute && !businessModel) return null
+  const routeType: NoriBusinessModelType = catalogRoute?.type || businessModel!.type
+  const modelId = businessModel?.modelId || key.split('::').slice(1).join('::')
+
   const activeViewer: NoriModelRouteViewer | null | undefined = viewer === undefined ? getAccountActorContext() : viewer
   let overridden = ''
-  if (activeViewer && routingOverrides) {
+  if (activeViewer) {
     const actorId = compact(activeViewer.actorId || activeViewer.userId)
-    if (actorId && routingOverrides[actorId] && Object.hasOwn(routingOverrides[actorId], businessModel.key)) {
-      overridden = compact(routingOverrides[actorId][businessModel.key])
+    const workspaceOwnerId = compact(activeViewer.workspaceOwnerId)
+    const v2Overrides = llmConfig?.customerRouteOverrides
+    if (v2Overrides) {
+      if (actorId && v2Overrides[actorId]?.[key]?.targetModelKey) {
+        overridden = compact(v2Overrides[actorId][key].targetModelKey)
+      }
+      if (!overridden && workspaceOwnerId && v2Overrides[workspaceOwnerId]?.[key]?.targetModelKey) {
+        overridden = compact(v2Overrides[workspaceOwnerId][key].targetModelKey)
+      }
     }
-    if (!overridden) {
-      const workspaceOwnerId = compact(activeViewer.workspaceOwnerId)
-      if (workspaceOwnerId && routingOverrides[workspaceOwnerId] && Object.hasOwn(routingOverrides[workspaceOwnerId], businessModel.key)) {
-        overridden = compact(routingOverrides[workspaceOwnerId][businessModel.key])
+    const legacyRoutingOverrides = llmConfig?.customerModelRoutingOverrides
+    if (!overridden && legacyRoutingOverrides) {
+      if (actorId && legacyRoutingOverrides[actorId] && Object.hasOwn(legacyRoutingOverrides[actorId], key)) {
+        overridden = compact(legacyRoutingOverrides[actorId][key])
+      }
+      if (!overridden && workspaceOwnerId && legacyRoutingOverrides[workspaceOwnerId] && Object.hasOwn(legacyRoutingOverrides[workspaceOwnerId], key)) {
+        overridden = compact(legacyRoutingOverrides[workspaceOwnerId][key])
       }
     }
   }
+
+  // Images run on OpenLux or BopBop; chat LLM runs on OpenLux; S1 video-understanding route allows Ark.
+  const allowedProviders = routeType === 'llm'
+    ? (key === 'nori::doubao-seed-2-1-pro' ? ['ark', 'openlux'] : ['openlux'])
+    : routeType === 'image'
+      ? ['openlux', 'bopbop']
+      : routeType === 'video'
+        ? ['kuaizi', 'topenrouter', 'bopbop', 'bytestream']
+        : ['kuaizi']
+  const isAllowedTarget = (candidate: string): boolean => {
+    const p = parseModelKeyStrict(candidate)
+    if (!p || p.provider === NORI_PROVIDER_ID) return false
+    return allowedProviders.includes(getRawProviderKey(p.provider).toLowerCase())
+  }
+
+  // BILL-037: Validate customer override against allowedProviders BEFORE letting it shadow global route
+  const validOverride = overridden && isAllowedTarget(overridden) ? overridden : ''
   const routing = llmConfig?.modelRouting
-  const configured = overridden
-    || (routing && Object.hasOwn(routing, businessModel.key) ? routing[businessModel.key] : businessModel.suggestedRoute)
+  const configured = validOverride
+    || (catalogRoute ? catalogRoute.targetModelKey : '')
+    || (routing && Object.hasOwn(routing, key) ? routing[key] : (businessModel?.suggestedRoute || ''))
   const target = compact(configured)
   const parsed = parseModelKeyStrict(target)
   const provider = getRawProviderKey(parsed?.provider).toLowerCase()
   if (!parsed || parsed.provider === NORI_PROVIDER_ID) return null
-  // Images may run on OpenLux or HuiMeng; video on Kuaizi or HuiMeng. The
-  // administrator picks the upstream per business model and can switch freely.
-  const allowedProviders = businessModel.type === 'llm'
-    ? ['openlux']
-    : businessModel.type === 'image'
-      ? ['openlux', 'huimengi']
-      : businessModel.type === 'video'
-        ? ['kuaizi', 'huimengi', 'ailink', 'topenrouter']
-        : ['kuaizi']
   if (!allowedProviders.includes(provider)) return null
-  const pricingType: PricingApiType = businessModel.type === 'llm'
+  const pricingType: PricingApiType = routeType === 'llm'
     ? 'text'
-    : businessModel.type === 'audio'
+    : routeType === 'audio'
       ? 'voice'
-      : businessModel.type
-  if (!findBuiltinPricingCatalogEntry(pricingType, NORI_PROVIDER_ID, businessModel.modelId)
+      : routeType
+  if (!findBuiltinPricingCatalogEntry(pricingType, NORI_PROVIDER_ID, modelId)
     && !findBuiltinPricingCatalogEntry(pricingType, parsed.provider, parsed.modelId)) return null
   return parsed.modelKey
+}
+
+function resolveTeamAliasTargetModelKey(
+  modelKey: string,
+  viewer?: NoriModelRouteViewer | null,
+): { targetModelKey: string; managerViewer: NoriModelRouteViewer } | null {
+  const parsed = parseTeamModelKey(modelKey)
+  if (!parsed) return null
+  const store = readTeamModelMappingsStore()
+  const activeViewer: NoriModelRouteViewer | null | undefined = viewer === undefined ? getAccountActorContext() : viewer
+  const activeTeam = getActiveTeamMappingForSubaccount(store.workspaces, activeViewer)
+  if (activeTeam) {
+    const entry = resolveEffectiveTeamEntriesForSubaccount(activeTeam.mapping, activeTeam.subaccountId)
+      .find((item) => item.aliasId === parsed.aliasId && item.enabled)
+    if (!entry?.targetModelKey) return null
+    return {
+      targetModelKey: entry.targetModelKey,
+      managerViewer: {
+        userId: activeTeam.managerId,
+        actorId: activeTeam.managerId,
+        workspaceOwnerId: activeTeam.managerId,
+      },
+    }
+  }
+  const ownerId = compact(activeViewer?.workspaceOwnerId || activeViewer?.actorId || activeViewer?.userId)
+  if (ownerId && store.workspaces[ownerId]) {
+    const entry = store.workspaces[ownerId].entries.find((item) => item.aliasId === parsed.aliasId)
+    if (entry?.targetModelKey) {
+      return {
+        targetModelKey: entry.targetModelKey,
+        managerViewer: { userId: ownerId, actorId: ownerId, workspaceOwnerId: ownerId },
+      }
+    }
+  }
+  // Read-only fallback (capabilities/pricing lookup without request context):
+  // resolve only when the opaque aliasId uniquely identifies one workspace entry.
+  let matched: { targetModelKey: string; managerId: string } | null = null
+  for (const [managerId, mapping] of Object.entries(store.workspaces)) {
+    const entry = mapping.entries.find((item) => item.aliasId === parsed.aliasId)
+    if (!entry?.targetModelKey) continue
+    if (matched) return null
+    matched = { targetModelKey: entry.targetModelKey, managerId }
+  }
+  if (!matched) return null
+  return {
+    targetModelKey: matched.targetModelKey,
+    managerViewer: { userId: matched.managerId, actorId: matched.managerId, workspaceOwnerId: matched.managerId },
+  }
+}
+
+export const DEFAULT_NORI_RETAIL_MULTIPLIER = 1
+export const ANTI_INVERSION_FLOOR_MULTIPLIER = 1
+const ACCESSIBLE_AHA_RETAIL_MULTIPLIERS: Readonly<Record<string, number>> = {
+  'nori::seedance2.0-mini': 1,
+  'nori::seedance2.0-fast': 1,
+}
+
+/**
+ * Returns the explicit `retailMultiplier` configured on a `catalogRoutes[]` entry,
+ * or `null` when the route does not specify an explicit multiplier (legacy fallback).
+ */
+export function resolveExplicitNoriRetailMultiplier(
+  modelKey: string | null | undefined,
+  llmConfig?: ServiceConfigLlm | null,
+): number | null {
+  const key = compact(modelKey)
+  if (!key) return null
+  const entry = findCatalogRouteEntry(key, llmConfig)
+  if (typeof entry?.retailMultiplier === 'number' && Number.isFinite(entry.retailMultiplier)) {
+    return Math.round(Math.min(10, Math.max(1, entry.retailMultiplier)) * 100) / 100
+  }
+  return null
+}
+
+export function resolveNoriRetailMultiplier(
+  modelKey: string | null | undefined,
+  llmConfig?: ServiceConfigLlm | null,
+): number {
+  const explicit = resolveExplicitNoriRetailMultiplier(modelKey, llmConfig)
+  if (explicit !== null) return explicit
+  const key = compact(modelKey)
+  if (key && Object.hasOwn(ACCESSIBLE_AHA_RETAIL_MULTIPLIERS, key)) {
+    return ACCESSIBLE_AHA_RETAIL_MULTIPLIERS[key]
+  }
+  return DEFAULT_NORI_RETAIL_MULTIPLIER
+}
+
+/**
+ * Unwraps a `team::<aliasId>` sub-account key into the manager's configured target key
+ * (preserving `nori::*` retail routes instead of bypassing directly to upstream provider keys).
+ */
+export function resolveTeamTargetBusinessKey(
+  modelKey: string | null | undefined,
+  viewer?: NoriModelRouteViewer | null,
+): { targetModelKey: string; managerViewer: NoriModelRouteViewer } | null {
+  const compacted = compact(modelKey)
+  if (!compacted) return null
+  return resolveTeamAliasTargetModelKey(compacted, viewer)
 }
 
 export function resolveRuntimeModelKey(
@@ -327,6 +671,12 @@ export function resolveRuntimeModelKey(
 ): string | null {
   const compacted = compact(modelKey)
   if (!compacted) return null
+  const teamTarget = resolveTeamAliasTargetModelKey(compacted, viewer)
+  if (teamTarget) {
+    return resolveNoriModelRoute(teamTarget.targetModelKey, teamTarget.managerViewer)
+      || parseModelKeyStrict(teamTarget.targetModelKey)?.modelKey
+      || null
+  }
   return resolveNoriModelRoute(compacted, viewer) || parseModelKeyStrict(compacted)?.modelKey || null
 }
 
@@ -340,7 +690,14 @@ function inferLegacyBusinessModel(modelKey: string, type: NoriBusinessModelType)
   const lower = modelKey.toLowerCase()
   if (type === 'audio') return NORI_DEFAULT_MODEL_KEYS.audio
   if (type === 'video') {
+    if (lower.includes('happywan') && lower.includes('prime')) return 'nori::happywan-prime'
+    if (lower.includes('happywan') && (lower.includes('fixed') || lower.includes('按条'))) return 'nori::happywan-fixed-nv'
+    if (lower.includes('happywan') && (/(?:^|[-_])nv(?:$|[-_])/.test(lower) || lower.includes('仅文生'))) return 'nori::happywan-nv'
+    if (lower.includes('happywan')) return 'nori::happywan'
+    if (lower.includes('wan3') && lower.includes('prime')) return 'nori::wan3.0-prime'
+    if (lower.includes('wan3')) return 'nori::wan3.0'
     if (lower.includes('2-5-260628-intl') || lower.includes('2.5-intl')) return 'nori::norivideo2.5-intl'
+    if (/(?<!\d)2[.\-_]?5(?!\d)/.test(lower) && /flash/.test(lower)) return 'nori::seedance2.5-flash'
     if (/(?:lite|mini)/.test(lower)) return 'nori::seedance2.0-mini'
     if (/(?:fast|flash|turbo)/.test(lower)) return 'nori::seedance2.0-fast'
     // Legacy keys keep their historical tier so a default change never silently reprices old projects.
@@ -353,10 +710,27 @@ function inferLegacyBusinessModel(modelKey: string, type: NoriBusinessModelType)
       ? 'nori::nori-image-pro'
       : NORI_DEFAULT_MODEL_KEYS.image
   }
+  if (lower.includes('seed-2-1-pro')) return 'nori::doubao-seed-2-1-pro'
   if (lower.includes('deepseek') && /(?:pro|reasoner)/.test(lower)) return 'nori::nori-deepseek-pro'
   if (lower.includes('deepseek')) return 'nori::nori-deepseek'
   if (lower.includes('kimi')) return 'nori::nori-kimi'
   if (lower.includes('gemini')) return 'nori::nori-gemini'
+  if (/gpt[-_ ]?6\.2/.test(lower)) {
+    if (lower.includes('sol')) return 'nori::gpt-6.2-sol'
+  }
+  if (/gpt[-_ ]?6\.1/.test(lower)) {
+    if (lower.includes('terra')) return 'nori::gpt-6.1-terra'
+    if (lower.includes('sol')) return 'nori::gpt-6.1-sol'
+  }
+  if (/gpt[-_ ]?6(?![.\d])/.test(lower)) {
+    if (lower.includes('luna')) return 'nori::gpt-6-luna'
+    if (lower.includes('sol')) return 'nori::gpt-6-sol'
+  }
+  if (/gpt[-_ ]?5\.6/.test(lower)) {
+    if (lower.includes('luna')) return 'nori::gpt-5.6-luna'
+    if (lower.includes('terra')) return 'nori::gpt-5.6-terra'
+    if (lower.includes('sol')) return 'nori::gpt-5.6-sol'
+  }
   if (/(?:claude|5\.6|terra|gpt[-_ ]?max|reasoner)/.test(lower)) return 'nori::nori-gpt-max'
   if (lower.includes('qwen')) return 'nori::nori-gpt'
   return NORI_DEFAULT_MODEL_KEYS.llm
@@ -371,6 +745,9 @@ export function normalizeProjectBusinessModelKey(
   type: NoriBusinessModelType,
 ): string {
   const compacted = compact(modelKey)
+  const llmConfig = getServiceLlmConfig()
+  const catalogRoute = findCatalogRouteEntry(compacted, llmConfig)
+  if (catalogRoute?.type === type) return catalogRoute.key
   const businessModel = findNoriBusinessModel(compacted)
   if (businessModel?.type === type) return businessModel.key
 
@@ -378,7 +755,11 @@ export function normalizeProjectBusinessModelKey(
   if (!compacted) return NORI_DEFAULT_MODEL_KEYS[type]
   if (!parsed) return inferLegacyBusinessModel(compacted, type)
   if (parsed.provider === NORI_PROVIDER_ID) return inferLegacyBusinessModel(parsed.modelKey, type)
-  if (type === 'video' && isPlatformVideoModelEnabled(parsed.modelKey)) return parsed.modelKey
+  const catalogCandidates = Array.isArray(llmConfig?.catalogRoutes) && llmConfig.catalogRoutes.length > 0
+    ? llmConfig.catalogRoutes.filter((route) => route.type === type && route.enabled && route.targetModelKey === parsed.modelKey)
+    : []
+  if (catalogCandidates.length === 1) return catalogCandidates[0].key
+  if (catalogCandidates.length > 1) return '__ambiguous__'
   const routedMatches = NORI_BUSINESS_MODELS.filter(
     (candidate) => candidate.type === type && resolveNoriModelRoute(candidate.key) === parsed.modelKey,
   )

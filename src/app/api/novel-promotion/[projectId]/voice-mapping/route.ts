@@ -3,6 +3,9 @@ import { prisma } from '@/lib/prisma'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
 import { resolveAnalysisModel } from '@/lib/workers/handlers/resolve-analysis-model'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveModelKeyForViewer, viewerContextFromSession } from '@/lib/platform-services/model-selection'
+import { getProjectModelConfig } from '@/lib/config-service'
 import { runVoiceMappingReview } from '@/lib/novel-promotion/voice-mapping-runtime'
 import { buildSpeakerVoiceMapFromVoiceMapping } from '@/lib/novel-promotion/voice-mapping-binding'
 import {
@@ -64,11 +67,27 @@ export const POST = apiHandler(async (
     where: { userId: session.user.id },
     orderBy: { createdAt: 'desc' },
   })
-  const model = await resolveAnalysisModel({
-    userId: session.user.id,
-    inputModel: body?.model,
-    projectAnalysisModel: novelData.analysisModel,
-  })
+  // BILL-047: Normalize client model through viewer-authorized catalog so raw upstream/disabled keys cannot bypass markup or team mappings
+  const requestedModel = readText(body?.model)
+  let authorizedInputModel: string | undefined
+  if (requestedModel) {
+    const platformConfig = getPlatformServiceConfigResponse()
+    const modelAccess = resolveModelKeyForViewer(
+      platformConfig,
+      requestedModel,
+      'llm',
+      viewerContextFromSession(session),
+    )
+    if (!modelAccess.allowed) {
+      throw new ApiError('INVALID_PARAMS', { message: modelAccess.reason || '当前文本模型不可用。' })
+    }
+    authorizedInputModel = modelAccess.modelKey
+  }
+  const projectModels = await getProjectModelConfig(projectId, session.user.id)
+  const model = authorizedInputModel || projectModels.analysisModel
+  if (!model) {
+    throw new ApiError('INVALID_PARAMS', { message: '请先配置分析模型后再执行配音匹配。' })
+  }
   const result = await runVoiceMappingReview({
     userId: session.user.id,
     projectId,
@@ -89,8 +108,8 @@ export const POST = apiHandler(async (
 
   if (shouldApply) {
     for (const update of result.plan.updates) {
-      await prisma.novelPromotionCharacter.update({
-        where: { id: update.characterId },
+      await prisma.novelPromotionCharacter.updateMany({
+        where: { id: update.characterId, novelPromotionProjectId: novelData.id },
         data: update.data,
       })
     }

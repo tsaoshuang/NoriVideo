@@ -59,7 +59,8 @@ export async function handleModifyAssetImageTask(job: Job<TaskJobData>) {
   }
 
   const projectModels = await getProjectModels(job.data.projectId, job.data.userId)
-  const editModel = projectModels.editModel
+  // BILL-057: Pin imageModel to the billed payload value to eliminate TOCTOU drift against live DB config
+  const editModel = pickFirstString(payload.imageModel, projectModels.editModel)
   if (!editModel) throw new Error('Edit model not configured')
 
   // 从 payload.generationOptions 读取 resolution（由 route 层 buildImageBillingPayload 注入）
@@ -71,11 +72,14 @@ export async function handleModifyAssetImageTask(job: Job<TaskJobData>) {
   const modifyInstruction = typeof modifyPrompt === 'string' ? modifyPrompt.trim() : ''
 
   if (type === 'character') {
-    const appearanceId = pickFirstString(payload.appearanceId, payload.targetId, job.data.targetId)
+    const appearanceId = pickFirstString(payload.appearanceId, job.data.targetId)
     if (!appearanceId) throw new Error('character appearance id missing')
 
-    const appearance = await prisma.characterAppearance.findUnique({
-      where: { id: appearanceId },
+    const appearance = await prisma.characterAppearance.findFirst({
+      where: {
+        id: appearanceId,
+        character: { novelPromotionProject: { projectId: job.data.projectId } },
+      },
       include: { character: true },
     })
     if (!appearance) throw new Error('Character appearance not found')
@@ -188,10 +192,13 @@ export async function handleModifyAssetImageTask(job: Job<TaskJobData>) {
   }
 
   if (type === 'location' || type === 'prop') {
-    const locationImageId = pickFirstString(payload.locationImageId, payload.targetId, job.data.targetId)
+    const locationImageId = pickFirstString(payload.locationImageId, job.data.targetId)
     let locationImage: LocationImageRecord | null = locationImageId
-      ? await prisma.locationImage.findUnique({
-        where: { id: locationImageId },
+      ? await prisma.locationImage.findFirst({
+        where: {
+          id: locationImageId,
+          location: { novelPromotionProject: { projectId: job.data.projectId } },
+        },
         include: { location: true },
       }) as unknown as LocationImageRecord | null
       : null
@@ -199,7 +206,11 @@ export async function handleModifyAssetImageTask(job: Job<TaskJobData>) {
     const payloadLocationId = typeof payload.locationId === 'string' ? payload.locationId : null
     if (!locationImage && payloadLocationId) {
       locationImage = await prisma.locationImage.findFirst({
-        where: { locationId: payloadLocationId, imageIndex: Number(payload.imageIndex ?? 0) },
+        where: {
+          locationId: payloadLocationId,
+          imageIndex: Number(payload.imageIndex ?? 0),
+          location: { novelPromotionProject: { projectId: job.data.projectId } },
+        },
         include: { location: true },
       }) as unknown as LocationImageRecord | null
     }
@@ -303,10 +314,13 @@ export async function handleModifyAssetImageTask(job: Job<TaskJobData>) {
   }
 
   if (type === 'storyboard') {
-    const panelId = pickFirstString(payload.panelId, payload.targetId, job.data.targetId)
+    const panelId = pickFirstString(payload.panelId, job.data.targetId)
     let panel = panelId
-      ? await prisma.novelPromotionPanel.findUnique({
-        where: { id: panelId },
+      ? await prisma.novelPromotionPanel.findFirst({
+        where: {
+          id: panelId,
+          storyboard: { episode: { novelPromotionProject: { projectId: job.data.projectId } } },
+        },
         select: {
           id: true,
           storyboardId: true,
@@ -323,6 +337,7 @@ export async function handleModifyAssetImageTask(job: Job<TaskJobData>) {
         where: {
           storyboardId,
           panelIndex: Number(payload.panelIndex),
+          storyboard: { episode: { novelPromotionProject: { projectId: job.data.projectId } } },
         },
         select: {
           id: true,

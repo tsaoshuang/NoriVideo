@@ -376,18 +376,18 @@ export function FeedbackImageUploader({
                 </button>
 
                 {item.status === 'uploading' ? (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35 text-white">
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35 text-[#ffffff]">
                     <AppIcon name="loader" className="h-4 w-4 animate-spin" />
                   </div>
                 ) : null}
 
                 {item.status === 'error' ? (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/65 px-1.5 text-center text-[10px] text-white">
-                    <span className="line-clamp-2 leading-tight text-[rgb(var(--nori-t-ff8589))]">{item.error || '上传失败'}</span>
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/65 px-1.5 text-center text-[10px] text-[#ffffff]">
+                    <span className="line-clamp-2 leading-tight text-[#fca5a5]">{item.error || '上传失败'}</span>
                     <button
                       type="button"
                       onClick={() => onRetry(item.localId)}
-                      className="inline-flex items-center gap-1 rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-white/25"
+                      className="inline-flex items-center gap-1 rounded bg-[#ffffff]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#ffffff] hover:bg-[#ffffff]/25"
                     >
                       <AppIcon name="refresh" className="h-2.5 w-2.5" />重试
                     </button>
@@ -400,7 +400,7 @@ export function FeedbackImageUploader({
                     aria-label="移除截图"
                     title="移除截图"
                     onClick={() => onRemove(item.localId)}
-                    className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/70 text-white opacity-90 transition-opacity hover:bg-black group-hover:opacity-100"
+                    className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/70 text-[#ffffff] opacity-90 transition-opacity hover:bg-black group-hover:opacity-100"
                   >
                     <AppIcon name="close" className="h-3 w-3" />
                   </button>
@@ -423,7 +423,7 @@ export function FeedbackImageUploader({
       </div>
 
       {limitNotice ? (
-        <div className="mt-1.5 text-[11px] text-[rgb(var(--nori-t-ffd98a))]">{limitNotice}</div>
+        <div className="mt-1.5 text-[11px] text-[var(--fos-warning)]">{limitNotice}</div>
       ) : null}
 
       {lightboxUrl ? (
@@ -439,7 +439,7 @@ export function FeedbackImageUploader({
               type="button"
               aria-label="关闭预览"
               onClick={() => setLightboxUrl(null)}
-              className="fixed right-5 top-5 flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-white hover:bg-black/85"
+              className="fixed right-5 top-5 flex h-9 w-9 items-center justify-center rounded-full bg-black/60 text-[#ffffff] hover:bg-black/85"
             >
               <AppIcon name="close" className="h-4 w-4" />
             </button>
@@ -448,7 +448,7 @@ export function FeedbackImageUploader({
               src={lightboxUrl}
               alt="反馈截图大图"
               onClick={(event) => event.stopPropagation()}
-              className="max-h-[88vh] max-w-[90vw] rounded-[10px] border border-white/15 object-contain shadow-2xl"
+              className="max-h-[88vh] max-w-[90vw] rounded-[10px] border border-[#ffffff]/15 object-contain shadow-2xl"
             />
           </div>
         </ViewportDialogLayer>

@@ -5,7 +5,7 @@ import { withLogContext } from '@/lib/logging/context'
 import { generateImage, generateVideo } from '@/lib/generator-api'
 import { generateLipSync } from '@/lib/lipsync'
 import { pollAsyncTask, type PollResult } from '@/lib/async-poll'
-import { getSignedUrl, toFetchableUrl } from '@/lib/storage'
+import { getObjectBuffer, getSignedUrl, toFetchableUrl } from '@/lib/storage'
 import { initializeFonts, createLabelSVG } from '@/lib/fonts'
 import { processMediaResult } from '@/lib/media-process'
 import {
@@ -16,6 +16,7 @@ import { getCapabilityOptionFields, resolveBuiltinCapabilitiesByModelKey } from 
 import {
   getProjectModelConfig,
   getUserModelConfig,
+  resolveModelCapabilityGenerationOptions,
   resolveProjectModelCapabilityGenerationOptions,
 } from '@/lib/config-service'
 import { TaskTerminatedError } from '@/lib/task/errors'
@@ -26,9 +27,23 @@ import { reportTaskProgress } from './shared'
 import { prisma } from '@/lib/prisma'
 import { pickVideoResultMetadata, type VideoResultMetadata } from '@/lib/video-result'
 import { assertSeedanceAssetOwnership } from '@/lib/novel-promotion/seedance-asset-ownership'
+import { isBopbopModelKey } from '@/lib/canvas/generator-options'
+import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
+import { resolveEffectiveRoute } from '@/lib/platform-services/model-selection'
 
 const DEFAULT_POLL_TIMEOUT_MS = Number.parseInt(process.env.WORKER_EXTERNAL_TIMEOUT_MS || String(20 * 60 * 1000), 10)
 const DEFAULT_POLL_INTERVAL_MS = Number.parseInt(process.env.WORKER_EXTERNAL_POLL_MS || '3000', 10)
+
+/**
+ * 仅允许带 NAMESPACE:TYPE:... 前缀的标准异步 externalId 走重启续接轮询，
+ * 避免同步提供商写入的裸 requestId 触发 async-poll 解析失败。
+ */
+export function isResumableAsyncExternalId(externalId: string | null | undefined): externalId is string {
+  if (typeof externalId !== 'string') return false
+  const trimmed = externalId.trim()
+  return /^[A-Z0-9_-]+:[A-Z0-9_-]+:.+/.test(trimmed)
+}
 
 /**
  * 查询 DB 中任务是否已有 externalId（服务重启后续接轮询用，避免重复提交外部 API）
@@ -211,10 +226,10 @@ export async function resolveImageSourceFromGeneration(
   const startedAt = Date.now()
   const allowTaskExternalIdResume = params.allowTaskExternalIdResume !== false
 
-  // 服务重启续接：若 DB 中已有 externalId，直接恢复轮询，不重新提交外部 API
+  // 服务重启续接：若 DB 中已有可轮询的标准 externalId，直接恢复轮询，不重新提交外部 API
   if (allowTaskExternalIdResume) {
     const resumeExternalId = await getTaskExistingExternalId(job.data.taskId)
-    if (resumeExternalId) {
+    if (isResumableAsyncExternalId(resumeExternalId)) {
       logger.info({
         message: 'image source generation resumed from existing external id',
         details: { externalId: resumeExternalId },
@@ -236,20 +251,41 @@ export async function resolveImageSourceFromGeneration(
   })
 
   const runtimeSelections: Record<string, string | number | boolean> = {}
-  if (typeof params.options?.resolution === 'string') {
-    runtimeSelections.resolution = params.options.resolution
+  const jobPayloadObj = (job.data.payload && typeof job.data.payload === 'object' && !Array.isArray(job.data.payload))
+    ? job.data.payload as Record<string, unknown>
+    : {}
+  const jobGenOpts = (jobPayloadObj.generationOptions && typeof jobPayloadObj.generationOptions === 'object' && !Array.isArray(jobPayloadObj.generationOptions))
+    ? jobPayloadObj.generationOptions as Record<string, unknown>
+    : {}
+  const pinnedResolution = typeof params.options?.resolution === 'string' && params.options.resolution.trim()
+    ? params.options.resolution.trim()
+    : (typeof jobGenOpts.resolution === 'string' && jobGenOpts.resolution.trim()
+      ? jobGenOpts.resolution.trim()
+      : (typeof jobPayloadObj.resolution === 'string' && jobPayloadObj.resolution.trim()
+        ? jobPayloadObj.resolution.trim()
+        : undefined))
+  if (pinnedResolution) {
+    runtimeSelections.resolution = pinnedResolution
   }
   // Aspect ratio, provider size and quality are canvas/provider parameters,
   // not fields in the central capability catalog. Resolution remains strictly
   // validated against the selected model before any provider request is made.
 
-  const capabilityOptions = await resolveProjectModelCapabilityGenerationOptions({
-    projectId: job.data.projectId,
-    userId: params.userId,
-    modelType: 'image',
-    modelKey: params.modelId,
-    runtimeSelections,
-  })
+  const isGlobalAssetHub = job.data.projectId === 'global-asset-hub' || job.data.projectId === 'asset-hub'
+  const capabilityOptions = isGlobalAssetHub
+    ? resolveModelCapabilityGenerationOptions({
+        modelType: 'image',
+        modelKey: params.modelId,
+        capabilityDefaults: (await getUserModelConfig(params.userId)).capabilityDefaults,
+        runtimeSelections,
+      })
+    : await resolveProjectModelCapabilityGenerationOptions({
+        projectId: job.data.projectId,
+        userId: params.userId,
+        modelType: 'image',
+        modelKey: params.modelId,
+        runtimeSelections,
+      })
   const normalizedReferenceImages = Array.isArray(params.options?.referenceImages)
     ? await normalizeReferenceImagesForGeneration(params.options.referenceImages, {
       context: {
@@ -300,9 +336,21 @@ export async function resolveImageSourceFromGeneration(
     },
   })
 
+  const jobPayload = (job.data.payload && typeof job.data.payload === 'object' && !Array.isArray(job.data.payload))
+    ? (job.data.payload as Record<string, unknown>)
+    : {}
+  const isBatchWorkflowImage = job.data.type === 'toolbox_image' && (
+    jobPayload.billingOrigin === 'batch-workflow'
+    || jobPayload.workflowSource === 'batch_workflow'
+    || (typeof jobPayload.batchRunId === 'string' && jobPayload.batchRunId.trim().length > 0)
+  )
   const result = await withLogContext(
     { projectId: job.data.projectId, taskId: job.data.taskId, userId: params.userId },
-    () => generateImage(params.userId, params.modelId, params.prompt, finalGenerationOptions),
+    () => generateImage(params.userId, params.modelId, params.prompt, {
+      ...finalGenerationOptions,
+      ...(job.data.taskId ? { usageTaskId: job.data.taskId } : {}),
+      ...(isBatchWorkflowImage ? { usageOperation: 'workflow_image', usageBillingOrigin: 'batch-workflow' } : {}),
+    }),
   )
   if (!result.success) {
     throw new Error(result.error || 'Image generation failed')
@@ -383,10 +431,10 @@ export async function resolveImageSourcesFromGeneration(
   const startedAt = Date.now()
   const allowTaskExternalIdResume = params.allowTaskExternalIdResume !== false
 
-  // 服务重启续接：若 DB 中已有 externalId，直接恢复轮询（异步只有一张）
+  // 服务重启续接：若 DB 中已有可轮询的标准 externalId，直接恢复轮询（异步只有一张）
   if (allowTaskExternalIdResume) {
     const resumeExternalId = await getTaskExistingExternalId(job.data.taskId)
-    if (resumeExternalId) {
+    if (isResumableAsyncExternalId(resumeExternalId)) {
       logger.info({
         message: 'image sources generation resumed from existing external id',
         details: { externalId: resumeExternalId },
@@ -406,19 +454,40 @@ export async function resolveImageSourcesFromGeneration(
   })
 
   const runtimeSelections: Record<string, string | number | boolean> = {}
-  if (typeof params.options?.resolution === 'string') {
-    runtimeSelections.resolution = params.options.resolution
+  const jobPayloadObj = (job.data.payload && typeof job.data.payload === 'object' && !Array.isArray(job.data.payload))
+    ? job.data.payload as Record<string, unknown>
+    : {}
+  const jobGenOpts = (jobPayloadObj.generationOptions && typeof jobPayloadObj.generationOptions === 'object' && !Array.isArray(jobPayloadObj.generationOptions))
+    ? jobPayloadObj.generationOptions as Record<string, unknown>
+    : {}
+  const pinnedResolution = typeof params.options?.resolution === 'string' && params.options.resolution.trim()
+    ? params.options.resolution.trim()
+    : (typeof jobGenOpts.resolution === 'string' && jobGenOpts.resolution.trim()
+      ? jobGenOpts.resolution.trim()
+      : (typeof jobPayloadObj.resolution === 'string' && jobPayloadObj.resolution.trim()
+        ? jobPayloadObj.resolution.trim()
+        : undefined))
+  if (pinnedResolution) {
+    runtimeSelections.resolution = pinnedResolution
   }
   // See the single-image path above: only catalog-owned fields belong in the
   // capability resolver; the remaining validated options still reach the provider.
 
-  const capabilityOptions = await resolveProjectModelCapabilityGenerationOptions({
-    projectId: job.data.projectId,
-    userId: params.userId,
-    modelType: 'image',
-    modelKey: params.modelId,
-    runtimeSelections,
-  })
+  const isGlobalAssetHub = job.data.projectId === 'global-asset-hub' || job.data.projectId === 'asset-hub'
+  const capabilityOptions = isGlobalAssetHub
+    ? resolveModelCapabilityGenerationOptions({
+        modelType: 'image',
+        modelKey: params.modelId,
+        capabilityDefaults: (await getUserModelConfig(params.userId)).capabilityDefaults,
+        runtimeSelections,
+      })
+    : await resolveProjectModelCapabilityGenerationOptions({
+        projectId: job.data.projectId,
+        userId: params.userId,
+        modelType: 'image',
+        modelKey: params.modelId,
+        runtimeSelections,
+      })
   const normalizedReferenceImages = Array.isArray(params.options?.referenceImages)
     ? await normalizeReferenceImagesForGeneration(params.options.referenceImages, {
       context: {
@@ -442,9 +511,21 @@ export async function resolveImageSourcesFromGeneration(
     ...generationOptions,
   }
 
+  const jobPayload = (job.data.payload && typeof job.data.payload === 'object' && !Array.isArray(job.data.payload))
+    ? (job.data.payload as Record<string, unknown>)
+    : {}
+  const isBatchWorkflowImage = job.data.type === 'toolbox_image' && (
+    jobPayload.billingOrigin === 'batch-workflow'
+    || jobPayload.workflowSource === 'batch_workflow'
+    || (typeof jobPayload.batchRunId === 'string' && jobPayload.batchRunId.trim().length > 0)
+  )
   const result = await withLogContext(
     { projectId: job.data.projectId, taskId: job.data.taskId, userId: params.userId },
-    () => generateImage(params.userId, params.modelId, params.prompt, finalGenerationOptions),
+    () => generateImage(params.userId, params.modelId, params.prompt, {
+      ...finalGenerationOptions,
+      ...(job.data.taskId ? { usageTaskId: job.data.taskId } : {}),
+      ...(isBatchWorkflowImage ? { usageOperation: 'workflow_image', usageBillingOrigin: 'batch-workflow' } : {}),
+    }),
   )
   if (!result.success) {
     throw new Error(result.error || 'Image generation failed')
@@ -525,9 +606,9 @@ export async function resolveVideoSourceFromGeneration(
   const logger = scopedWorkerUtilLogger(job, 'worker.video.generate_source')
   const startedAt = Date.now()
 
-  // 服务重启续接：若 DB 中已有 externalId，直接恢复轮询，不重新提交外部 API（避免重复扣费）
+  // 服务重启续接：若 DB 中已有可轮询的标准 externalId，直接恢复轮询，不重新提交外部 API（避免重复扣费）
   const resumeExternalId = await getTaskExistingExternalId(job.data.taskId)
-  if (resumeExternalId) {
+  if (isResumableAsyncExternalId(resumeExternalId)) {
     logger.info({
       message: 'video source generation resumed from existing external id',
       details: { externalId: resumeExternalId, model: params.modelId },
@@ -555,10 +636,20 @@ export async function resolveVideoSourceFromGeneration(
     },
   })
 
+  let runtimeVideoModelKey = resolveRuntimeModelKey(params.modelId) || params.modelId
+  try {
+    const routed = resolveEffectiveRoute(getPlatformServiceConfigResponse(), params.modelId, { userId: params.userId })
+    if (routed?.targetModelKey) runtimeVideoModelKey = routed.targetModelKey
+  } catch {
+    // Fallback to static runtime key mapping in isolated unit tests without platform service config.
+  }
+  const isBopbopTarget = isBopbopModelKey(runtimeVideoModelKey) || isBopbopModelKey(params.modelId)
   const runtimeSelections: Record<string, string | number | boolean> = {}
-  const videoCapabilities = resolveBuiltinCapabilitiesByModelKey('video', params.modelId)
+  const videoCapabilities = resolveBuiltinCapabilitiesByModelKey('video', runtimeVideoModelKey)
+    ?? (!isBopbopTarget ? resolveBuiltinCapabilitiesByModelKey('video', params.modelId) : undefined)
   const videoCapabilityFields = getCapabilityOptionFields('video', videoCapabilities)
   const declaresVideoCapabilityField = (field: string) => videoCapabilities !== undefined && Object.hasOwn(videoCapabilityFields, field)
+  const supportsVideoGenerateAudio = !isBopbopTarget && videoCapabilities?.video?.supportGenerateAudio === true
   if (typeof params.options?.duration === 'number') {
     runtimeSelections.duration = params.options.duration
   }
@@ -571,11 +662,12 @@ export async function resolveVideoSourceFromGeneration(
   ) {
     runtimeSelections.generationMode = params.options.generationMode
   }
-  if (
-    typeof params.options?.generateAudio === 'boolean'
-    && (params.options.generateAudio || declaresVideoCapabilityField('generateAudio'))
-  ) {
-    runtimeSelections.generateAudio = params.options.generateAudio
+  if (typeof params.options?.generateAudio === 'boolean') {
+    if (params.options.generateAudio || declaresVideoCapabilityField('generateAudio')) {
+      runtimeSelections.generateAudio = params.options.generateAudio
+    }
+  } else if (supportsVideoGenerateAudio && declaresVideoCapabilityField('generateAudio')) {
+    runtimeSelections.generateAudio = true
   }
 
   const capabilityOptions = await resolveProjectModelCapabilityGenerationOptions({
@@ -588,6 +680,9 @@ export async function resolveVideoSourceFromGeneration(
 
   const providerCapabilityOptions: Record<string, string | number | boolean> = { ...capabilityOptions }
   delete providerCapabilityOptions.generationMode
+  if (isBopbopTarget && params.options?.generateAudio !== true) {
+    delete providerCapabilityOptions.generateAudio
+  }
   const providerRequestOptions: Record<string, string | number | boolean | string[]> = {}
   for (const [key, value] of Object.entries(params.options || {})) {
     if (key === 'generationMode' || value === undefined) continue
@@ -597,6 +692,9 @@ export async function resolveVideoSourceFromGeneration(
     } else {
       providerRequestOptions[key] = value
     }
+  }
+  if (supportsVideoGenerateAudio && params.options?.generateAudio === undefined) {
+    providerRequestOptions.generateAudio = true
   }
 
   await assertSeedanceAssetOwnership({
@@ -730,16 +828,37 @@ export async function resolveLipSyncVideoSource(
   return polled.url
 }
 
+async function readWorkerImageBuffer(imageSource: string): Promise<Buffer> {
+  const trimmed = imageSource.trim()
+  if (trimmed.startsWith('images/') || trimmed.startsWith('video/') || trimmed.startsWith('voice/')) {
+    return await getObjectBuffer(trimmed)
+  }
+  try {
+    const parsed = new URL(trimmed, 'http://localhost')
+    if (parsed.pathname === '/api/storage/sign') {
+      const key = parsed.searchParams.get('key')?.trim()
+      if (key) return await getObjectBuffer(key.replace(/^\/+/, ''))
+    }
+    if (parsed.pathname.startsWith('/api/files/')) {
+      const encoded = parsed.pathname.slice('/api/files/'.length)
+      if (encoded) return await getObjectBuffer(decodeURIComponent(encoded).replace(/^\/+/, ''))
+    }
+  } catch {
+    // fallback to HTTP fetch below
+  }
+  const response = await fetch(toFetchableUrl(imageSource))
+  if (!response.ok) {
+    throw new Error(`Failed to download image: ${response.status}`)
+  }
+  return Buffer.from(await response.arrayBuffer())
+}
+
 /**
  * 裁掉图片顶部的黑边标签区域，返回纯净内容的 base64 data URL
  * 用于改图前去除旧黑边，避免 AI 参考图携带黑边导致叠加
  */
 export async function stripLabelBar(imageSource: string): Promise<string> {
-  const response = await fetch(toFetchableUrl(imageSource))
-  if (!response.ok) {
-    throw new Error(`Failed to download image for strip: ${response.status}`)
-  }
-  const raw = Buffer.from(await response.arrayBuffer())
+  const raw = await readWorkerImageBuffer(imageSource)
   const meta = await sharp(raw).metadata()
   const w = meta.width || 2160
   const h = meta.height || 2160
@@ -758,12 +877,7 @@ export async function stripLabelBar(imageSource: string): Promise<string> {
 export async function withLabelBar(imageSource: string, labelText: string): Promise<Buffer> {
   await initializeFonts()
 
-  const response = await fetch(toFetchableUrl(imageSource))
-  if (!response.ok) {
-    throw new Error(`Failed to download image: ${response.status}`)
-  }
-
-  const raw = Buffer.from(await response.arrayBuffer())
+  const raw = await readWorkerImageBuffer(imageSource)
   const meta = await sharp(raw).metadata()
   const width = meta.width || 2160
   const height = meta.height || 2160

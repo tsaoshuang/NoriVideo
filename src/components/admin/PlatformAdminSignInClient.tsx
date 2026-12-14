@@ -56,7 +56,7 @@ export function PlatformAdminSignInClient({ workspaceSignInUrl }: { workspaceSig
   }
 
   return (
-    <main className="nori-admin-login nori-force-dark">
+    <main className="nori-admin-login">
       <header className="nori-admin-header">
         <AdminBrand />
         <span className="nori-admin-role-pill ml-auto">

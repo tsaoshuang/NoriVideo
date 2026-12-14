@@ -67,6 +67,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
 
     return Response.json({ result })
   } catch (error) {
+    if (error instanceof ApiError) {
+      throw error
+    }
     if (error instanceof Error) {
       throw new ApiError('EXTERNAL_ERROR', {
         code: 'AGENT_CHAT_EDIT_FAILED',

@@ -8,7 +8,11 @@ import type { Locale } from '@/i18n/routing'
 import { TASK_TYPE } from '@/lib/task/types'
 import { submitTask } from '@/lib/task/submitter'
 import { withTaskUiPayload } from '@/lib/task/ui-payload'
-import { getProjectModelConfig } from '@/lib/config-service'
+import {
+  buildImageBillingPayload,
+  getProjectModelConfig,
+  resolveProjectModelCapabilityGenerationOptions,
+} from '@/lib/config-service'
 import {
   buildPanelSeedanceReferenceAssets,
   mergePanelSeedanceReferenceAssets,
@@ -339,13 +343,15 @@ function normalizePlan(raw: unknown, context: EditableEpisodeContext): AgentChat
         }
       }
       if (kind === 'character') {
-        const resolvedAppearanceId = appearanceId
-          || context.assets.characters.find((candidate) => candidate.id === resolvedId)?.appearanceId
+        const safeCharacterId = resolvedId && validCharacterIds.has(resolvedId) ? resolvedId : undefined
+        const safeAppearanceId = appearanceId && validAppearanceIds.has(appearanceId) ? appearanceId : undefined
+        const resolvedAppearanceId = safeAppearanceId
+          || (safeCharacterId ? context.assets.characters.find((candidate) => candidate.id === safeCharacterId)?.appearanceId : undefined)
           || undefined
-        if ((!resolvedId || !validCharacterIds.has(resolvedId)) && (!resolvedAppearanceId || !validAppearanceIds.has(resolvedAppearanceId))) return null
+        if (!safeCharacterId && !resolvedAppearanceId) return null
         return {
           kind,
-          ...(resolvedId ? { id: resolvedId } : {}),
+          ...(safeCharacterId ? { id: safeCharacterId } : {}),
           ...(name ? { name } : {}),
           ...(resolvedAppearanceId ? { appearanceId: resolvedAppearanceId } : {}),
           ...(updatedDescription ? { updatedDescription } : {}),
@@ -353,13 +359,15 @@ function normalizePlan(raw: unknown, context: EditableEpisodeContext): AgentChat
           regenerate: asset.regenerate !== false,
         }
       }
-      const resolvedImageId = imageId
-        || context.assets.locations.find((candidate) => candidate.id === resolvedId)?.imageId
+      const safeLocationId = resolvedId && validLocationIds.has(resolvedId) ? resolvedId : undefined
+      const safeImageId = imageId && validLocationImageIds.has(imageId) ? imageId : undefined
+      const resolvedImageId = safeImageId
+        || (safeLocationId ? context.assets.locations.find((candidate) => candidate.id === safeLocationId)?.imageId : undefined)
         || undefined
-      if ((!resolvedId || !validLocationIds.has(resolvedId)) && (!resolvedImageId || !validLocationImageIds.has(resolvedImageId))) return null
+      if (!safeLocationId && !resolvedImageId) return null
       return {
         kind,
-        ...(resolvedId ? { id: resolvedId } : {}),
+        ...(safeLocationId ? { id: safeLocationId } : {}),
         ...(name ? { name } : {}),
         ...(resolvedImageId ? { imageId: resolvedImageId } : {}),
         ...(updatedDescription ? { updatedDescription } : {}),
@@ -513,6 +521,7 @@ function createMockEditPlan(
 
 async function createLiveEditPlan(params: {
   userId: string
+  projectId: string
   instruction: string
   context: EditableEpisodeContext
   referenceImageUrls?: string[]
@@ -586,6 +595,7 @@ async function createLiveEditPlan(params: {
   })
 
   const response = await llmClient.callLLM(params.userId, systemPrompt, userPrompt, {
+    projectId: params.projectId,
     action: 'super-agent.chat-edit',
     timeoutMs: 30_000,
     reasoning: false,
@@ -927,6 +937,7 @@ export async function applyAgentChatEdit(params: {
   } else {
     plan = await createLiveEditPlan({
       userId: params.userId,
+      projectId: params.projectId,
       instruction,
       context,
       referenceImageUrls: params.referenceImageUrls,
@@ -961,6 +972,20 @@ export async function applyAgentChatEdit(params: {
       changedFields.push(...created.changedFields)
       if (asset.regenerate === true && !asset.imageUrl) {
         if (created.kind === 'character' && projectModels.characterModel) {
+          const payload = await buildImageBillingPayload({
+            projectId: params.projectId,
+            userId: params.userId,
+            imageModel: projectModels.characterModel,
+            basePayload: withTaskUiPayload({
+              id: created.id,
+              appearanceId: created.targetId,
+              imageIndex: created.imageIndex,
+              count: 1,
+            }, {
+              intent: 'regenerate',
+              hasOutputAtStart: false,
+            }),
+          })
           const result = await submitTask({
             userId: params.userId,
             locale,
@@ -969,20 +994,26 @@ export async function applyAgentChatEdit(params: {
             type: TASK_TYPE.IMAGE_CHARACTER,
             targetType: 'CharacterAppearance',
             targetId: created.targetId,
-            payload: withTaskUiPayload({
-              id: created.id,
-              appearanceId: created.targetId,
-              imageIndex: created.imageIndex,
-              count: 1,
-              modelId: projectModels.characterModel,
-            }, {
-              intent: 'regenerate',
-              hasOutputAtStart: false,
-            }),
+            payload,
             dedupeKey: `image_character:${created.targetId}:single:${created.imageIndex}`,
           })
           taskId = taskIdFromSubmitResult(result)
         } else if ((created.kind === 'location' || created.kind === 'prop') && projectModels.locationModel) {
+          const payload = await buildImageBillingPayload({
+            projectId: params.projectId,
+            userId: params.userId,
+            imageModel: projectModels.locationModel,
+            basePayload: withTaskUiPayload({
+              type: created.kind,
+              id: created.id,
+              locationId: created.id,
+              imageIndex: created.imageIndex,
+              count: 1,
+            }, {
+              intent: 'regenerate',
+              hasOutputAtStart: false,
+            }),
+          })
           const result = await submitTask({
             userId: params.userId,
             locale,
@@ -991,17 +1022,7 @@ export async function applyAgentChatEdit(params: {
             type: TASK_TYPE.IMAGE_LOCATION,
             targetType: 'LocationImage',
             targetId: created.targetId,
-            payload: withTaskUiPayload({
-              type: created.kind,
-              id: created.id,
-              locationId: created.id,
-              imageIndex: created.imageIndex,
-              count: 1,
-              modelId: projectModels.locationModel,
-            }, {
-              intent: 'regenerate',
-              hasOutputAtStart: false,
-            }),
+            payload,
             dedupeKey: `image_location:${created.targetId}:single:${created.imageIndex}`,
           })
           taskId = taskIdFromSubmitResult(result)
@@ -1020,10 +1041,19 @@ export async function applyAgentChatEdit(params: {
 
     if (asset.kind === 'character') {
       const appearance = asset.appearanceId
-        ? await prisma.characterAppearance.findUnique({ where: { id: asset.appearanceId }, include: { character: true } })
+        ? await prisma.characterAppearance.findFirst({
+          where: {
+            id: asset.appearanceId,
+            character: { novelPromotionProject: { projectId: params.projectId } },
+          },
+          include: { character: true },
+        })
         : asset.id
           ? await prisma.characterAppearance.findFirst({
-            where: { characterId: asset.id },
+            where: {
+              characterId: asset.id,
+              character: { novelPromotionProject: { projectId: params.projectId } },
+            },
             orderBy: { appearanceIndex: 'asc' },
             include: { character: true },
           })
@@ -1062,6 +1092,24 @@ export async function applyAgentChatEdit(params: {
         changedFields.push('imageUrl')
       }
       if (asset.regenerate !== false && appearance.imageUrl && projectModels.editModel) {
+        const payload = await buildImageBillingPayload({
+          projectId: params.projectId,
+          userId: params.userId,
+          imageModel: projectModels.editModel,
+          basePayload: withTaskUiPayload({
+            type: 'character',
+            appearanceId: appearance.id,
+            id: appearance.characterId,
+            imageIndex,
+            modifyPrompt: instruction,
+          }, {
+            intent: 'regenerate',
+            hasOutputAtStart: await hasCharacterAppearanceOutput({
+              appearanceId: appearance.id,
+              characterId: appearance.characterId,
+            }),
+          }),
+        })
         const result = await submitTask({
           userId: params.userId,
           locale,
@@ -1070,13 +1118,20 @@ export async function applyAgentChatEdit(params: {
           type: TASK_TYPE.MODIFY_ASSET_IMAGE,
           targetType: 'CharacterAppearance',
           targetId: appearance.id,
-          payload: withTaskUiPayload({
-            type: 'character',
-            appearanceId: appearance.id,
+          payload,
+          dedupeKey: `modify_asset_image:character:${appearance.id}:${imageIndex}`,
+        })
+        taskId = taskIdFromSubmitResult(result)
+      } else if (asset.regenerate !== false && projectModels.characterModel) {
+        const payload = await buildImageBillingPayload({
+          projectId: params.projectId,
+          userId: params.userId,
+          imageModel: projectModels.characterModel,
+          basePayload: withTaskUiPayload({
             id: appearance.characterId,
+            appearanceId: appearance.id,
             imageIndex,
-            modifyPrompt: instruction,
-            modelId: projectModels.editModel,
+            count: 1,
           }, {
             intent: 'regenerate',
             hasOutputAtStart: await hasCharacterAppearanceOutput({
@@ -1084,10 +1139,7 @@ export async function applyAgentChatEdit(params: {
               characterId: appearance.characterId,
             }),
           }),
-          dedupeKey: `modify_asset_image:character:${appearance.id}:${imageIndex}`,
         })
-        taskId = taskIdFromSubmitResult(result)
-      } else if (asset.regenerate !== false && projectModels.characterModel) {
         const result = await submitTask({
           userId: params.userId,
           locale,
@@ -1096,32 +1148,26 @@ export async function applyAgentChatEdit(params: {
           type: TASK_TYPE.IMAGE_CHARACTER,
           targetType: 'CharacterAppearance',
           targetId: appearance.id,
-          payload: withTaskUiPayload({
-            id: appearance.characterId,
-            appearanceId: appearance.id,
-            imageIndex,
-            count: 1,
-            modelId: projectModels.characterModel,
-          }, {
-            intent: 'regenerate',
-            hasOutputAtStart: await hasCharacterAppearanceOutput({
-              appearanceId: appearance.id,
-              characterId: appearance.characterId,
-            }),
-          }),
+          payload,
           dedupeKey: `image_character:${appearance.id}:single:${imageIndex}`,
         })
         taskId = taskIdFromSubmitResult(result)
       }
     } else {
       const location = asset.id
-        ? await prisma.novelPromotionLocation.findUnique({
-          where: { id: asset.id },
+        ? await prisma.novelPromotionLocation.findFirst({
+          where: {
+            id: asset.id,
+            novelPromotionProject: { projectId: params.projectId },
+          },
           include: { images: { orderBy: { imageIndex: 'asc' } } },
         })
         : asset.imageId
           ? await prisma.novelPromotionLocation.findFirst({
-            where: { images: { some: { id: asset.imageId } } },
+            where: {
+              novelPromotionProject: { projectId: params.projectId },
+              images: { some: { id: asset.imageId } },
+            },
             include: { images: { orderBy: { imageIndex: 'asc' } } },
           })
           : null
@@ -1167,6 +1213,24 @@ export async function applyAgentChatEdit(params: {
         changedFields.push('imageUrl')
       }
       if (asset.regenerate !== false && locationImage.imageUrl && projectModels.editModel) {
+        const payload = await buildImageBillingPayload({
+          projectId: params.projectId,
+          userId: params.userId,
+          imageModel: projectModels.editModel,
+          basePayload: withTaskUiPayload({
+            type: kind,
+            locationId: location.id,
+            locationImageId: locationImage.id,
+            imageIndex: locationImage.imageIndex,
+            modifyPrompt: instruction,
+          }, {
+            intent: 'regenerate',
+            hasOutputAtStart: await hasLocationImageOutput({
+              locationId: location.id,
+              imageIndex: locationImage.imageIndex,
+            }),
+          }),
+        })
         const result = await submitTask({
           userId: params.userId,
           locale,
@@ -1175,13 +1239,21 @@ export async function applyAgentChatEdit(params: {
           type: TASK_TYPE.MODIFY_ASSET_IMAGE,
           targetType: 'LocationImage',
           targetId: locationImage.id,
-          payload: withTaskUiPayload({
+          payload,
+          dedupeKey: `modify_asset_image:${kind}:${locationImage.id}`,
+        })
+        taskId = taskIdFromSubmitResult(result)
+      } else if (asset.regenerate !== false && projectModels.locationModel) {
+        const payload = await buildImageBillingPayload({
+          projectId: params.projectId,
+          userId: params.userId,
+          imageModel: projectModels.locationModel,
+          basePayload: withTaskUiPayload({
             type: kind,
+            id: location.id,
             locationId: location.id,
-            locationImageId: locationImage.id,
             imageIndex: locationImage.imageIndex,
-            modifyPrompt: instruction,
-            modelId: projectModels.editModel,
+            count: 1,
           }, {
             intent: 'regenerate',
             hasOutputAtStart: await hasLocationImageOutput({
@@ -1189,10 +1261,7 @@ export async function applyAgentChatEdit(params: {
               imageIndex: locationImage.imageIndex,
             }),
           }),
-          dedupeKey: `modify_asset_image:${kind}:${locationImage.id}`,
         })
-        taskId = taskIdFromSubmitResult(result)
-      } else if (asset.regenerate !== false && projectModels.locationModel) {
         const result = await submitTask({
           userId: params.userId,
           locale,
@@ -1201,20 +1270,7 @@ export async function applyAgentChatEdit(params: {
           type: TASK_TYPE.IMAGE_LOCATION,
           targetType: 'LocationImage',
           targetId: locationImage.id,
-          payload: withTaskUiPayload({
-            type: kind,
-            id: location.id,
-            locationId: location.id,
-            imageIndex: locationImage.imageIndex,
-            count: 1,
-            modelId: projectModels.locationModel,
-          }, {
-            intent: 'regenerate',
-            hasOutputAtStart: await hasLocationImageOutput({
-              locationId: location.id,
-              imageIndex: locationImage.imageIndex,
-            }),
-          }),
+          payload,
           dedupeKey: `image_location:${locationImage.id}:single:${locationImage.imageIndex}`,
         })
         taskId = taskIdFromSubmitResult(result)
@@ -1280,6 +1336,12 @@ export async function applyAgentChatEdit(params: {
       if (!projectModels.videoModel) {
         throw new Error('视频模型未配置，无法重新生成分镜视频')
       }
+      const videoGenerationOptions = await resolveProjectModelCapabilityGenerationOptions({
+        projectId: params.projectId,
+        userId: params.userId,
+        modelType: 'video',
+        modelKey: projectModels.videoModel,
+      }).catch(() => ({}))
       const result = await submitTask({
         userId: params.userId,
         locale,
@@ -1292,6 +1354,7 @@ export async function applyAgentChatEdit(params: {
           storyboardId: before.storyboardId,
           panelIndex: before.panelIndex,
           videoModel: projectModels.videoModel,
+          ...(Object.keys(videoGenerationOptions).length > 0 ? { generationOptions: videoGenerationOptions } : {}),
         }, {
           intent: 'regenerate',
           hasOutputAtStart: await hasPanelVideoOutput(panel.id),

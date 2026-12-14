@@ -511,7 +511,9 @@ export async function tryMarkTaskProcessing(taskId: string, externalId?: string 
       status: TASK_STATUS.PROCESSING,
       startedAt: new Date(),
       heartbeatAt: new Date(),
-      externalId: externalId || null,
+      // BILL-056: Only overwrite externalId when explicitly supplied; retries call
+      // tryMarkTaskProcessing(taskId) with undefined and must preserve upstream externalId.
+      ...(externalId !== undefined ? { externalId: externalId || null } : {}),
       attempt: { increment: 1 },
     },
   })
@@ -572,6 +574,19 @@ export async function tryMarkTaskCompleted(taskId: string, resultPayload?: Recor
       heartbeatAt: null,
     },
   })
+  if (result.count > 0 && typeof prisma.referralAttribution?.findUnique === 'function' && typeof taskModel.findUnique === 'function') {
+    void taskModel.findUnique({
+      where: { id: taskId },
+      select: { userId: true, type: true },
+    }).then((taskInfo) => {
+      if (taskInfo && /video|export/i.test(taskInfo.type)) {
+        return import('@/lib/distribution/commission').then(({ grantCInviteFirstWorkReward }) =>
+          grantCInviteFirstWorkReward(taskInfo.userId),
+        )
+      }
+      return undefined
+    }).catch(() => {})
+  }
   return result.count > 0
 }
 
@@ -652,20 +667,24 @@ export async function cancelTask(
     }
   }
 
-  const active = isActiveStatus(snapshot.status)
-  const rollbackResult = active
-    ? await rollbackTaskBillingForTask({
-      taskId: taskId,
-      billingInfo: snapshot.billingInfo,
-    })
-    : {
-      attempted: false,
-      rolledBack: true,
-      billingInfo: parseTaskBillingInfo(snapshot.billingInfo),
+  // 先原子标记为 CANCELED，仅在本次调用成功抢占终态转换时才按最新 DB billingInfo 回滚冻结，
+  // 防止与 worker 并发结算产生竞态。
+  const cancelled = isActiveStatus(snapshot.status)
+    ? await tryMarkTaskCanceled(taskId, 'TASK_CANCELLED', reason)
+    : false
+  if (cancelled) {
+    const rollbackResult = await rollbackTaskBillingForTask({ taskId })
+    const failure = resolveCompensationFailure(rollbackResult, 'TASK_CANCELLED', reason)
+    if (failure.errorCode !== 'TASK_CANCELLED') {
+      await taskModel.update({
+        where: { id: taskId },
+        data: {
+          errorCode: failure.errorCode.slice(0, 80),
+          errorMessage: failure.errorMessage.slice(0, 2000),
+        },
+      }).catch(() => {})
     }
-
-  const failure = resolveCompensationFailure(rollbackResult, 'TASK_CANCELLED', reason)
-  const cancelled = await tryMarkTaskCanceled(taskId, failure.errorCode, failure.errorMessage)
+  }
   const task = await taskModel.findUnique({ where: { id: taskId } })
   return {
     task,
@@ -718,50 +737,75 @@ export async function sweepStaleTasks(params: {
     errorMessage: string
   }> = []
   for (const task of staleProcessing) {
+    const updated = await taskModel.updateMany({
+      where: {
+        id: task.id,
+        status: TASK_STATUS.PROCESSING,
+        OR: [
+          { heartbeatAt: { lt: processingBefore } },
+          {
+            heartbeatAt: null,
+            startedAt: { lt: processingBefore },
+          },
+          {
+            heartbeatAt: null,
+            startedAt: null,
+            updatedAt: { lt: processingBefore },
+          },
+        ],
+      },
+      data: {
+        status: TASK_STATUS.FAILED,
+        errorCode: 'WATCHDOG_TIMEOUT',
+        errorMessage: 'Task heartbeat timeout',
+        finishedAt,
+        heartbeatAt: null,
+      },
+    })
+    if (updated.count === 0) continue
+
     const rollbackResult = await rollbackTaskBillingForTask({
       taskId: task.id,
-      billingInfo: task.billingInfo,
     })
     const failure = resolveCompensationFailure(
       rollbackResult,
       'WATCHDOG_TIMEOUT',
       'Task heartbeat timeout',
     )
-
-    const updated = await taskModel.updateMany({
-      where: {
-        id: task.id,
-        status: TASK_STATUS.PROCESSING,
-      },
-      data: {
-        status: TASK_STATUS.FAILED,
-        errorCode: failure.errorCode,
-        errorMessage: failure.errorMessage,
-        finishedAt,
-        heartbeatAt: null,
-      },
-    })
-    if (updated.count > 0) {
-      timedOut.push({
-        ...task,
-        errorCode: failure.errorCode,
-        errorMessage: failure.errorMessage,
-      })
+    if (failure.errorCode !== 'WATCHDOG_TIMEOUT') {
+      await taskModel.update({
+        where: { id: task.id },
+        data: {
+          errorCode: failure.errorCode.slice(0, 80),
+          errorMessage: failure.errorMessage.slice(0, 2000),
+        },
+      }).catch(() => {})
     }
+    timedOut.push({
+      ...task,
+      errorCode: failure.errorCode,
+      errorMessage: failure.errorMessage,
+    })
   }
 
   return timedOut
 }
 
-export async function dismissFailedTasks(taskIds: string[], userId: string) {
+export async function dismissFailedTasks(
+  taskIds: string[],
+  userId: string,
+  excludedProjectIds?: ReadonlySet<string>,
+) {
   if (taskIds.length === 0) return 0
   const hiddenInternalTypes = canExposeInternalAgentRuns() ? [] : listInternalAgentTaskTypes()
+  const excludedProjects = excludedProjectIds && excludedProjectIds.size > 0 ? [...excludedProjectIds] : []
   const result = await taskModel.updateMany({
     where: {
       id: { in: taskIds },
       userId,
       status: TASK_STATUS.FAILED,
       ...(hiddenInternalTypes.length > 0 ? { type: { notIn: hiddenInternalTypes } } : {}),
+      ...(excludedProjects.length > 0 ? { projectId: { notIn: excludedProjects } } : {}),
     },
     data: {
       status: TASK_STATUS.DISMISSED,

@@ -1,15 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError } from '@/lib/api-errors'
-import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
+import { isErrorResponse, requireUserAuth, type AuthSession } from '@/lib/api-auth'
+import { hasAccountPermissions, isManagementRole, normalizeAccountRole } from '@/lib/account/permissions'
 import { setAccountActorContext } from '@/lib/account/request-context'
 import { getWorkspaceActor, isProjectHiddenFromActor } from '@/lib/collaboration/access'
 import {
+  assertBatchRunPatchRevisionAndConcurrency,
   deleteBatchRun,
   getBatchRunById,
   getBatchRunWithStatusSync,
   updateBatchRun,
   updateBatchRunModelConfig,
   updateBatchRunStageConfig,
+  validateBatchRunModelConfigPatchInput,
 } from '@/lib/batch-workflow/service'
 import {
   BATCH_RUN_MODE_VALUES,
@@ -28,6 +31,11 @@ const ALLOWED_PATCH_STATUSES = new Set(['paused', 'running', 'draft'])
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isWorkflowAdmin(session: AuthSession): boolean {
+  const role = normalizeAccountRole(session.user.role)
+  return isManagementRole(role) && hasAccountPermissions(session.user, ['admin'])
 }
 
 interface ParsedStageConfigPatch {
@@ -153,6 +161,18 @@ export const PATCH = apiHandler(async (
     throw new ApiError('INVALID_PARAMS', { message: '请求体必须为有效的 JSON 对象。' })
   }
 
+  if (
+    body.expectedRevision !== undefined
+    && (typeof body.expectedRevision !== 'number'
+      || !Number.isInteger(body.expectedRevision)
+      || body.expectedRevision < 0)
+  ) {
+    throw new ApiError('INVALID_PARAMS', { message: 'expectedRevision 必须为非负整数。' })
+  }
+  if (body.itemId !== undefined && body.itemId !== null && (typeof body.itemId !== 'string' || !body.itemId.trim())) {
+    throw new ApiError('INVALID_PARAMS', { message: 'itemId 必须为非空字符串或 null。' })
+  }
+
   const rawTitle = body.title !== undefined ? body.title : body.name
   if (rawTitle !== undefined && (typeof rawTitle !== 'string' || !rawTitle.trim())) {
     throw new ApiError('INVALID_PARAMS', { message: '批次标题不能为空。' })
@@ -166,6 +186,9 @@ export const PATCH = apiHandler(async (
   if (body.modelConfig !== undefined && body.modelConfig !== null && !isPlainObject(body.modelConfig)) {
     throw new ApiError('INVALID_PARAMS', { message: 'modelConfig 必须为对象。' })
   }
+  if (isPlainObject(body.modelConfig)) {
+    validateBatchRunModelConfigPatchInput(body.modelConfig)
+  }
   if (body.stageSkillOverrides !== undefined && body.stageSkillOverrides !== null && !isPlainObject(body.stageSkillOverrides)) {
     throw new ApiError('INVALID_PARAMS', { message: 'stageSkillOverrides 必须为对象。' })
   }
@@ -174,6 +197,18 @@ export const PATCH = apiHandler(async (
   }
   if (body.stageParams !== undefined && body.stageParams !== null && !isPlainObject(body.stageParams)) {
     throw new ApiError('INVALID_PARAMS', { message: 'stageParams 必须为对象。' })
+  }
+  if (
+    isPlainObject(body.stageParams)
+    && isPlainObject(body.stageParams.storyboard)
+    && body.stageParams.storyboard.maxShotDurationSec !== undefined
+    && body.stageParams.storyboard.maxShotDurationSec !== null
+    && (typeof body.stageParams.storyboard.maxShotDurationSec !== 'number'
+      || !Number.isFinite(body.stageParams.storyboard.maxShotDurationSec)
+      || body.stageParams.storyboard.maxShotDurationSec <= 0
+      || body.stageParams.storyboard.maxShotDurationSec > 60)
+  ) {
+    throw new ApiError('INVALID_PARAMS', { message: 'storyboard.maxShotDurationSec 必须为 1–60 之间的正数或 null。' })
   }
 
   const stagePatches: ParsedStageConfigPatch[] = []
@@ -205,6 +240,30 @@ export const PATCH = apiHandler(async (
   }
   if (body.stage !== undefined) {
     stagePatches.push(parseSingleStageConfigPatch(body, 'stage'))
+  }
+
+  const hasSkillOverridePatch = stagePatches.some(
+    (entry) => entry.patch.skillId !== undefined || entry.patch.skillSlug !== undefined,
+  )
+  if (hasSkillOverridePatch && !isWorkflowAdmin(authResult.session)) {
+    throw new ApiError('FORBIDDEN', { message: '仅管理员可修改工作流阶段绑定的 Skill 配方。' })
+  }
+
+  if (body.expectedRevision !== undefined || isPlainObject(body.modelConfig)) {
+    const runWithItems = await getBatchRunById({
+      workspaceOwnerId: actor.workspaceOwnerId,
+      runId: trimmedId,
+      includeItems: true,
+    })
+    if (!runWithItems) {
+      throw new ApiError('NOT_FOUND', { message: '工作流批次不存在或无权操作。' })
+    }
+    assertBatchRunPatchRevisionAndConcurrency({
+      run: runWithItems,
+      ...(typeof body.expectedRevision === 'number' ? { expectedRevision: body.expectedRevision } : {}),
+      ...(typeof body.itemId === 'string' && body.itemId.trim() ? { itemId: body.itemId.trim() } : {}),
+      modelConfigPatch: isPlainObject(body.modelConfig) ? (body.modelConfig as Partial<WorkflowModelConfig>) : null,
+    })
   }
 
   let run = null

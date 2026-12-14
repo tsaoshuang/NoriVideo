@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest'
 import {
   compileSeedanceMentionPrompt,
   compileSeedancePromptForSubmission,
+  compileWorkflowVideoPrompt,
   extractSeedanceVideoPromptBody,
   formatSeedancePromptForEditor,
   isSeedanceVideoPromptBody,
+  resolveVideoReferenceSyntax,
   stripSeedancePromptAssetMentions,
   type SeedanceMentionReference,
   type SeedancePromptAsset,
@@ -55,10 +57,12 @@ describe('Seedance asset prompt conventions', () => {
     )).toBe('@苏晚卿走进@陆府小院。')
   })
 
-  it('declares bound voices in their submitted audio order', () => {
+  it('declares bound voices in their submitted audio order and links matching character image', () => {
     const submitted = compileSeedancePromptForSubmission('@苏晚卿看向@陆府小院。', assets, ['苏晚卿'])
 
-    expect(submitted).toContain('音频1是角色苏晚卿的声音\n图1（苏晚卿）看向图2（陆府小院）。')
+    expect(submitted).toContain(
+      '音频1是角色苏晚卿的声音（对应图1（苏晚卿）的音频参考）\n图1（苏晚卿）看向图2（陆府小院）。',
+    )
   })
 
   it('removes UI markers for text/first-frame modes without reference assets', () => {
@@ -171,15 +175,18 @@ describe('Seedance @mention compilation (production regressions)', () => {
       { type: 'image', index: 2, names: [], fallbackNames: ['Xiaxia'], aliases: ['Lin'] },
     ] satisfies SeedanceMentionReference[]
     const { prompt } = compileSeedanceMentionPrompt('Xiaxia 和 Lin', references, { mediaReferences: true })
-    expect(prompt).toContain('图2（Xiaxia） 和 Lin')
-    expect(prompt).not.toContain('图1（')
+    const body = prompt.split('\n').slice(1).join('\n')
+    expect(prompt).toContain('图1（@图片1）是资产Lin Xia')
+    expect(prompt).toContain('图2（@图片2）是资产Xiaxia')
+    expect(body).toBe('图2（Xiaxia） 和 Lin')
+    expect(body).not.toContain('图1（')
   })
 
   it('does not bind single-character or numeric aliases after Unicode folding', () => {
     const { prompt } = compileSeedanceMentionPrompt('İ １２', [
       { type: 'image', index: 1, names: [], fallbackNames: ['角色'], aliases: ['İ', '１２'] },
     ], { mediaReferences: true })
-    expect(prompt).toBe('İ １２')
+    expect(prompt).toBe('图1（@图片1）是资产角色，后文出现 图1（角色） 时必须始终指代该资产\nİ １２')
   })
   const reference = (
     type: SeedanceMentionReference['type'],
@@ -343,7 +350,7 @@ describe('Seedance @mention compilation (production regressions)', () => {
     expect(result.prompt).toContain('图2（林夏） 回头')
   })
 
-  it('names the asset itself in declarations, dropping the editor ·图片/·音频 suffix', () => {
+  it('names the asset itself in declarations, dropping the editor ·图片/·音频 suffix and linking audio to image', () => {
     const result = compileSeedanceMentionPrompt(
       '@米娅·图片 看向远方，@米娅·音频 低声说话',
       [
@@ -353,7 +360,7 @@ describe('Seedance @mention compilation (production regressions)', () => {
       { mediaReferences: true },
     )
     expect(result.prompt).toBe(
-      '图1（@图片1）是资产米娅，后文出现 图1（米娅） 时必须始终指代该资产，音频1是米娅的声音\n图1（米娅·图片） 看向远方，音频1 低声说话',
+      '图1（@图片1）是资产米娅，后文出现 图1（米娅） 时必须始终指代该资产，音频1是米娅的声音（对应图1（米娅）的音频参考）\n图1（米娅·图片） 看向远方，音频1 低声说话',
     )
     expect(result.unresolved).toEqual([])
   })
@@ -381,9 +388,9 @@ describe('Seedance @mention compilation (production regressions)', () => {
     expect(result.prompt).toContain('是资产剪贴板素材-1·图片2')
   })
 
-  it('strips the ·音频 suffix from bound-voice declarations in submission mode', () => {
+  it('strips the ·音频 suffix from bound-voice declarations in submission mode and links matching image', () => {
     const submitted = compileSeedancePromptForSubmission('@苏晚卿看向@陆府小院。', assets, ['苏晚卿·音频'])
-    expect(submitted).toContain('音频1是角色苏晚卿的声音')
+    expect(submitted).toContain('音频1是角色苏晚卿的声音（对应图1（苏晚卿）的音频参考）')
     expect(submitted).not.toContain('苏晚卿·音频的声音')
   })
 
@@ -425,5 +432,159 @@ describe('Seedance @mention compilation (production regressions)', () => {
     )
     expect(result.prompt).toContain('说"荒漠沙地很不错')
     expect(result.prompt).toContain('图2（荒漠沙地）的全景镜头')
+  })
+
+  it('never rewrites bare names or @mentions inside workflow curly-brace {dialogue} or 『dialogue』', () => {
+    const refs = [
+      reference('image', 1, ['曼妮'], [], 'character'),
+      reference('image', 2, ['苏晚'], [], 'character'),
+      reference('image', 3, ['陆总'], [], 'character'),
+    ]
+    const raw = '【主体】@曼妮 冷笑看向 @苏晚 。【音频】@曼妮 冷声开口：{就你？也配给陆总和 @陆总 上汤？}，又补了一句『陆总不会见你』<罐体轻响>'
+    const result = compileSeedanceMentionPrompt(raw, refs, { mediaReferences: true })
+    const body = result.prompt.split('\n').slice(1).join('\n')
+    expect(body).toContain('【主体】图1（曼妮） 冷笑看向 图2（苏晚） 。')
+    expect(body).toContain('【音频】图1（曼妮） 冷声开口：{就你？也配给陆总和 @陆总 上汤？}，又补了一句『陆总不会见你』')
+    expect(body).not.toContain('图3（陆总）')
+    // All submitted images stay declared in 1..N order by default; requireMentionedOnly omits unmentioned image 3.
+    expect(result.prompt).toContain('图3（@图片3）是角色陆总')
+    const omitted = compileSeedanceMentionPrompt(raw, refs, { mediaReferences: true, requireMentionedOnly: true })
+    expect(omitted.prompt).not.toContain('图3（@图片3）')
+    expect(result.unresolved).toEqual([])
+  })
+
+  it('declares every unmentioned attached image in exact 1..N index order so media indices never desync', () => {
+    const result = compileSeedanceMentionPrompt(
+      '镜头缓慢推进，@小宇 站在门前。',
+      [
+        reference('image', 1, ['风格参考图'], [], 'location'),
+        reference('image', 2, ['小宇'], [], 'character'),
+        reference('image', 3, [], ['神秘道具'], 'prop'),
+      ],
+      { mediaReferences: true },
+    )
+    const [header, body] = result.prompt.split('\n')
+    expect(header).toBe(
+      '图1（@图片1）是场景风格参考图，后文出现 图1（风格参考图） 时必须始终指代该资产，图2（@图片2）是角色小宇，后文出现 图2（小宇） 时必须始终指代该资产，图3（@图片3）是道具神秘道具，后文出现 图3（神秘道具） 时必须始终指代该资产',
+    )
+    expect(body).toBe('镜头缓慢推进，图2（小宇） 站在门前。')
+  })
+
+  it('indexes ·图片 stripped bare names and cleanly binds adjacent @X·图片是X forms', () => {
+    const result = compileSeedanceMentionPrompt(
+      '画面左侧@宋守灯·图片是宋守灯，右侧小央走向@小央·图片旁。',
+      [
+        reference('image', 1, ['小央·图片'], [], 'character'),
+        reference('image', 5, ['宋守灯·图片'], [], 'character'),
+        reference('audio', 1, ['宋守灯·音频'], [], undefined),
+      ],
+      { mediaReferences: true },
+    )
+    const [header, body] = result.prompt.split('\n')
+    expect(header).toContain('图1（@图片1）是角色小央，后文出现 图1（小央） 时必须始终指代该资产')
+    expect(header).toContain('图5（@图片5）是角色宋守灯，后文出现 图5（宋守灯） 时必须始终指代该资产')
+    expect(header).toContain('音频1是宋守灯的声音（对应图5（宋守灯）的音频参考）')
+    expect(body).toBe('画面左侧图5（宋守灯·图片）是图5（宋守灯），右侧图1（小央）走向图1（小央·图片）旁。')
+    expect(result.unresolved).toEqual([])
+  })
+
+  it('scans directly adjacent bound expressions without skipping the second binding', () => {
+    const result = compileSeedanceMentionPrompt(
+      '图1（小央·图片）图2（宋守灯）站在小央和宋守灯面前',
+      [
+        reference('image', 1, ['小央·图片'], [], 'character'),
+        reference('image', 2, ['宋守灯'], [], 'character'),
+      ],
+      { mediaReferences: true },
+    )
+    const body = result.prompt.split('\n').slice(1).join('\n')
+    expect(body).toBe('图1（小央·图片）图2（宋守灯）站在图1（小央）和图2（宋守灯）面前')
+  })
+
+  it('compiles unified video prompts in reference mode and strips declarations/@mentions cleanly in frame modes', () => {
+    const refs = [
+      reference('image', 1, ['苏晚卿'], [], 'character'),
+      reference('audio', 1, ['苏晚卿'], [], undefined),
+    ]
+    const compiled = compileWorkflowVideoPrompt(
+      '@苏晚卿 在庭院说话，联系 test@example.com',
+      refs,
+      { mediaReferences: true },
+    )
+    expect(compiled.prompt).toBe(
+      '图1（@图片1）是角色苏晚卿，后文出现 图1（苏晚卿） 时必须始终指代该资产，音频1是苏晚卿的声音（对应图1（苏晚卿）的音频参考）\n图1（苏晚卿） 在庭院说话，联系 test@example.com',
+    )
+
+    const frameMode = compileWorkflowVideoPrompt(
+      '图1（@图片1）是角色苏晚卿，后文出现 图1（苏晚卿） 时必须始终指代该资产，音频1是苏晚卿的声音（对应图1（苏晚卿）的音频参考）\n图1（苏晚卿） 踢翻 @水桶，联系 test@example.com',
+      refs,
+      { mediaReferences: false },
+    )
+    expect(frameMode.prompt).toBe('苏晚卿 踢翻 水桶，联系 test@example.com')
+  })
+
+  it('keeps Wan 3.0 prompts natural without 图1 declarations, 图N（...） wrappers, or strict @ errors', () => {
+    expect(resolveVideoReferenceSyntax('topenrouter::wan3.0-video')).toBe('wan')
+    expect(resolveVideoReferenceSyntax('topenrouter::wan3.0-video-prime')).toBe('wan')
+    expect(resolveVideoReferenceSyntax('huimengi::wan3.0-video')).toBe('wan')
+    expect(resolveVideoReferenceSyntax('nori::wan3.0')).toBe('wan')
+    expect(resolveVideoReferenceSyntax('nori::wan3.0-prime')).toBe('wan')
+    expect(resolveVideoReferenceSyntax('topenrouter::doubao-seedance-2-5-260628')).toBe('seedance')
+
+    const refs = [
+      reference('image', 1, ['苏晚卿'], [], 'character'),
+      reference('video', 1, ['运镜参考'], [], undefined),
+      reference('audio', 1, ['苏晚卿'], [], undefined),
+    ]
+    const raw = '@苏晚卿 在庭院说话，模仿 @运镜参考，路过 @未知路人，联系 test@example.com'
+
+    const wanWorkflow = compileWorkflowVideoPrompt(
+      raw,
+      refs,
+      { mediaReferences: true, referenceSyntax: 'wan' },
+    )
+    expect(wanWorkflow).toEqual({
+      prompt: '苏晚卿 在庭院说话，模仿 运镜参考，路过 未知路人，联系 test@example.com',
+      unresolved: [],
+    })
+    expect(wanWorkflow.prompt).not.toContain('图1')
+    expect(wanWorkflow.prompt).not.toContain('视频1')
+    expect(wanWorkflow.prompt).not.toContain('音频1')
+
+    const wanDirect = compileSeedanceMentionPrompt(
+      raw,
+      refs,
+      { mediaReferences: true, referenceSyntax: 'wan' },
+    )
+    expect(wanDirect).toEqual({
+      prompt: '苏晚卿 在庭院说话，模仿 运镜参考，路过 未知路人，联系 test@example.com',
+      unresolved: [],
+    })
+
+    const legacyWanBound = compileWorkflowVideoPrompt(
+      '图1是角色苏晚卿（对应后文 图1（苏晚卿）），音频1是苏晚卿的声音（对应图1（苏晚卿）的音频参考）\n图1（苏晚卿） 在庭院说话，@路人 走过，联系 test@example.com',
+      refs,
+      { mediaReferences: true, referenceSyntax: 'wan' },
+    )
+    expect(legacyWanBound).toEqual({
+      prompt: '苏晚卿 在庭院说话，路人 走过，联系 test@example.com',
+      unresolved: [],
+    })
+
+    const legacySeedanceBound = compileSeedanceMentionPrompt(
+      '图1（@图片1）是角色苏晚卿，后文出现 图1（苏晚卿） 时必须始终指代该资产\n图1（苏晚卿） 在庭院说话，联系 test@example.com',
+      refs,
+      { mediaReferences: false, referenceSyntax: 'wan' },
+    )
+    expect(legacySeedanceBound).toEqual({
+      prompt: '苏晚卿 在庭院说话，联系 test@example.com',
+      unresolved: [],
+    })
+
+    const frameMode = compileWorkflowVideoPrompt(raw, refs, { mediaReferences: false, referenceSyntax: 'wan' })
+    expect(frameMode).toEqual({
+      prompt: '苏晚卿 在庭院说话，模仿 运镜参考，路过 未知路人，联系 test@example.com',
+      unresolved: [],
+    })
   })
 })

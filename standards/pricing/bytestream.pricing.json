@@ -1,0 +1,266 @@
+[
+  {
+    "apiType": "video",
+    "provider": "bytestream",
+    "modelId": "doubao-seedance-2-0",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "containsVideoInput": false,
+            "resolution": "1080p"
+          },
+          "amount": 51
+        },
+        {
+          "when": {
+            "containsVideoInput": true,
+            "resolution": "1080p"
+          },
+          "amount": 31
+        },
+        {
+          "when": {
+            "containsVideoInput": false,
+            "resolution": "4k"
+          },
+          "amount": 26
+        },
+        {
+          "when": {
+            "containsVideoInput": true,
+            "resolution": "4k"
+          },
+          "amount": 16
+        },
+        {
+          "when": {
+            "containsVideoInput": false
+          },
+          "amount": 46
+        },
+        {
+          "when": {
+            "containsVideoInput": true
+          },
+          "amount": 28
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bytestream",
+    "modelId": "doubao-seedance-2-0-fast",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 37
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 37
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bytestream",
+    "modelId": "doubao-seedance-2-0-mini",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 23
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 23
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bytestream",
+    "modelId": "doubao-seedance-2-5",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "containsVideoInput": false,
+            "resolution": "1080p"
+          },
+          "amount": 77
+        },
+        {
+          "when": {
+            "containsVideoInput": true,
+            "resolution": "1080p"
+          },
+          "amount": 46
+        },
+        {
+          "when": {
+            "containsVideoInput": false
+          },
+          "amount": 70
+        },
+        {
+          "when": {
+            "containsVideoInput": true
+          },
+          "amount": 42
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bytestream",
+    "modelId": "doubao-seedance-2-5-flash",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "containsVideoInput": false
+          },
+          "amount": 46
+        },
+        {
+          "when": {
+            "containsVideoInput": true
+          },
+          "amount": 28
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bytestream",
+    "modelId": "wan3.0-video",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 1.5
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 3.0
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 6.0
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bytestream",
+    "modelId": "wan3.0-video-prime",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 2.25
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 4.5
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 9.0
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bytestream",
+    "modelId": "Happywan",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 0.8
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 1.45
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 2.6
+        }
+      ]
+    }
+  },
+  {
+    "apiType": "video",
+    "provider": "bytestream",
+    "modelId": "Happywan-prime",
+    "pricing": {
+      "mode": "capability",
+      "tiers": [
+        {
+          "when": {
+            "resolution": "480p"
+          },
+          "amount": 1.2
+        },
+        {
+          "when": {
+            "resolution": "720p"
+          },
+          "amount": 2.175
+        },
+        {
+          "when": {
+            "resolution": "1080p"
+          },
+          "amount": 3.9
+        }
+      ]
+    }
+  }
+]

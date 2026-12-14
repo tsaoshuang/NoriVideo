@@ -105,19 +105,52 @@ async function readPackageJson(): Promise<PackageJson> {
   }
 }
 
+import { sanitizePublicError } from '@/lib/errors/sanitize-public-error'
+import type { AuthSession } from '@/lib/api-auth'
+import { getWorkspaceActor, projectReadScopeWhere } from '@/lib/collaboration/access'
+
 function sinceHours(hours: number) {
   return new Date(Date.now() - hours * 60 * 60 * 1000)
 }
 
-export async function readSystemQueueStatus(params: { userId: string }): Promise<SystemQueueStatus[]> {
+export async function readSystemQueueStatus(params: { userId: string; session?: AuthSession }): Promise<SystemQueueStatus[]> {
   const finishedSince = sinceHours(24)
   const staleHeartbeatBefore = sinceHours(1)
+
+  let projectScopeWhere: Record<string, unknown> = {}
+  if (params.session) {
+    const actor = getWorkspaceActor(params.session)
+    if (!actor.isManagement || actor.storyCanvasRestricted || actor.assetLibraryRestricted) {
+      const visibleProjects = await prisma.project.findMany({
+        where: projectReadScopeWhere(params.session),
+        select: { id: true },
+      })
+      const allowedProjectIds = visibleProjects.map((project) => project.id)
+      if (!actor.assetLibraryRestricted) {
+        allowedProjectIds.push('global-asset-hub', 'asset-hub')
+      }
+      if (allowedProjectIds.length === 0) {
+        return (Object.entries(QUEUE_TASK_TYPES) as Array<[SystemQueueStatus['id'], string[]]>).map(([id, taskTypes]) => ({
+          id,
+          taskTypes,
+          queued: 0,
+          processing: 0,
+          completed24h: 0,
+          failed24h: 0,
+          staleProcessing: 0,
+          latestError: null,
+        }))
+      }
+      projectScopeWhere = { projectId: { in: allowedProjectIds } }
+    }
+  }
 
   return await Promise.all((Object.entries(QUEUE_TASK_TYPES) as Array<[SystemQueueStatus['id'], string[]]>).map(async ([id, taskTypes]) => {
     const [queued, processing, completed24h, failed24h, staleProcessing, latestError] = await Promise.all([
       prisma.task.count({
         where: {
           userId: params.userId,
+          ...projectScopeWhere,
           type: { in: taskTypes },
           status: TASK_STATUS.QUEUED,
         },
@@ -125,6 +158,7 @@ export async function readSystemQueueStatus(params: { userId: string }): Promise
       prisma.task.count({
         where: {
           userId: params.userId,
+          ...projectScopeWhere,
           type: { in: taskTypes },
           status: TASK_STATUS.PROCESSING,
         },
@@ -132,6 +166,7 @@ export async function readSystemQueueStatus(params: { userId: string }): Promise
       prisma.task.count({
         where: {
           userId: params.userId,
+          ...projectScopeWhere,
           type: { in: taskTypes },
           status: TASK_STATUS.COMPLETED,
           finishedAt: { gte: finishedSince },
@@ -140,6 +175,7 @@ export async function readSystemQueueStatus(params: { userId: string }): Promise
       prisma.task.count({
         where: {
           userId: params.userId,
+          ...projectScopeWhere,
           type: { in: taskTypes },
           status: { in: [TASK_STATUS.FAILED, TASK_STATUS.CANCELED] },
           finishedAt: { gte: finishedSince },
@@ -148,6 +184,7 @@ export async function readSystemQueueStatus(params: { userId: string }): Promise
       prisma.task.count({
         where: {
           userId: params.userId,
+          ...projectScopeWhere,
           type: { in: taskTypes },
           status: TASK_STATUS.PROCESSING,
           OR: [
@@ -159,6 +196,7 @@ export async function readSystemQueueStatus(params: { userId: string }): Promise
       prisma.task.findFirst({
         where: {
           userId: params.userId,
+          ...projectScopeWhere,
           type: { in: taskTypes },
           status: { in: [TASK_STATUS.FAILED, TASK_STATUS.CANCELED] },
         },
@@ -186,7 +224,7 @@ export async function readSystemQueueStatus(params: { userId: string }): Promise
             taskId: latestError.id,
             projectId: latestError.projectId,
             type: latestError.type,
-            message: latestError.errorMessage,
+            message: latestError.errorMessage ? sanitizePublicError(latestError.errorMessage) : null,
             updatedAt: latestError.updatedAt.toISOString(),
           }
         : null,
@@ -194,7 +232,7 @@ export async function readSystemQueueStatus(params: { userId: string }): Promise
   }))
 }
 
-export async function readSystemStatusSnapshot(params: { userId: string }): Promise<SystemStatusSnapshot> {
+export async function readSystemStatusSnapshot(params: { userId: string; session?: AuthSession }): Promise<SystemStatusSnapshot> {
   const [pkg, queues] = await Promise.all([
     readPackageJson(),
     readSystemQueueStatus(params),

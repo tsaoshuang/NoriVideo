@@ -5,6 +5,7 @@ import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
 import { ApiError, apiHandler } from '@/lib/api-errors'
 import { attachMediaFieldsToGlobalCharacter } from '@/lib/media/attach'
 import { resolveMediaRefFromLegacyValue } from '@/lib/media/service'
+import { assertOwnedMediaValueForWrite } from '@/lib/media/storage-ownership'
 import { PRIMARY_APPEARANCE_INDEX, isArtStyleValue, isCustomArtStyleValue } from '@/lib/constants'
 import { encodeImageUrls } from '@/lib/contracts/image-urls-contract'
 import { resolveTaskLocale } from '@/lib/task/resolve-locale'
@@ -98,6 +99,23 @@ export const POST = apiHandler(async (request: NextRequest) => {
         })
         if (!folder || folder.userId !== session.user.id) {
             throw new ApiError('INVALID_PARAMS')
+        }
+    }
+
+    if (typeof initialImageUrl === 'string' && initialImageUrl.trim()) {
+        await assertOwnedMediaValueForWrite({
+            rawValue: initialImageUrl,
+            workspaceOwnerId: session.user.id,
+            allowExternalHttps: false,
+        })
+    }
+    if (uploadDirect && allReferenceImages.length > 0) {
+        for (const img of allReferenceImages) {
+            await assertOwnedMediaValueForWrite({
+                rawValue: img,
+                workspaceOwnerId: session.user.id,
+                allowExternalHttps: false,
+            })
         }
     }
 

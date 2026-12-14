@@ -33,8 +33,8 @@ export function useCanvasHistory(limit = 80) {
     setVersion((value) => value + 1)
   }, [stack])
 
-  void version
   return {
+    version,
     canUndo: stack.canUndo(),
     canRedo: stack.canRedo(),
     depth: stack.getDepth(),

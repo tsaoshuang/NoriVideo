@@ -296,7 +296,7 @@ describe('api contract - task infra routes (behavior)', () => {
     const payload = await res.json() as { success: boolean; dismissed: number }
     expect(payload.success).toBe(true)
     expect(payload.dismissed).toBe(1)
-    expect(dismissFailedTasksMock).toHaveBeenCalledWith(['task-1', 'task-2'], 'user-1')
+    expect(dismissFailedTasksMock).toHaveBeenCalledWith(['task-1', 'task-2'], 'user-1', new Set())
   })
 
   it('POST /api/task-target-states: validates payload and returns queried states', async () => {
@@ -597,7 +597,7 @@ describe('api contract - task infra routes (behavior)', () => {
 
     expect(res.status).toBe(200)
     expect(res.headers.get('content-type')).toContain('text/event-stream')
-    expect(listEventsAfterMock).toHaveBeenCalledWith('project-1', 3, 5000)
+    expect(listEventsAfterMock).toHaveBeenCalledWith('project-1', 3, 5000, undefined)
     expect(addChannelListenerMock).toHaveBeenCalledWith('project:project-1', expect.any(Function))
 
     const reader = res.body?.getReader()

@@ -63,8 +63,15 @@ export async function handleLocationImageTask(job: Job<TaskJobData>) {
   const userId = job.data.userId
   const db = prisma as unknown as LocationImageTaskDb
   const models = await getProjectModels(projectId, userId)
-  const modelId = models.locationModel
+  // BILL-057: Pin imageModel & resolution from billed payload
+  const modelId = pickFirstString(payload.imageModel, models.locationModel)
   if (!modelId) throw new Error('Location model not configured')
+  const genOpts = (payload.generationOptions && typeof payload.generationOptions === 'object' && !Array.isArray(payload.generationOptions))
+    ? payload.generationOptions as Record<string, unknown>
+    : {}
+  const pinnedResolution = typeof genOpts.resolution === 'string' && genOpts.resolution.trim()
+    ? genOpts.resolution.trim()
+    : (typeof payload.resolution === 'string' && payload.resolution.trim() ? payload.resolution.trim() : undefined)
   const requestedCount = resolveRequestedLocationCount(payload)
 
   const payloadArtStyle = resolvePayloadArtStyle(payload)
@@ -172,7 +179,9 @@ export async function handleLocationImageTask(job: Job<TaskJobData>) {
       keyPrefix: 'location',
       options: {
         aspectRatio,
+        ...(pinnedResolution ? { resolution: pinnedResolution } : {}),
       },
+      allowTaskExternalIdResume: locationImages.length === 1,
       materialTitle: `${locationNameMap[item.locationId] || (assetType === 'prop' ? '物品' : '环境')}${locationImages.length > 1 ? ` · ${item.imageIndex + 1}` : ''}`,
       materialSource: 'creative',
       materialMetadata: { originType: assetType, originId: item.id, imageIndex: item.imageIndex },
@@ -196,6 +205,7 @@ export async function handleLocationImageTask(job: Job<TaskJobData>) {
 
   return {
     updated: locationImages.length,
+    actualQuantity: generatedImages.length,
     locationIds,
     images: generatedImages,
     imageUrl: generatedImages.length === 1 ? generatedImages[0].imageUrl : null,

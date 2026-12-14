@@ -1,13 +1,56 @@
 import type { CanvasAgentModelCatalog, CanvasAgentModelSettings } from '@/lib/canvas-agent/model-catalog'
+import type {
+  CatalogModelType,
+  CustomerRouteOverrideEntry,
+  OpenLuxGroupBindingKey,
+  OpenLuxGroupStrategy,
+  PlatformModelRouteEntry,
+  RouteFixedRetailPrice,
+  RoutePricingMode,
+} from '@/lib/service-config'
+import type {
+  RoutePricingHealth,
+  RuntimeModelCapabilityAndPriceSummary,
+} from '@/lib/platform-services/route-pricing-summary'
+
+export type {
+  CatalogModelType,
+  CustomerRouteOverrideEntry,
+  OpenLuxGroupBindingKey,
+  OpenLuxGroupStrategy,
+  PlatformModelRouteEntry,
+  RouteFixedRetailPrice,
+  RoutePricingHealth,
+  RoutePricingMode,
+  RuntimeModelCapabilityAndPriceSummary,
+}
+
+export interface OpenLuxPricingSnapshotView {
+  version: 1
+  sourceBaseUrl: string
+  usdExchangeRate: number
+  strategy: OpenLuxGroupStrategy
+  syncedAt: string
+  lastSyncAttemptAt: string
+  lastSyncError: string | null
+  groupRatios: Record<string, number>
+  summary: {
+    totalTracked: number
+    availableCount: number
+    delistedCount: number
+    warningCount: number
+    changedCount: number
+  }
+}
 
 export type ModelType = 'llm' | 'image' | 'video' | 'audio' | 'lipsync'
 
 export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   openlux: 'OpenLux',
   kuaizi: 'Kuaizi',
-  huimengi: '绘梦工坊',
-  ailink: 'AILink',
   topenrouter: 'TopenRouter',
+  bytestream: 'ByteStream',
+  ark: '火山方舟 Ark',
 }
 export type DefaultField = 'analysisModel' | 'characterModel' | 'locationModel' | 'storyboardModel' | 'editModel' | 'videoModel' | 'audioModel' | 'lipSyncModel'
 
@@ -36,6 +79,9 @@ export interface ProviderDraft {
   baseUrl?: string
   assetGroupId?: string
   seedance25IntlKzep?: string
+  officialDiscountRate?: number
+  openluxGroupStrategy?: OpenLuxGroupStrategy
+  openluxGroupBindings?: Partial<Record<OpenLuxGroupBindingKey, string>>
   hasApiKey: boolean
   groupApiKeyStatus?: Record<string, boolean>
 }
@@ -56,6 +102,8 @@ export interface ServiceConfig {
   models: ModelDraft[]
   defaultModels: Partial<Record<DefaultField, string>>
   businessModels: BusinessModelDraft[]
+  catalogRoutes?: PlatformModelRouteEntry[]
+  customerRouteOverrides?: Record<string, Record<string, CustomerRouteOverrideEntry>>
   modelRouting: Record<string, string>
   modelEnabled?: Record<string, boolean>
   customerVisibleModels?: Record<string, boolean>
@@ -68,11 +116,14 @@ export interface ServiceConfig {
     type: 'tos'
     endpoint: string
     publicEndpoint: string
+    cdnDomain: string
+    cdnAuthType: 'none' | 'volc-type-a'
     region: string
     bucket: string
     forcePathStyle: boolean
     hasAccessKey: boolean
     hasSecretKey: boolean
+    hasCdnAuthKey: boolean
   }
 
 }
@@ -147,6 +198,8 @@ export interface ServicesPayload {
   health: HealthRow[]
   usage: UsageOverview
   modelViewUsers?: ModelViewUser[]
+  runtimeModelSummaries?: Record<string, RuntimeModelCapabilityAndPriceSummary>
+  openluxPricingSnapshot?: OpenLuxPricingSnapshotView | null
 }
 
 export interface ModelDiscoveryPayload {
@@ -201,4 +254,100 @@ export function formatDate(value: string | null) {
 
 export function errorText(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback
+}
+
+export function fmtCnyAdmin(v: number): string {
+  if (!Number.isFinite(v)) return '--'
+  if (v >= 10) return `¥${v.toFixed(2).replace(/\.?0+$/, '')}`
+  if (v >= 0.1) return `¥${v.toFixed(2)}`
+  return `¥${v.toFixed(3).replace(/0+$/, '')}`
+}
+
+export function computeRouteRetailPreview(
+  summary: RuntimeModelCapabilityAndPriceSummary | undefined,
+  route: Pick<PlatformModelRouteEntry, 'type' | 'retailMultiplier' | 'pricingMode' | 'fixedRetailPrice'>,
+): {
+  retailCnyText: string
+  retailPointsText: string
+  health: RoutePricingHealth
+  healthLabel: string
+  antiInversion: boolean
+} {
+  if (!summary) {
+    return { retailCnyText: '未选通道', retailPointsText: '--', health: 'danger', healthLabel: '未配置通道', antiInversion: false }
+  }
+  if (summary.delisted) {
+    return { retailCnyText: '上游已下架', retailPointsText: '--', health: 'danger', healthLabel: '上游下架', antiInversion: false }
+  }
+  if (summary.sampleUpstreamCny === null) {
+    return { retailCnyText: '未定价', retailPointsText: '--', health: 'danger', healthLabel: '未定价', antiInversion: false }
+  }
+
+  const upstream = summary.sampleUpstreamCny
+  const mode: RoutePricingMode = route.pricingMode === 'fixed' ? 'fixed' : 'multiplier'
+  const mult = typeof route.retailMultiplier === 'number' && Number.isFinite(route.retailMultiplier) && route.retailMultiplier >= 1
+    ? route.retailMultiplier
+    : 1
+
+  const classify = (retail: number, baseUp: number, isParity: boolean, clamped: boolean): { health: RoutePricingHealth; healthLabel: string } => {
+    if (clamped || retail + 1e-9 < baseUp) return { health: 'danger', healthLabel: '倒挂保护中' }
+    if (isParity || Math.abs(retail - baseUp) <= 1e-9) return { health: 'parity', healthLabel: '1.0x 平价' }
+    if (retail * 0.7 + 1e-9 >= baseUp * 1.25) return { health: 'healthy', healthLabel: '健康' }
+    return { health: 'thin', healthLabel: '偏薄预警' }
+  }
+
+  if (mode === 'fixed' && route.fixedRetailPrice) {
+    if (summary.type === 'llm') {
+      const upIn = summary.sampleInputCny ?? 0
+      const upOut = summary.sampleOutputCny ?? 0
+      const fixedIn = route.fixedRetailPrice.inputPerMillionCny ?? upIn
+      const fixedOut = route.fixedRetailPrice.outputPerMillionCny ?? upOut
+      const antiInversion = fixedIn + 1e-9 < upIn || fixedOut + 1e-9 < upOut
+      const effIn = Math.max(fixedIn, upIn)
+      const effOut = Math.max(fixedOut, upOut)
+      const { health, healthLabel } = classify(effOut, upOut, false, antiInversion)
+      return {
+        retailCnyText: `入 ${fmtCnyAdmin(effIn)} / 出 ${fmtCnyAdmin(effOut)}`,
+        retailPointsText: `${Math.round(effIn * 100)}/${Math.round(effOut * 100)} 分/M`,
+        health,
+        healthLabel,
+        antiInversion,
+      }
+    }
+    const fixedFlat = route.fixedRetailPrice.flatCny ?? upstream
+    const antiInversion = fixedFlat + 1e-9 < upstream
+    const eff = Math.max(fixedFlat, upstream)
+    const { health, healthLabel } = classify(eff, upstream, false, antiInversion)
+    return {
+      retailCnyText: `${fmtCnyAdmin(eff)}/${summary.sampleUnit}`,
+      retailPointsText: `${Math.round(eff * 100)} 积分/${summary.sampleUnit}`,
+      health,
+      healthLabel,
+      antiInversion,
+    }
+  }
+
+  const isParity = Math.abs(mult - 1) < 1e-6
+  if (summary.type === 'llm' && typeof summary.sampleInputCny === 'number' && typeof summary.sampleOutputCny === 'number') {
+    const effIn = Math.round(summary.sampleInputCny * mult * 10_000) / 10_000
+    const effOut = Math.round(summary.sampleOutputCny * mult * 10_000) / 10_000
+    const { health, healthLabel } = classify(effOut, summary.sampleOutputCny, isParity, false)
+    return {
+      retailCnyText: `入 ${fmtCnyAdmin(effIn)} / 出 ${fmtCnyAdmin(effOut)}`,
+      retailPointsText: `${Math.round(effIn * 100)}/${Math.round(effOut * 100)} 分/M`,
+      health,
+      healthLabel,
+      antiInversion: false,
+    }
+  }
+
+  const retail = Math.round(upstream * mult * 10_000) / 10_000
+  const { health, healthLabel } = classify(retail, upstream, isParity, false)
+  return {
+    retailCnyText: `${fmtCnyAdmin(retail)}/${summary.sampleUnit}`,
+    retailPointsText: `${Math.round(retail * 100)} 积分/${summary.sampleUnit}`,
+    health,
+    healthLabel,
+    antiInversion: false,
+  }
 }

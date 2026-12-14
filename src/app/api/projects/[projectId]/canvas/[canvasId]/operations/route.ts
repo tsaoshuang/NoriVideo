@@ -3,8 +3,10 @@ import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError, getRequestId } from '@/lib/api-errors'
 import { isErrorResponse, requireProjectAuthLight, type AuthSession } from '@/lib/api-auth'
 import { requireCanvasInProject } from '@/lib/canvas/access'
-import { getWorkspaceActor, projectReadScopeWhere, workspaceUserWhere } from '@/lib/collaboration/access'
-import { canActorAccessMaterial, PERSONAL_MATERIAL_PROJECT_ID } from '@/lib/frameos/material-ownership'
+import { getWorkspaceActor, workspaceUserWhere } from '@/lib/collaboration/access'
+import { canvasMaterialWhere } from '@/lib/frameos/canvas-material-scope'
+import { resolveCanvasAssetProjectIds } from '@/lib/frameos/project-asset-scope'
+import { canActorAccessMaterial } from '@/lib/frameos/material-ownership'
 import { resolveStorageKeyFromMediaValue } from '@/lib/media/service'
 import { cropCanvasImage, splitCanvasImage, type CanvasImageTile } from '@/lib/canvas/image-operations'
 import { materializeCanvasSyncImageOperation } from '@/lib/canvas/sync-operation-output-nodes'
@@ -23,7 +25,9 @@ import {
   type CanvasOperationTaskPayload,
 } from '@/lib/canvas/operation-task'
 import { registerFrameosMaterial } from '@/lib/frameos/material-service'
+import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
 import { prisma } from '@/lib/prisma'
+import { resolveModelKeyForViewer, viewerContextFromSession } from '@/lib/platform-services/model-selection'
 import { extractStorageKey, generateUniqueKey, getObjectBuffer, uploadObject } from '@/lib/storage'
 import { resolveRequiredTaskLocale } from '@/lib/task/resolve-locale'
 import { submitTask } from '@/lib/task/submitter'
@@ -85,41 +89,41 @@ export const GET = apiHandler(async (
 
 async function sourceMediaBuffer({
   session,
-  projectId,
+  projectId, canvasId,
   nodeData,
   type,
 }: {
   session: AuthSession
   projectId: string
+  canvasId: string
   nodeData: Record<string, unknown>
   type: 'image' | 'video'
 }) {
   const actor = getWorkspaceActor(session)
+  const [workspaceUsers, project] = await Promise.all([
+    typeof prisma.user?.findMany === 'function'
+      ? prisma.user.findMany({
+          where: workspaceUserWhere(actor.workspaceOwnerId),
+          select: { id: true },
+        })
+      : Promise.resolve([]),
+    prisma.project.findUniqueOrThrow({where:{id:projectId}, select:{id:true,workId:true}}),
+  ])
+  const workspaceUserIds = Array.from(new Set([actor.workspaceOwnerId, ...workspaceUsers.map((user) => user.id)]))
+  const readableProjectIds = await resolveCanvasAssetProjectIds(session,project)
+  const scopeWhere = {
+    ...canvasMaterialWhere(workspaceUserIds,actor.actorId,readableProjectIds,canvasId,'all',[text(nodeData.materialId)]),
+    type,
+    status: 'ready',
+    deletedAt: null,
+  }
+
   const materialId = text(nodeData.materialId)
   if (materialId) {
-    const [workspaceUsers, readableProjects] = await Promise.all([
-      prisma.user.findMany({
-        where: workspaceUserWhere(actor.workspaceOwnerId),
-        select: { id: true },
-      }),
-      prisma.project.findMany({
-        where: projectReadScopeWhere(session),
-        select: { id: true },
-      }),
-    ])
-    const workspaceUserIds = Array.from(new Set([actor.workspaceOwnerId, ...workspaceUsers.map((user) => user.id)]))
-    const readableProjectIds = Array.from(new Set([projectId, 'global', 'global-asset-hub', ...readableProjects.map((project) => project.id)]))
     const material = await prisma.frameosMaterial.findFirst({
       where: {
         id: materialId,
-        userId: { in: workspaceUserIds },
-        type,
-        status: 'ready',
-        deletedAt: null,
-        OR: [
-          { projectId: { in: readableProjectIds }, personalOwnerId: null },
-          { projectId: { in: [PERSONAL_MATERIAL_PROJECT_ID, ...readableProjectIds] }, personalOwnerId: actor.actorId },
-        ],
+        ...scopeWhere,
       },
       select: { storageKey: true, resultUrl: true, projectId: true, personalOwnerId: true },
     })
@@ -129,11 +133,24 @@ async function sourceMediaBuffer({
         || extractStorageKey(material.resultUrl)
       if (key) return await getObjectBuffer(key)
     }
+    throw new ApiError('INVALID_PARAMS', { message: `源${type === 'image' ? '图片' : '视频'}无权访问或已删除，无法执行处理。` })
   }
 
+  // Only allow fallback by storageKey if it resolves to an actor-accessible FrameosMaterial in scope
   const candidate = text(nodeData.contentUrl) || text(type === 'image' ? nodeData.imageUrl : nodeData.videoUrl)
-  const key = (await resolveStorageKeyFromMediaValue(candidate)) || extractStorageKey(candidate)
-  if (key) return await getObjectBuffer(key)
+  const candidateKey = candidate ? ((await resolveStorageKeyFromMediaValue(candidate)) || extractStorageKey(candidate)) : null
+  if (candidateKey) {
+    const ownedMaterial = await prisma.frameosMaterial.findFirst({
+      where: {
+        storageKey: candidateKey,
+        ...scopeWhere,
+      },
+      select: { storageKey: true, projectId: true, personalOwnerId: true },
+    })
+    if (ownedMaterial?.storageKey && canActorAccessMaterial(session, ownedMaterial)) {
+      return await getObjectBuffer(ownedMaterial.storageKey)
+    }
+  }
   throw new ApiError('INVALID_PARAMS', { message: `源${type === 'image' ? '图片' : '视频'}尚未保存到素材库，无法执行处理。` })
 }
 
@@ -230,6 +247,26 @@ export const POST = apiHandler(async (
       })
     }
 
+    let resolvedModelKey = parsed.modelKey
+    if (
+      operation === 'video_edit'
+      || (resolvedModelKey && !resolvedModelKey.startsWith('local-') && !resolvedModelKey.startsWith('local::'))
+    ) {
+      const modelCheck = resolveModelKeyForViewer(
+        getPlatformServiceConfigResponse(),
+        resolvedModelKey,
+        'video',
+        viewerContextFromSession(authResult.session),
+      )
+      if (!modelCheck.allowed || !modelCheck.modelKey) {
+        throw new ApiError('FORBIDDEN', {
+          code: 'MODEL_UNAVAILABLE',
+          message: '当前账号无权使用该视频编辑模型或模型已下线。',
+        })
+      }
+      resolvedModelKey = modelCheck.modelKey
+    }
+
     const payload: CanvasOperationTaskPayload = {
       canvasId,
       sourceNodeId,
@@ -237,7 +274,7 @@ export const POST = apiHandler(async (
       sourceTitle: sourceDescriptor.sourceTitle,
       operation,
       engineKey: parsed.engineKey,
-      modelKey: parsed.modelKey,
+      modelKey: resolvedModelKey,
       parameters: parsed.parameters,
       actorId: actor.actorId,
       retryOf: null,
@@ -280,7 +317,7 @@ export const POST = apiHandler(async (
   })
   const nodeData = record(sourceNode?.data)
   if (!sourceNode || !nodeData) throw new ApiError('NOT_FOUND')
-  const source = await sourceMediaBuffer({ session: authResult.session, projectId, nodeData, type: sourceType })
+  const source = await sourceMediaBuffer({ session: authResult.session, projectId, canvasId, nodeData, type: sourceType })
 
   let tiles: CanvasImageTile[]
   if (operation === 'grid_split') {

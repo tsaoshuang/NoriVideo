@@ -9,6 +9,7 @@ import {
   canvasPlaylistFingerprint,
   normalizeCanvasPlaylistItems,
   readCanvasPlaylistRenderRecord,
+  resolveCanvasPlaylistItems,
   resolveCanvasPlaylistTimeline,
 } from '@/lib/canvas/playlist'
 import {
@@ -130,16 +131,22 @@ export const POST = apiHandler(async (
 
   const nodeData = (node.data || {}) as CanvasNodeData
   const playlistItems = normalizeCanvasPlaylistItems(nodeData.playlistItems)
-  const fingerprint = canvasPlaylistFingerprint(playlistItems)
-  const render = await resolveCurrentRender(projectId, nodeId, fingerprint, nodeData.playlistRender)
-  if (!render) {
-    throw new ApiError('CONFLICT', { message: '当前播放列表尚未渲染成片，或剪辑已在渲染后发生变化。请先重新渲染成片。' })
-  }
   const sourceNodeIds = Array.from(new Set(playlistItems.map((item) => item.sourceNodeId).filter((value): value is string => Boolean(value))))
   const sourceNodes = sourceNodeIds.length ? await prisma.canvasNode.findMany({
     where: { canvasId, id: { in: sourceNodeIds } },
     select: { id: true, type: true, data: true },
   }) : []
+  const mappedSourceNodes = sourceNodes.map((source) => ({
+    id: source.id,
+    type: source.type,
+    data: (source.data || {}) as CanvasNodeData,
+  }))
+  const resolvedItems = resolveCanvasPlaylistItems(playlistItems, mappedSourceNodes)
+  const fingerprint = canvasPlaylistFingerprint(resolvedItems)
+  const render = await resolveCurrentRender(projectId, nodeId, fingerprint, nodeData.playlistRender)
+  if (!render) {
+    throw new ApiError('CONFLICT', { message: '当前播放列表尚未渲染成片，或剪辑已在渲染后发生变化。请先重新渲染成片。' })
+  }
 
   let submission: ReturnType<typeof resolveCanvasPlaylistTimeline>
   try {
@@ -149,11 +156,7 @@ export const POST = apiHandler(async (
       nodeId,
       title: nodeData.title || '播放列表',
       items: playlistItems,
-      sourceNodes: sourceNodes.map((source) => ({
-        id: source.id,
-        type: source.type,
-        data: (source.data || {}) as CanvasNodeData,
-      })),
+      sourceNodes: mappedSourceNodes,
       requireReady: true,
       episodeOutputUrl: render.outputUrl,
       renderFingerprint: render.fingerprint,

@@ -3,6 +3,7 @@ import { prisma } from '@/lib/prisma'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError, getRequestId } from '@/lib/api-errors'
 import { submitTask } from '@/lib/task/submitter'
+import { assertWorkspaceBatchSizeAllowed } from '@/lib/payments/entitlements'
 import { resolveRequiredTaskLocale } from '@/lib/task/resolve-locale'
 import { TASK_TYPE } from '@/lib/task/types'
 import { buildDefaultTaskBillingInfo } from '@/lib/billing'
@@ -17,6 +18,7 @@ import { resolveBuiltinPricing } from '@/lib/model-pricing/lookup'
 import { resolveProjectModelCapabilityGenerationOptions } from '@/lib/config-service'
 import { withRecommendedVideoDurationOptions } from '@/lib/video/recommended-duration'
 import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
+import { isBopbopModelKey } from '@/lib/canvas/generator-options'
 import { getPlatformServiceConfigResponse } from '@/lib/platform-services/config'
 import { resolveModelKeyForViewer, viewerContextFromSession } from '@/lib/platform-services/model-selection'
 
@@ -44,9 +46,11 @@ function resolveVideoGenerationMode(payload: unknown): 'normal' | 'firstlastfram
 function isSeedance2Model(modelKey: string): boolean {
   const parsed = parseModelKeyStrict(resolveRuntimeModelKey(modelKey) || modelKey)
   if (!parsed) return false
-  return (parsed.provider === 'kuaizi' || parsed.provider === 'topenrouter')
+  return (parsed.provider === 'kuaizi' || parsed.provider === 'topenrouter' || parsed.provider === 'bytestream')
     && (
       parsed.modelId.startsWith('doubao-seedance-2-0')
+      || parsed.modelId === 'doubao-seedance-2-5'
+      || parsed.modelId === 'doubao-seedance-2-5-flash'
       || parsed.modelId === 'doubao-seedance-2-5-260628'
       || parsed.modelId === 'doubao-seedance-2-5-260628-intl'
       || parsed.modelId === 'doubao-seedance-2-5-260628-exp'
@@ -79,16 +83,28 @@ function withPanelRecommendedDurationPayload(
     shotType?: string | null
     cameraMove?: string | null
   },
+  runtimeModelKey?: string,
 ): Record<string, unknown> {
   const modelKey = resolveVideoModelKeyFromPayload(payload)
   if (!modelKey) return payload
+  const capabilityModelKey = runtimeModelKey || modelKey
+  const capabilities = resolveBuiltinCapabilitiesByModelKey('video', capabilityModelKey)
+  const recommended = withRecommendedVideoDurationOptions(
+    panel,
+    toVideoRuntimeSelections(payload.generationOptions),
+    capabilities?.video?.durationOptions ?? readDurationOptionsForVideoModel(modelKey),
+  )
+  const isBopbop = isBopbopModelKey(capabilityModelKey) || isBopbopModelKey(modelKey)
+  const supportsGenerateAudio = !isBopbop && capabilities?.video?.supportGenerateAudio === true
+  if (supportsGenerateAudio && recommended.generateAudio === undefined) {
+    recommended.generateAudio = true
+  }
+  if (isBopbop) {
+    delete recommended.generateAudio
+  }
   return {
     ...payload,
-    generationOptions: withRecommendedVideoDurationOptions(
-      panel,
-      toVideoRuntimeSelections(payload.generationOptions),
-      readDurationOptionsForVideoModel(modelKey),
-    ),
+    generationOptions: recommended,
   }
 }
 
@@ -234,12 +250,14 @@ export const POST = apiHandler(async (
     throw new ApiError('FORBIDDEN', { message: videoAccess.reason })
   }
   body.videoModel = videoAccess.modelKey
+  let effectiveRuntimeVideoModelKey = videoAccess.runtimeModelKey || videoAccess.modelKey
   if (isRecord(body?.firstLastFrame) && typeof body.firstLastFrame.flModel === 'string' && body.firstLastFrame.flModel.trim()) {
     const flAccess = resolveModelKeyForViewer(platformConfig, body.firstLastFrame.flModel, 'video', viewer)
     if (!flAccess.allowed) {
       throw new ApiError('FORBIDDEN', { message: flAccess.reason })
     }
     body.firstLastFrame.flModel = flAccess.modelKey
+    effectiveRuntimeVideoModelKey = flAccess.runtimeModelKey || flAccess.modelKey
   }
   const locale = resolveRequiredTaskLocale(request, body)
   const isBatch = body?.all === true
@@ -300,26 +318,29 @@ export const POST = apiHandler(async (
       return NextResponse.json({ tasks: [], total: 0 })
     }
 
-    const results = await Promise.all(
-      panels.map(async (panel) => {
-        const panelPayload = withPanelRecommendedDurationPayload(body, panel)
-        return submitTask({
-          userId: session.user.id,
-          locale,
-          requestId: getRequestId(request),
-          projectId,
-          episodeId: panel.storyboard.episodeId,
-          type: TASK_TYPE.VIDEO_PANEL,
-          targetType: 'NovelPromotionPanel',
-          targetId: panel.id,
-          payload: withTaskUiPayload(panelPayload, {
-            hasOutputAtStart: await hasPanelVideoOutput(panel.id),
-          }),
-          dedupeKey: `video_panel:${panel.id}`,
-          billingInfo: buildVideoPanelBillingInfoOrThrow(panelPayload),
-        })
-      }),
-    )
+    // BILL-039: Enforce membership batch-size quota and submit serially so concurrency counting cannot race
+    await assertWorkspaceBatchSizeAllowed(session.user.id, panels.length)
+
+    const results = []
+    for (const panel of panels) {
+      const panelPayload = withPanelRecommendedDurationPayload(body, panel, effectiveRuntimeVideoModelKey)
+      const submitted = await submitTask({
+        userId: session.user.id,
+        locale,
+        requestId: getRequestId(request),
+        projectId,
+        episodeId: panel.storyboard.episodeId,
+        type: TASK_TYPE.VIDEO_PANEL,
+        targetType: 'NovelPromotionPanel',
+        targetId: panel.id,
+        payload: withTaskUiPayload(panelPayload, {
+          hasOutputAtStart: await hasPanelVideoOutput(panel.id),
+        }),
+        dedupeKey: `video_panel:${panel.id}`,
+        billingInfo: buildVideoPanelBillingInfoOrThrow(panelPayload),
+      })
+      results.push(submitted)
+    }
 
     return NextResponse.json({ tasks: results, total: panels.length })
   }
@@ -363,7 +384,7 @@ export const POST = apiHandler(async (
     throw new ApiError('NOT_FOUND')
   }
 
-  const panelPayload = withPanelRecommendedDurationPayload(body, panel)
+  const panelPayload = withPanelRecommendedDurationPayload(body, panel, effectiveRuntimeVideoModelKey)
   const result = await submitTask({
     userId: session.user.id,
     locale,

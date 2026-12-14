@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getProjectCostDetails } from '@/lib/billing'
+import { isInternalBillingViewer } from '@/lib/billing/internal-viewer'
 import { BILLING_CURRENCY } from '@/lib/billing/currency'
 import { prisma } from '@/lib/prisma'
 import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
@@ -32,7 +33,9 @@ export const GET = apiHandler(async (
   }
 
   // 获取费用详情
-  const costDetails = await getProjectCostDetails(project.id)
+  const costDetails = await getProjectCostDetails(project.id, {
+    isInternalViewer: isInternalBillingViewer(session),
+  })
 
   return NextResponse.json({
     projectId: project.id,

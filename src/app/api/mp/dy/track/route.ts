@@ -5,19 +5,27 @@ import { DY_TRACK_LIMIT, dyAppIdOf, optionalDyUser, withDyTokenHeader } from '@/
 import { ingestDyEvents } from '@/lib/mp/dy/events'
 import { MpApiError } from '@/lib/mp/errors'
 import { trackAnonId } from '@/lib/mp/track'
-import { checkRateLimit } from '@/lib/rate-limit'
+import { checkRateLimit, getClientIp } from '@/lib/rate-limit'
 
 export const runtime = 'nodejs'
 
+const DY_TRACK_MAX_BYTES = 32 * 1024
+
 export const POST = apiHandler(async (request: NextRequest) => {
+  const ipRate = await checkRateLimit('mp:rl:dytrack:ip', getClientIp(request), DY_TRACK_LIMIT)
+  if (ipRate.limited) throw new MpApiError('MP_RATE_LIMITED', { retryAfterSeconds: ipRate.retryAfterSeconds })
   const appId = dyAppIdOf(request)
   await getDyApp(appId)
   const auth = await optionalDyUser(request)
   // 跨 app 的 token 不算登录，事件按匿名记录。
   const userId = auth && auth.user.appId === appId ? auth.user.id : null
+  const rawText = await request.text()
+  if (Buffer.byteLength(rawText, 'utf8') > DY_TRACK_MAX_BYTES) {
+    throw new MpApiError('MP_PAYLOAD_TOO_LARGE')
+  }
   let body: unknown
   try {
-    body = await request.json()
+    body = JSON.parse(rawText)
   } catch {
     throw new MpApiError('MP_VALIDATION', { message: '请求格式无效' })
   }

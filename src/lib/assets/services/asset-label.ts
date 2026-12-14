@@ -2,6 +2,7 @@ import { prisma } from '@/lib/prisma'
 import { ApiError } from '@/lib/api-errors'
 import { decodeImageUrlsFromDb, encodeImageUrls } from '@/lib/contracts/image-urls-contract'
 import { updateImageLabel } from '@/lib/image-label'
+import { resolveMediaRefFromLegacyValue } from '@/lib/media/service'
 import type { AssetKind, AssetScope } from '@/lib/assets/contracts'
 
 type UpdateAssetRenderLabelInput = {
@@ -9,6 +10,7 @@ type UpdateAssetRenderLabelInput = {
   kind: Extract<AssetKind, 'character' | 'location' | 'prop'>
   assetId: string
   projectId?: string
+  userId?: string
   newName: string
 }
 
@@ -30,6 +32,9 @@ export async function updateAssetRenderLabel(input: UpdateAssetRenderLabelInput)
       message: 'Global asset images no longer support label updates',
     })
   }
+  if (input.scope !== 'project') {
+    throw new ApiError('INVALID_PARAMS', { message: 'Invalid asset scope' })
+  }
   return updateProjectAssetRenderLabel(input)
 }
 
@@ -37,13 +42,14 @@ async function updateProjectAssetRenderLabel(input: UpdateAssetRenderLabelInput)
   if (!input.projectId) {
     throw new Error('projectId is required for project assets')
   }
+  const projectScopeFilter = input.userId
+    ? { projectId: input.projectId, project: { userId: input.userId } }
+    : { projectId: input.projectId }
   if (input.kind === 'character') {
     const character = await prisma.novelPromotionCharacter.findFirst({
       where: {
         id: input.assetId,
-        novelPromotionProject: {
-          projectId: input.projectId,
-        },
+        novelPromotionProject: projectScopeFilter,
       },
       include: { appearances: true },
     })
@@ -54,6 +60,7 @@ async function updateProjectAssetRenderLabel(input: UpdateAssetRenderLabelInput)
     await Promise.all(character.appearances.map(async (appearance: {
       id: string
       imageUrls: string | null
+      selectedIndex: number | null
       changeReason: string
     }) => {
       const imageUrls = decodeImageUrlsFromDb(appearance.imageUrls, 'characterAppearance.imageUrls')
@@ -69,12 +76,19 @@ async function updateProjectAssetRenderLabel(input: UpdateAssetRenderLabelInput)
           keyPrefix: 'project-asset-label-rename',
         },
       )))
-      const firstImageUrl = nextImageUrls[0] ?? null
+      const selectedIdx = typeof appearance.selectedIndex === 'number'
+        && appearance.selectedIndex >= 0
+        && appearance.selectedIndex < nextImageUrls.length
+        ? appearance.selectedIndex
+        : 0
+      const activeImageUrl = nextImageUrls[selectedIdx] ?? nextImageUrls[0] ?? null
+      const activeMedia = activeImageUrl ? await resolveMediaRefFromLegacyValue(activeImageUrl) : null
       await prisma.characterAppearance.update({
         where: { id: appearance.id },
         data: {
           imageUrls: encodeImageUrls(nextImageUrls),
-          imageUrl: firstImageUrl,
+          imageUrl: activeImageUrl,
+          imageMediaId: activeMedia?.id ?? null,
         },
       })
     }))
@@ -84,9 +98,7 @@ async function updateProjectAssetRenderLabel(input: UpdateAssetRenderLabelInput)
   const location = await prisma.novelPromotionLocation.findFirst({
     where: {
       id: input.assetId,
-      novelPromotionProject: {
-        projectId: input.projectId,
-      },
+      novelPromotionProject: projectScopeFilter,
     },
     include: { images: true },
   })
@@ -111,9 +123,13 @@ async function updateProjectAssetRenderLabel(input: UpdateAssetRenderLabelInput)
         keyPrefix: 'project-asset-label-rename',
       },
     )
+    const nextMedia = nextImageUrl ? await resolveMediaRefFromLegacyValue(nextImageUrl) : null
     await prisma.locationImage.update({
       where: { id: image.id },
-      data: { imageUrl: nextImageUrl },
+      data: {
+        imageUrl: nextImageUrl,
+        imageMediaId: nextMedia?.id ?? null,
+      },
     })
   }))
 }

@@ -1,4 +1,5 @@
 import { prisma } from '@/lib/prisma'
+import { rollbackFreeze } from '@/lib/billing/ledger'
 import { toMoneyNumber } from '@/lib/billing/money'
 
 type CleanupStats = {
@@ -68,44 +69,27 @@ async function main() {
 
   for (const freeze of pending) {
     try {
-      await prisma.$transaction(async (tx) => {
-        const current = await tx.balanceFreeze.findUnique({
-          where: { id: freeze.id },
-        })
-        if (!current || current.status !== 'pending') {
-          stats.skipped += 1
-          return
-        }
-
-        const balance = await tx.userBalance.findUnique({
-          where: { userId: current.userId },
-        })
-        if (!balance) {
-          stats.skipped += 1
-          return
-        }
-
-        const frozenAmount = toMoneyNumber(balance.frozenAmount)
-        const freezeAmount = toMoneyNumber(current.amount)
-        const nextFrozenAmount = Math.max(0, frozenAmount - freezeAmount)
-        const frozenDelta = frozenAmount - nextFrozenAmount
-        const balanceIncrement = frozenDelta
-
-        await tx.userBalance.update({
-          where: { userId: current.userId },
-          data: {
-            balance: { increment: balanceIncrement },
-            frozenAmount: { decrement: frozenDelta },
-          },
-        })
-
-        await tx.balanceFreeze.update({
-          where: { id: current.id },
-          data: {
-            status: 'rolled_back',
-          },
-        })
+      const current = await prisma.balanceFreeze.findUnique({
+        where: { id: freeze.id },
+        select: { id: true, status: true },
       })
+      if (!current || current.status !== 'pending') {
+        stats.skipped += 1
+        continue
+      }
+
+      const rolledBack = await rollbackFreeze(freeze.id)
+      if (!rolledBack) {
+        stats.errors += 1
+        writeError({
+          tag: 'billing-cleanup-pending-freezes.rollback_failed',
+          freezeId: freeze.id,
+          userId: freeze.userId,
+          amount: toMoneyNumber(freeze.amount),
+          error: 'rollbackFreeze returned false',
+        })
+        continue
+      }
       stats.rolledBack += 1
     } catch (error) {
       stats.errors += 1

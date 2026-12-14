@@ -14,6 +14,7 @@ import {
   recordCompletionUsage,
   recordFailedCompletionUsage,
   resolveLlmRuntimeModel,
+  resolveLlmUsageActorId,
 } from './runtime-shared'
 
 export async function chatCompletion(
@@ -43,12 +44,13 @@ export async function chatCompletion(
   }
   await getProviderConfig(userId, provider, selection.modelId)
   const projectId = options.projectId?.trim() || undefined
+  const usageUserId = resolveLlmUsageActorId(userId, options.actorId)
   const temperature = options.temperature ?? 0.7
   const reasoning = options.reasoning ?? true
   const reasoningEffort = options.reasoningEffort || 'high'
   const maxRetries = options.maxRetries ?? 2
   logLlmRawInput({
-    userId, projectId, provider: providerKey, modelId: selection.modelId,
+    userId: usageUserId, projectId, provider: providerKey, modelId: selection.modelId,
     modelKey: selection.modelKey, stream: false, reasoning, reasoningEffort,
     temperature, action: options.action, messages,
   })
@@ -58,16 +60,23 @@ export async function chatCompletion(
     const startedAt = Date.now()
     try {
       const completion = await runOpenAICompatChatCompletion({
-        userId, providerId: provider, modelId: selection.modelId, messages, temperature,
+        userId,
+        providerId: provider,
+        modelId: selection.modelId,
+        messages,
+        temperature,
+        ...(typeof options.maxTokens === 'number' && options.maxTokens > 0 ? { maxTokens: options.maxTokens } : {}),
+        ...(options.reasoning !== undefined ? { reasoning: options.reasoning } : {}),
+        ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       })
       const parts = getCompletionParts(completion)
       logLlmRawOutput({
-        userId, projectId, provider: providerKey, modelId: selection.modelId,
+        userId: usageUserId, projectId, provider: providerKey, modelId: selection.modelId,
         modelKey: selection.modelKey, stream: false, action: options.action,
         text: parts.text, reasoning: parts.reasoning, usage: completionUsageSummary(completion),
       })
       recordCompletionUsage(selection.modelKey, completion, {
-        userId, provider, modelKey: selection.modelKey, projectId,
+        userId: usageUserId, provider, modelKey: selection.modelKey, projectId,
         operation: options.action || 'chat-completion', latencyMs: Date.now() - startedAt,
       })
       llmLogger.info({ action: 'llm.call.success', message: 'llm call succeeded', provider: providerKey })
@@ -80,7 +89,7 @@ export async function chatCompletion(
     }
   }
   recordFailedCompletionUsage({
-    userId, provider, modelKey: selection.modelKey, projectId,
+    userId: usageUserId, provider, modelKey: selection.modelKey, projectId,
     operation: options.action || 'chat-completion', errorCode: lastError?.name || 'LLM_CALL_FAILED',
   })
   throw lastError || new Error('LLM 调用失败')

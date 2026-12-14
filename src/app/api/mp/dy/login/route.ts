@@ -34,6 +34,7 @@ export const POST = apiHandler(async (request: NextRequest) => {
 
   const session = await dyCode2Session(app, code, anonymousCode)
   const { user, isNew, merged } = await loginDyUser(app, session, { source, shareId })
+  if (user.status !== 'active') throw new MpApiError('MP_UNAUTHORIZED')
   const { token, expiresAt } = signConsumerToken(user.id, user.tokenVersion, undefined, 'dy')
   return NextResponse.json({ token, expiresAt, isNew, merged, loggedIn: user.openid !== null })
 })

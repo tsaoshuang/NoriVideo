@@ -45,11 +45,31 @@ function episodeHit(option: StoryboardAppearanceOption, target: number): boolean
   return (option.coverageEpisodes || []).some((item) => episodeNumbers(item).includes(target))
 }
 
+function canonicalSceneTokens(value: string): { normalized: string; sceneNumbers: Set<number> } {
+  const raw = compact(value)
+  const normalized = normalize(raw).replace(/(^|[^a-z0-9])s0+(\d+)/g, '$1s$2')
+  const sceneNumbers = new Set<number>()
+  for (const match of raw.matchAll(/(?:^|[^a-z0-9])s0*(\d+)(?!\d)/gi)) {
+    const num = Number(match[1])
+    if (Number.isInteger(num) && num > 0) sceneNumbers.add(num)
+  }
+  return { normalized, sceneNumbers }
+}
+
 function sceneHit(option: StoryboardAppearanceOption, sceneId: string): boolean {
-  const target = normalize(sceneId)
-  return Boolean(target) && (option.coverageScenes || []).some((item) => {
-    const candidate = normalize(item)
-    return candidate === target || candidate.includes(target) || target.includes(candidate)
+  const target = canonicalSceneTokens(sceneId)
+  if (!target.normalized) return false
+  return (option.coverageScenes || []).some((item) => {
+    const candidate = canonicalSceneTokens(item)
+    if (!candidate.normalized) return false
+    if (candidate.normalized === target.normalized) return true
+    if (target.sceneNumbers.size > 0 && candidate.sceneNumbers.size > 0) {
+      for (const num of target.sceneNumbers) {
+        if (candidate.sceneNumbers.has(num)) return true
+      }
+      return false
+    }
+    return candidate.normalized.includes(target.normalized) || target.normalized.includes(candidate.normalized)
   })
 }
 

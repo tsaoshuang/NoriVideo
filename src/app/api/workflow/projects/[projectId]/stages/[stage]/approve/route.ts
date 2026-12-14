@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { requireProjectAuthLight, isErrorResponse } from '@/lib/api-auth'
 import { apiHandler, ApiError } from '@/lib/api-errors'
+import { requireProjectAssignmentReviewer } from '@/lib/collaboration/access'
 import { resolveWorkflowScope } from '@/lib/workflow/episode-scope'
 import { approveStage } from '@/lib/workflow/run-stage'
 import { WORKFLOW_STAGES, type WorkflowStage } from '@/lib/workflow/types'
@@ -21,6 +22,7 @@ export const POST = apiHandler(async (
 
   const authResult = await requireProjectAuthLight(projectId)
   if (isErrorResponse(authResult)) return authResult
+  await requireProjectAssignmentReviewer(authResult.session, projectId)
 
   const body = await request.json().catch(() => ({})) as { episodeId?: string }
   const { episodeId } = await resolveWorkflowScope({
@@ -30,6 +32,7 @@ export const POST = apiHandler(async (
 
   const result = await approveStage({
     userId: authResult.session.user.id,
+    actorId: authResult.session.user.actorId || authResult.session.user.id,
     projectId,
     stage,
     episodeId,

@@ -140,4 +140,43 @@ describe('video usage records the executing provider pinned in externalId', () =
       modelKey: 'kuaizi::doubao-seedance-2-5-260628',
     }))
   })
+
+  it('stamps workflow_video operation when batch-workflow billingOrigin is set on a toolbox_video task', async () => {
+    const workflowJob = {
+      id: 'job-wf-1',
+      queueName: 'video',
+      attempts: 1,
+      opts: {},
+      data: {
+        taskId: 'task-wf-1',
+        type: 'toolbox_video',
+        locale: 'zh',
+        projectId: 'project-1',
+        targetType: 'FrameosToolboxAsset',
+        targetId: 'asset-1',
+        userId: 'user-1',
+        payload: { billingOrigin: 'batch-workflow', batchRunId: 'run-1' },
+        billingInfo: {
+          ...billingInfo(),
+          taskType: 'toolbox_video',
+          action: 'toolbox_video',
+          metadata: { duration: 16, containsVideoInput: false, billingOrigin: 'batch-workflow' },
+        },
+      },
+    } as unknown as Job<TaskJobData>
+    resolveRuntimeModelKeyMock.mockReturnValue('topenrouter::wan3.0-video')
+
+    await withTaskLifecycle(workflowJob, async () => ({ videoUrl: 'https://cdn.example/out.mp4', durationSeconds: 16 }))
+
+    expect(recordServiceUsageMock).toHaveBeenCalledWith(expect.objectContaining({
+      serviceType: 'video',
+      operation: 'workflow_video:no-video-input',
+      units: 16,
+      metadata: expect.objectContaining({
+        taskId: 'task-wf-1',
+        billingOrigin: 'batch-workflow',
+        businessModelKey: 'norivideo2.5',
+      }),
+    }))
+  })
 })

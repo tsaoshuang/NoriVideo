@@ -89,7 +89,8 @@
     "canvasTextGeneration": "画布文本生成",
     "canvasStoryboardPlan": "画布故事版规划",
     "toolboxAudio": "画布音频生成",
-    "toolboxModel3D": "画布 3D 模型生成"
+    "toolboxModel3D": "画布 3D 模型生成",
+    "exportDelivery": "成片与工程导出"
   },
   "stage": {
     "received": "任务已接收",

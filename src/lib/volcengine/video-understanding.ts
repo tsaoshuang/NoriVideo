@@ -1,5 +1,8 @@
+import { readFile } from 'node:fs/promises'
+import { recordTextUsage } from '@/lib/billing/runtime-usage'
 import { safeParseJsonObject } from '@/lib/json-repair'
 import { getPromptTemplate, PROMPT_IDS } from '@/lib/prompt-i18n'
+import { getServiceLlmConfig } from '@/lib/service-config'
 import { getObjectBuffer } from '@/lib/storage'
 import { startVideoTimingProbe } from '@/lib/video-repaint/cut-detection'
 import {
@@ -22,6 +25,30 @@ import {
 } from './video-understanding-contract'
 
 const DEFAULT_MODEL = 'doubao-seed-2-1-pro-260628'
+const ARK_BILLING_MODEL_KEY = 'ark::doubao-seed-2-1-pro-260628'
+
+function reportArkVideoTextUsage(
+  usage: { inputTokens: number; outputTokens: number } | undefined,
+  model?: string,
+) {
+  if (!usage) return
+  const inputTokens = Math.max(0, Math.floor(Number(usage.inputTokens) || 0))
+  const outputTokens = Math.max(0, Math.floor(Number(usage.outputTokens) || 0))
+  if (inputTokens <= 0 && outputTokens <= 0) return
+  const trimmedModel = typeof model === 'string' ? model.trim() : ''
+  const billingModel = trimmedModel
+    ? (trimmedModel.includes('::') ? trimmedModel : `ark::${trimmedModel}`)
+    : ARK_BILLING_MODEL_KEY
+  try {
+    recordTextUsage({
+      model: billingModel,
+      inputTokens,
+      outputTokens,
+    })
+  } catch {
+    // Non-fatal outside billing collector context
+  }
+}
 const DEFAULT_FPS = 0.5
 // Long videos are sampled sparsely and short ones densely, so every upload carries about the same number of frames.
 const TARGET_FRAME_COUNT = 170
@@ -788,7 +815,22 @@ export function buildVideoUnderstandingPrompt(
  * for any other generation service.
  */
 export function getVideoUnderstandingApiKey(): string {
-  return compact(process.env.ARK_API_KEY)
+  const envKey = compact(process.env.ARK_API_KEY)
+  if (envKey) return envKey
+  try {
+    const arkProvider = getServiceLlmConfig()?.providers?.find((item) => item.id.toLowerCase() === 'ark')
+    const savedKey = compact(arkProvider?.apiKey)
+    if (
+      savedKey
+      && /^[\x20-\x7E]+$/.test(savedKey)
+      && !/^(?:your[-_ ]|placeholder$|replace[-_ ]?me$)/i.test(savedKey)
+    ) {
+      return savedKey
+    }
+  } catch {
+    // Fall back gracefully when service config is unavailable in isolated unit tests
+  }
+  return ''
 }
 
 export function getArkVideoUnderstandingConfig(): ArkVideoUnderstandingConfig {
@@ -900,6 +942,8 @@ export async function understandVideoWithArk(
     validation.warnings.unshift('源剧本输出被中途截断（达到长度上限或连接中断），视频后半段的场次可能缺失')
   }
 
+  const usage = extractUsage(payload)
+  reportArkVideoTextUsage(usage, model)
   return {
     fileId: processed.id,
     model,
@@ -907,7 +951,7 @@ export async function understandVideoWithArk(
     text,
     episodeScript: extractFormattedEpisodeScript(analysis) || buildEpisodeScriptFromScenes(analysis),
     analysis,
-    usage: extractUsage(payload),
+    usage,
     validation,
   }
 }
@@ -997,6 +1041,8 @@ export async function understandSourceStoryboardWithArk(
     throw new Error('EMPTY_RESPONSE: Ark source storyboard contained no shots')
   }
 
+  const usage = extractUsage(streamed.payload)
+  reportArkVideoTextUsage(usage, model)
   return {
     fileId,
     model,
@@ -1006,7 +1052,7 @@ export async function understandSourceStoryboardWithArk(
     coveredSeconds: summary.coveredSeconds,
     shotCount: summary.shotCount,
     addedShots: merged.addedShots,
-    usage: extractUsage(streamed.payload),
+    usage,
     validation: validateStoryboard(storyboard, { durationSeconds }),
   }
 }
@@ -1016,6 +1062,9 @@ export type VideoUnderstandingSamplingPreset = 'standard' | 'detailed' | 'fast'
 export interface UnderstandStorageVideoWithSkillInput {
   storageKey: string
   fileName?: string
+  /** Optional already-downloaded local file path to avoid re-downloading from object storage. */
+  localFilePath?: string
+  knownDurationSeconds?: number | null
   systemPrompt?: string
   userPrompt?: string
   samplingPreset?: VideoUnderstandingSamplingPreset
@@ -1029,6 +1078,13 @@ export interface UnderstandStorageVideoWithSkillInput {
   maxRetries?: number
   sleep?: (milliseconds: number) => Promise<void>
   onProgress?: ArkProgressReporter
+}
+
+export interface UnderstandLocalVideoFileWithSkillInput extends Omit<UnderstandStorageVideoWithSkillInput, 'storageKey'> {
+  filePath: string
+  knownDurationSeconds?: number | null
+  knownCutHints?: number[]
+  fpsOverride?: number
 }
 
 export interface UnderstandStorageVideoWithSkillResult {
@@ -1071,41 +1127,42 @@ function resolvePresetFps(
   return base
 }
 
-/**
- * Server-side Skill-pluggable video understanding helper for the 5-Stage Video Workflow.
- * Reads a stored video from TOS/local storage, optionally probes duration & scene cut hints
- * via ffmpeg, uploads to Volcengine Ark Files API, and invokes `/api/v3/responses` with
- * the injected Skill system & user prompts.
- */
-export async function understandStorageVideoWithSkill(
-  input: UnderstandStorageVideoWithSkillInput,
-): Promise<UnderstandStorageVideoWithSkillResult> {
+async function analyzeVideoBufferWithArkSkill(params: {
+  buffer: Buffer
+  fileName: string
+  mimeType: string
+  input: Omit<UnderstandStorageVideoWithSkillInput, 'storageKey'> & {
+    knownDurationSeconds?: number | null
+    knownCutHints?: number[]
+    fpsOverride?: number
+  }
+}): Promise<UnderstandStorageVideoWithSkillResult> {
+  const { buffer, fileName, mimeType, input } = params
   const apiKey = getVideoUnderstandingApiKey()
   if (!apiKey) {
     throw new Error(
       'ARK_VIDEO_UNDERSTANDING_UNCONFIGURED: 未配置服务端 ARK_API_KEY，无法调用火山方舟视频理解服务（请配置环境变量 ARK_API_KEY 或直接粘贴剧本跳过视频解析）。',
     )
   }
-
-  const storageKey = compact(input.storageKey)
-  if (!storageKey) {
-    throw new Error('ARK_VIDEO_UNDERSTANDING_FILE_INVALID: missing storageKey')
-  }
   throwIfAborted(input.signal)
 
-  const buffer = await getObjectBuffer(storageKey)
-  throwIfAborted(input.signal)
-
-  const { fileName, mimeType } = resolveVideoFileNameAndMime(storageKey, input.fileName)
   const file = new File([new Uint8Array(buffer)], fileName, { type: mimeType })
   assertSupportedVideoFile(file)
 
-  const probe = startVideoTimingProbe(file, { signal: input.signal })
+  const hasKnownDuration = typeof input.knownDurationSeconds === 'number'
+    && Number.isFinite(input.knownDurationSeconds)
+    && input.knownDurationSeconds > 0
+  const skipProbe = hasKnownDuration && (input.detectSceneCuts === false || Array.isArray(input.knownCutHints))
+  const probe = skipProbe ? null : startVideoTimingProbe(file, { signal: input.signal })
   try {
-    const durationSeconds = await probe.duration.catch(() => null)
+    const durationSeconds = hasKnownDuration
+      ? (input.knownDurationSeconds as number)
+      : (probe ? await probe.duration.catch(() => null) : null)
     const config = getArkVideoUnderstandingConfig()
     const model = compact(input.model) || config.model
-    const fps = resolvePresetFps(input.samplingPreset, durationSeconds)
+    const fps = typeof input.fpsOverride === 'number' && Number.isFinite(input.fpsOverride) && input.fpsOverride > 0
+      ? Math.max(MIN_FPS, Math.min(MAX_FPS, input.fpsOverride))
+      : resolvePresetFps(input.samplingPreset, durationSeconds)
     const fetchImpl = input.fetchImpl || fetch
     const requestTimeoutMs = input.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     const maxRetries = input.maxRetries ?? DEFAULT_MAX_RETRIES
@@ -1139,7 +1196,11 @@ export async function understandStorageVideoWithSkill(
     const detectCuts = input.detectSceneCuts !== false
     const [processed, cutScan] = await Promise.all([
       uploadAndProcess(),
-      detectCuts ? probe.cuts.catch(() => ({ status: 'failed' as const, cutTimes: [] as number[] })) : Promise.resolve({ status: 'skipped' as const, cutTimes: [] as number[] }),
+      Array.isArray(input.knownCutHints)
+        ? Promise.resolve({ status: 'done' as const, cutTimes: input.knownCutHints })
+        : detectCuts && probe
+          ? probe.cuts.catch(() => ({ status: 'failed' as const, cutTimes: [] as number[] }))
+          : Promise.resolve({ status: 'skipped' as const, cutTimes: [] as number[] }),
     ])
 
     const cutHints = cutScan.status === 'done'
@@ -1215,6 +1276,8 @@ export async function understandStorageVideoWithSkill(
       // Preserve raw text so caller can still surface/normalize output gracefully.
     }
 
+    const usage = extractUsage(streamed.payload)
+    reportArkVideoTextUsage(usage, model)
     return {
       fileId: processed.id,
       model,
@@ -1223,10 +1286,60 @@ export async function understandStorageVideoWithSkill(
       cutHints,
       text,
       json,
-      usage: extractUsage(streamed.payload),
+      usage,
       incomplete: streamed.incomplete,
     }
   } finally {
-    await probe.dispose().catch(() => undefined)
+    if (probe) {
+      await probe.dispose().catch(() => undefined)
+    }
   }
+}
+
+/**
+ * Analyzes a local video file on disk (e.g. a compressed 5-min segment on `/tmp`) directly with
+ * Volcengine Ark Doubao Seed 2.1 Pro without re-downloading from TOS.
+ */
+export async function understandLocalVideoFileWithSkill(
+  input: UnderstandLocalVideoFileWithSkillInput,
+): Promise<UnderstandStorageVideoWithSkillResult> {
+  const filePath = compact(input.filePath)
+  if (!filePath) {
+    throw new Error('ARK_VIDEO_UNDERSTANDING_FILE_INVALID: missing filePath')
+  }
+  throwIfAborted(input.signal)
+  const buffer = await readFile(filePath)
+  const { fileName, mimeType } = resolveVideoFileNameAndMime(filePath, input.fileName)
+  return await analyzeVideoBufferWithArkSkill({
+    buffer,
+    fileName,
+    mimeType,
+    input,
+  })
+}
+
+/**
+ * Server-side Skill-pluggable video understanding helper for the 5-Stage Video Workflow.
+ * Reads a stored video from TOS/local storage, optionally probes duration & scene cut hints
+ * via ffmpeg, uploads to Volcengine Ark Files API, and invokes `/api/v3/responses` with
+ * the injected Skill system & user prompts.
+ */
+export async function understandStorageVideoWithSkill(
+  input: UnderstandStorageVideoWithSkillInput,
+): Promise<UnderstandStorageVideoWithSkillResult> {
+  const storageKey = compact(input.storageKey)
+  if (!storageKey) {
+    throw new Error('ARK_VIDEO_UNDERSTANDING_FILE_INVALID: missing storageKey')
+  }
+  throwIfAborted(input.signal)
+
+  const localPath = compact(input.localFilePath)
+  const buffer = localPath ? await readFile(localPath) : await getObjectBuffer(storageKey)
+  const { fileName, mimeType } = resolveVideoFileNameAndMime(storageKey, input.fileName)
+  return await analyzeVideoBufferWithArkSkill({
+    buffer,
+    fileName,
+    mimeType,
+    input,
+  })
 }

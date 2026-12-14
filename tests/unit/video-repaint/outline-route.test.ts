@@ -116,15 +116,8 @@ describe('/api/video-repaint/outline', () => {
     expect(userPrompt).toContain('改为北美现代都市语境')
     expect(userPrompt).toContain('妹妹失踪')
     expect(userPrompt).toContain('<source_script>')
-    expect(serviceUsageMock.recordServiceUsage).toHaveBeenCalledWith(expect.objectContaining({
-      provider: 'text-llm',
-      modelKey: 'nori::nori-gpt',
-      serviceType: 'video-repaint',
-      operation: 'target-outline',
-      userId: 'actor-1',
-      inputTokens: 200,
-      outputTokens: 100,
-    }))
+    // BILL-001: service usage is recorded once inside LLM runtime, not duplicated by outline route
+    expect(serviceUsageMock.recordServiceUsage).not.toHaveBeenCalled()
   })
 
   it('writes an outline even when the brief is empty', async () => {

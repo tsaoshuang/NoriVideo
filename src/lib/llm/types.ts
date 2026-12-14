@@ -10,6 +10,7 @@ export interface ChatCompletionOptions {
     // 💰 计费相关
     projectId?: string   // 用于计费（如果不传，使用 'system' 作为默认值）
     action?: string      // 计费操作名称
+    actorId?: string     // 操作人/子账号 ID（用于服务用量归属；默认优先读取请求/任务上下文）
     // 流式步骤元信息（用于任务控制台按步骤展示）
     streamStepId?: string
     streamStepAttempt?: number

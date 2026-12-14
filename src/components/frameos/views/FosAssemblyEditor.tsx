@@ -416,6 +416,7 @@ function AssemblyWorkspace({
       return
     }
     const nextId = splitClip(selectedClip.id, offset)
+    if (!nextId) return
     selectClip(nextId)
     setSelection({ clipId: nextId, track: 'video' })
     setNotice('已在播放头处分割分镜视频段。')

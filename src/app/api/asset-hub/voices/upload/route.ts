@@ -29,11 +29,24 @@ export const POST = apiHandler(async (request: NextRequest) => {
     }
 
     // 支持的音频类型
-    const audioTypes = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/ogg', 'audio/m4a', 'audio/x-m4a', 'audio/aac']
-    const isAudioFile = audioTypes.includes(file.type) || file.name.match(/\.(mp3|wav|ogg|m4a|aac)$/i)
-
-    if (!isAudioFile) {
-        throw new ApiError('INVALID_PARAMS')
+    const MAX_AUDIO_UPLOAD_BYTES = 50 * 1024 * 1024
+    const ALLOWED_AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'm4a', 'aac'])
+    const MIME_TO_EXT: Record<string, string> = {
+        'audio/mpeg': 'mp3',
+        'audio/mp3': 'mp3',
+        'audio/wav': 'wav',
+        'audio/ogg': 'ogg',
+        'audio/m4a': 'm4a',
+        'audio/x-m4a': 'm4a',
+        'audio/aac': 'aac',
+    }
+    const rawExt = file.name.split('.').pop()?.trim().toLowerCase() || ''
+    const audioExt = ALLOWED_AUDIO_EXTS.has(rawExt) ? rawExt : (MIME_TO_EXT[file.type] || '')
+    if (!audioExt) {
+        throw new ApiError('INVALID_PARAMS', { message: '不支持的音频格式。' })
+    }
+    if (file.size <= 0 || file.size > MAX_AUDIO_UPLOAD_BYTES) {
+        throw new ApiError('INVALID_PARAMS', { message: '音频文件大小超出限制（最大 50MB）。' })
     }
 
     // 验证 folderId（如果提供）
@@ -48,7 +61,6 @@ export const POST = apiHandler(async (request: NextRequest) => {
 
     const arrayBuffer = await file.arrayBuffer()
     const buffer = Buffer.from(arrayBuffer)
-    const audioExt = file.name.split('.').pop()?.toLowerCase() || 'mp3'
 
     // 上传到 COS
     const key = generateUniqueKey(`voices/${session.user.id}/${Date.now()}`, audioExt)

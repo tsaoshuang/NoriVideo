@@ -4,6 +4,9 @@ import { pollKuaiziTask } from './providers/kuaizi/poll'
 import type { KuaiziAsyncType } from './providers/kuaizi/external-id'
 import { pollAilinkTask } from './providers/ailink/poll'
 import { pollTopenrouterTask } from './providers/topenrouter/poll'
+import { pollBopbopTask } from './providers/bopbop/poll'
+import type { BopbopAsyncType } from './providers/bopbop/external-id'
+import { pollBytestreamTask } from './providers/bytestream/poll'
 import type { VideoResultMetadata } from './video-result'
 
 export interface PollResult extends VideoResultMetadata {
@@ -30,8 +33,10 @@ export type ParsedExternalId =
   | (BaseParsedExternalId & { provider: 'HUIMENGI'; type: HuimengiAsyncType })
   | (BaseParsedExternalId & { provider: 'AILINK'; type: 'VIDEO' })
   | (BaseParsedExternalId & { provider: 'TOPENROUTER'; type: 'VIDEO' })
+  | (BaseParsedExternalId & { provider: 'BOPBOP'; type: BopbopAsyncType })
+  | (BaseParsedExternalId & { provider: 'BYTESTREAM'; type: 'VIDEO' })
 
-const RETIRED_MESSAGE = 'ASYNC_TASK_PROVIDER_RETIRED: 仅支持恢复 Kuaizi、绘梦工坊、AILink 和 TopenRouter 的图片、视频任务'
+const RETIRED_MESSAGE = 'ASYNC_TASK_PROVIDER_RETIRED: 仅支持恢复 Kuaizi、绘梦工坊、AILink、TopenRouter、BopBop 和 ByteStream 的图片、视频任务'
 
 export function parseExternalId(externalId: string): ParsedExternalId {
   const parts = externalId.split(':')
@@ -64,6 +69,18 @@ export function parseExternalId(externalId: string): ParsedExternalId {
     }
     return { provider: 'TOPENROUTER', type, providerToken, modelKeyToken, requestId }
   }
+  if (namespace === 'BOPBOP') {
+    if (type !== 'VIDEO' || !providerToken || !modelKeyToken || !requestId) {
+      throw new Error(RETIRED_MESSAGE)
+    }
+    return { provider: 'BOPBOP', type, providerToken, modelKeyToken, requestId }
+  }
+  if (namespace === 'BYTESTREAM') {
+    if (type !== 'VIDEO' || !providerToken || !modelKeyToken || !requestId) {
+      throw new Error(RETIRED_MESSAGE)
+    }
+    return { provider: 'BYTESTREAM', type, providerToken, modelKeyToken, requestId }
+  }
   throw new Error(RETIRED_MESSAGE)
 }
 
@@ -91,6 +108,24 @@ export async function pollAsyncTask(externalId: string, userId: string, signal?:
   }
   if (parsed.provider === 'AILINK') {
     return pollAilinkTask({
+      taskId: parsed.requestId,
+      userId,
+      providerToken: parsed.providerToken,
+      modelToken: parsed.modelKeyToken,
+      signal,
+    })
+  }
+  if (parsed.provider === 'BOPBOP') {
+    return pollBopbopTask({
+      taskId: parsed.requestId,
+      userId,
+      providerToken: parsed.providerToken,
+      modelToken: parsed.modelKeyToken,
+      signal,
+    })
+  }
+  if (parsed.provider === 'BYTESTREAM') {
+    return pollBytestreamTask({
       taskId: parsed.requestId,
       userId,
       providerToken: parsed.providerToken,

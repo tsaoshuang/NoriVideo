@@ -105,6 +105,7 @@ describe('worker character-image-task-handler behavior', () => {
     expect(result).toEqual({
       appearanceId: 'appearance-2',
       imageCount: 1,
+      actualQuantity: 1,
       imageUrl: 'cos/character-generated-0.png',
     })
 
@@ -165,6 +166,7 @@ describe('worker character-image-task-handler behavior', () => {
     expect(result).toEqual({
       appearanceId: 'appearance-2',
       imageCount: 5,
+      actualQuantity: 5,
       imageUrl: 'cos/character-generated-0.png',
     })
     expect(prismaMock.characterAppearance.update).toHaveBeenCalledWith({
@@ -180,5 +182,17 @@ describe('worker character-image-task-handler behavior', () => {
         imageUrl: 'cos/character-generated-0.png',
       },
     })
+  })
+
+  it('rejects secondary appearance generation when primary appearance has no image yet', async () => {
+    prismaMock.characterAppearance.findFirst.mockResolvedValueOnce({
+      imageUrl: null,
+      imageUrls: JSON.stringify([]),
+    })
+
+    await expect(handleCharacterImageTask(buildJob({ imageIndex: 0 }))).rejects.toThrow(
+      '请先生成该角色的主体形象图，再基于主图生成变体图',
+    )
+    expect(sharedMock.generateCleanImageToStorage).not.toHaveBeenCalled()
   })
 })

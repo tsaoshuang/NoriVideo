@@ -41,15 +41,17 @@ const MISSING_RECONCILE_GRACE_MS = 30_000
 
 // ────────────────────── BullMQ Job 状态检查 ──────────────────────
 
-type JobState = 'alive' | 'terminal' | 'missing'
+type JobState = 'alive' | 'terminal' | 'missing' | 'unknown'
 
 /**
  * 检查 BullMQ 中某个 Job 的真实状态。
  * - alive:    Job 存在且仍可执行（waiting / active / delayed / waiting-children）
  * - terminal: Job 存在但已终态（completed / failed）
- * - missing:  Job 在所有队列中均不存在
+ * - missing:  Job 在所有队列中均不存在（且所有队列查询成功）
+ * - unknown:  部分队列查询发生异常（如 Redis 抖动），不得误判为孤儿任务
  */
 async function getJobState(taskId: string): Promise<JobState> {
+    let hadQueueError = false
     for (const queue of getAllQueues()) {
         try {
             const job = await queue.getJob(taskId)
@@ -61,11 +63,12 @@ async function getJobState(taskId: string): Promise<JobState> {
             // waiting | active | delayed | waiting-children → 仍然活着
             return 'alive'
         } catch {
-            // 单个队列查询失败不影响其他队列
+            // 单个队列查询失败时标记为未知，避免 Redis 抖动导致误杀活任务
+            hadQueueError = true
             continue
         }
     }
-    return 'missing'
+    return hadQueueError ? 'unknown' : 'missing'
 }
 
 /**
@@ -74,7 +77,7 @@ async function getJobState(taskId: string): Promise<JobState> {
  */
 export async function isJobAlive(taskId: string): Promise<boolean> {
     const state = await getJobState(taskId)
-    return state === 'alive'
+    return state === 'alive' || state === 'unknown'
 }
 
 // ────────────────────── 孤儿任务终止 ──────────────────────
@@ -95,16 +98,8 @@ async function failOrphanedTask(
     },
     reason: string,
 ): Promise<boolean> {
-    const rollbackResult = await rollbackTaskBillingForTask({
-        taskId: task.id,
-        billingInfo: task.billingInfo,
-    })
-    const compensationFailed = rollbackResult.attempted && !rollbackResult.rolledBack
-    const errorCode = compensationFailed ? 'BILLING_COMPENSATION_FAILED' : 'RECONCILE_ORPHAN'
-    const errorMessage = compensationFailed
-        ? `${reason}; billing rollback failed`
-        : reason
-
+    // 先原子地将 DB 中的活跃任务转为 FAILED，再按最新 DB 计费信息做回滚，
+    // 防止与正常完成并结算的 worker 并发冲突导致错误解冻或覆盖已结算账单。
     const result = await prisma.task.updateMany({
         where: {
             id: task.id,
@@ -112,36 +107,57 @@ async function failOrphanedTask(
         },
         data: {
             status: TASK_STATUS.FAILED,
-            errorCode,
-            errorMessage,
+            errorCode: 'RECONCILE_ORPHAN',
+            errorMessage: reason,
             finishedAt: new Date(),
             heartbeatAt: null,
             dedupeKey: null,
         },
     })
 
-    if (result.count > 0) {
-        // 发送 FAILED 事件，触发前端 SSE 更新 + 数据刷新
-        await publishTaskEvent({
-            taskId: task.id,
-            projectId: task.projectId,
-            userId: task.userId,
-            type: TASK_EVENT_TYPE.FAILED,
-            taskType: task.type,
-            targetType: task.targetType,
-            targetId: task.targetId,
-            episodeId: task.episodeId,
-            payload: {
-                stage: 'reconciled',
-                stageLabel: '任务已自动恢复',
-                message: errorMessage,
-                compensationFailed,
-            },
-            persist: false,
-        })
+    if (result.count === 0) {
+        return false
     }
 
-    return result.count > 0
+    const rollbackResult = await rollbackTaskBillingForTask({
+        taskId: task.id,
+    })
+    const compensationFailed = rollbackResult.attempted && !rollbackResult.rolledBack
+    const errorCode = compensationFailed ? 'BILLING_COMPENSATION_FAILED' : 'RECONCILE_ORPHAN'
+    const errorMessage = compensationFailed
+        ? `${reason}; billing rollback failed`
+        : reason
+
+    if (compensationFailed) {
+        await prisma.task.update({
+            where: { id: task.id },
+            data: {
+                errorCode,
+                errorMessage,
+            },
+        }).catch(() => {})
+    }
+
+    // 发送 FAILED 事件，触发前端 SSE 更新 + 数据刷新
+    await publishTaskEvent({
+        taskId: task.id,
+        projectId: task.projectId,
+        userId: task.userId,
+        type: TASK_EVENT_TYPE.FAILED,
+        taskType: task.type,
+        targetType: task.targetType,
+        targetId: task.targetId,
+        episodeId: task.episodeId,
+        payload: {
+            stage: 'reconciled',
+            stageLabel: '任务已自动恢复',
+            message: errorMessage,
+            compensationFailed,
+        },
+        persist: false,
+    })
+
+    return true
 }
 
 // ────────────────────── 批量对账 ──────────────────────
@@ -176,7 +192,7 @@ export async function reconcileActiveTasks(): Promise<string[]> {
     const reconciled: string[] = []
     for (const task of activeTasks) {
         const jobState = await getJobState(task.id)
-        if (jobState === 'alive') continue
+        if (jobState === 'alive' || jobState === 'unknown') continue
         if (
             jobState === 'terminal'
             && now - task.updatedAt.getTime() < TERMINAL_RECONCILE_GRACE_MS
@@ -263,9 +279,11 @@ export function startTaskWatchdog() {
             const purgedProjects = shouldPurgeRecycleBin && purgeExpiredRecycleBinProjects
               ? await purgeExpiredRecycleBinProjects()
               : { purged: [], failed: [] }
-            nextRecycleBinPurgeAt = Date.now() + (purgedProjects.failed.length > 0
-              ? RECYCLE_BIN_PURGE_RETRY_MS
-              : RECYCLE_BIN_PURGE_INTERVAL_MS)
+            if (shouldPurgeRecycleBin) {
+              nextRecycleBinPurgeAt = Date.now() + (purgedProjects.failed.length > 0
+                ? RECYCLE_BIN_PURGE_RETRY_MS
+                : RECYCLE_BIN_PURGE_INTERVAL_MS)
+            }
 
             const total = sweptProcessing.length + reconciled.length + reconciledRuns.length + purgedProjects.purged.length
             if (total > 0) {

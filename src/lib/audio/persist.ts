@@ -43,6 +43,8 @@ export async function persistGeneratedAudio(params: {
   return {
     storageKey: await uploadObject(body, key, 3, contentType),
     durationSeconds,
+    byteLength: body.length,
+    contentType,
   }
 }
 

@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { apiHandler, ApiError, getRequestId } from '@/lib/api-errors'
 import { isErrorResponse, requireUserAuth } from '@/lib/api-auth'
-import { recordServiceUsage } from '@/lib/platform-services/usage'
 import { sanitizePublicError } from '@/lib/errors/sanitize-public-error'
 import { VIDEO_REPAINT_PROJECT_ID } from '@/lib/video-repaint/contract'
-import { generateTargetOutline, VIDEO_REPAINT_OUTLINE_MODEL } from '@/lib/video-repaint/outline'
+import { generateTargetOutline } from '@/lib/video-repaint/outline'
 
 export const runtime = 'nodejs'
 export const maxDuration = 600
@@ -19,10 +18,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function cleanText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
-}
-
-function actorId(session: { user: { id: string; actorId?: string } }): string {
-  return session.user.actorId || session.user.id
 }
 
 function providerFailureDetail(error: unknown): string {
@@ -95,7 +90,6 @@ export const POST = apiHandler(async (request: NextRequest) => {
     }
   }
 
-  const startedAt = Date.now()
   let result
   try {
     result = await generateTargetOutline({
@@ -111,17 +105,7 @@ export const POST = apiHandler(async (request: NextRequest) => {
     rethrowOutlineError(error)
   }
 
-  await recordServiceUsage({
-    provider: 'text-llm',
-    modelKey: VIDEO_REPAINT_OUTLINE_MODEL,
-    serviceType: 'video-repaint',
-    operation: 'target-outline',
-    userId: actorId(authResult.session),
-    inputTokens: result.usage.inputTokens,
-    outputTokens: result.usage.outputTokens,
-    latencyMs: Date.now() - startedAt,
-  })
-
+  // BILL-001: llm runtime inside generateTargetOutline already records service usage.
   // The business model key stays on the server, like the rest of the protected text-model routes.
   return NextResponse.json({
     success: true,

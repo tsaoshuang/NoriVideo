@@ -5,6 +5,7 @@ import { sanitizePublicCanvasData } from '@/lib/task/public-presentation'
 import { withCanonicalCanvasStudioDocumentSource } from './studio-document-lifecycle'
 import { reconcileCanvasGenerationNodes } from './generation-reconciliation'
 import { buildCanvasNodeSummaryV1, buildCanvasNodeSummaryWithMetrics, CANVAS_CARD_SOURCE_KEYS } from './graph-summary'
+import { sortAndStripCreatedAt } from './sort-rows'
 
 const nodeFields = {
   id: true, canvasId: true, type: true, position: true, size: true,
@@ -13,6 +14,7 @@ const nodeFields = {
 export const canvasDetailSelect = { ...nodeFields, data: true } satisfies Prisma.CanvasNodeSelect
 type FullRow = Prisma.CanvasNodeGetPayload<{ select: typeof canvasDetailSelect }>
 type ProjectionRow = Omit<FullRow, 'data'> & {
+  createdAt?: Date | string | null
   cardEntries: Prisma.JsonValue
   historyCount: bigint | number
   currentCostEntry: Prisma.JsonValue
@@ -21,7 +23,7 @@ type ProjectionRow = Omit<FullRow, 'data'> & {
 
 const sqlNodeFields = Prisma.sql`
   cn.id, cn.canvasId, cn.type, cn.position, cn.size, cn.status, cn.taskId, cn.runId,
-  cn.mediaObjectId, cn.parentNodeId, cn.updatedAt
+  cn.mediaObjectId, cn.parentNodeId, cn.updatedAt, cn.createdAt
 `
 const sqlVersion = Prisma.sql`CONCAT('db2-', SHA2(JSON_ARRAY(
   DATE_FORMAT(cn.updatedAt, '%Y-%m-%dT%H:%i:%s.%fZ'),
@@ -86,7 +88,7 @@ export async function readCanvasNodeSummariesWithMeta(projectId: string, canvasI
   maxUpdatedAtMs: number
   hasRunning: boolean
 }> {
-  const rows = await prisma.$queryRaw<ProjectionRow[]>(Prisma.sql`
+  const rawRows = await prisma.$queryRaw<ProjectionRow[]>(Prisma.sql`
     SELECT ${sqlNodeFields}, JSON_ARRAY(${cardEntriesQuery}) AS cardEntries, ${sqlVersion} AS detailVersion,
       IF(JSON_TYPE(JSON_EXTRACT(cn.data, '$.history')) = 'ARRAY', JSON_LENGTH(cn.data, '$.history'), 0) AS historyCount,
       IF(
@@ -95,8 +97,9 @@ export async function readCanvasNodeSummariesWithMeta(projectId: string, canvasI
         (${currentCostQuery}),
         NULL
       ) AS currentCostEntry
-    FROM canvas_nodes AS cn WHERE cn.canvasId = ${canvasId} ORDER BY cn.createdAt ASC
+    FROM canvas_nodes AS cn WHERE cn.canvasId = ${canvasId}
   `)
+  const rows = sortAndStripCreatedAt(rawRows)
   const runningIds = rows.filter((row) => row.status === 'RUNNING').map((row) => row.id)
   const running = new Map<string, FullRow>()
   if (runningIds.length) {
@@ -141,9 +144,11 @@ export async function readCanvasNodeSummaries(projectId: string, canvasId: strin
 }
 
 export async function readCanvasNodeDetailRow(canvasId: string, nodeId: string) {
-  const [row] = await prisma.$queryRaw<(FullRow & { detailVersion: string })[]>(Prisma.sql`
+  const [row] = await prisma.$queryRaw<(FullRow & { createdAt?: Date | string | null; detailVersion: string })[]>(Prisma.sql`
     SELECT ${sqlNodeFields}, cn.data, ${sqlVersion} AS detailVersion
     FROM canvas_nodes AS cn WHERE cn.canvasId = ${canvasId} AND cn.id = ${nodeId} LIMIT 1
   `)
-  return row
+  if (!row) return row
+  const { createdAt: _createdAt, ...detail } = row
+  return detail
 }

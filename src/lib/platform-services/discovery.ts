@@ -1,12 +1,14 @@
 import { getRawProviderKey } from '@/lib/model-provider-contract'
 import type { ServiceConfigModel, ServiceConfigProvider } from '@/lib/service-config'
 import { isUsableServiceSecret, readMaterializedPlatformServiceConfig } from './config'
-import { listHuimengiCatalogModels } from '@/lib/providers/huimengi/catalog'
 import { listKuaiziCatalogModels } from '@/lib/providers/kuaizi/catalog'
 import { listOpenLuxCatalogModels } from '@/lib/providers/openlux/catalog'
 import { OPENLUX_TEXT_KEY_GROUPS } from '@/lib/providers/openlux/groups'
-import { listAilinkCatalogModels } from '@/lib/providers/ailink/catalog'
 import { listTopenrouterCatalogModels } from '@/lib/providers/topenrouter/catalog'
+import { listBopbopCatalogModels } from '@/lib/providers/bopbop/catalog'
+import { BOPBOP_DEFAULT_BASE_URL } from '@/lib/providers/bopbop/client'
+import { listBytestreamCatalogModels } from '@/lib/providers/bytestream/catalog'
+import { BYTESTREAM_DEFAULT_BASE_URL } from '@/lib/providers/bytestream/client'
 
 const MAX_DISCOVERED_MODELS = 500
 const NON_TEXT_MODEL_PATTERN = /(?:embedding|rerank|image|video|audio|speech|whisper|tts|dall[._-]?e)/i
@@ -22,11 +24,20 @@ function compact(value: unknown): string {
 }
 
 function providerModelsUrl(provider: ServiceConfigProvider): string {
-  if (getRawProviderKey(provider.id).toLowerCase() === 'ark') {
+  const providerKey = getRawProviderKey(provider.id).toLowerCase()
+  if (providerKey === 'ark') {
     return 'https://ark.cn-beijing.volces.com/api/v3/models'
   }
-  const baseUrl = compact(provider.baseUrl).replace(/\/+$/, '')
+  const fallbackBaseUrl = providerKey === 'bopbop'
+    ? BOPBOP_DEFAULT_BASE_URL
+    : providerKey === 'bytestream'
+      ? BYTESTREAM_DEFAULT_BASE_URL
+      : ''
+  const baseUrl = compact(provider.baseUrl || fallbackBaseUrl).replace(/\/+$/, '')
   if (!baseUrl) throw new Error(`服务 ${provider.id} 未配置 Base URL`)
+  if (providerKey === 'bopbop' || providerKey === 'bytestream') {
+    return baseUrl.endsWith('/v1') ? `${baseUrl}/models` : `${baseUrl}/v1/models`
+  }
   return `${baseUrl}/models`
 }
 
@@ -81,12 +92,12 @@ export async function discoverProviderTextModels(providerId: string): Promise<Di
     ? listOpenLuxCatalogModels()
     : providerKey === 'kuaizi'
       ? listKuaiziCatalogModels()
-      : providerKey === 'huimengi'
-        ? listHuimengiCatalogModels()
-        : providerKey === 'ailink'
-          ? listAilinkCatalogModels()
-          : providerKey === 'topenrouter'
-            ? listTopenrouterCatalogModels()
+      : providerKey === 'topenrouter'
+        ? listTopenrouterCatalogModels()
+        : providerKey === 'bopbop'
+          ? listBopbopCatalogModels()
+          : providerKey === 'bytestream'
+            ? listBytestreamCatalogModels()
             : null
   if (catalog) {
     const models = catalog.map((model): ServiceConfigModel => ({
