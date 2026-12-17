@@ -48,7 +48,9 @@ import {
 import {
   BOPBOP_DEFAULT_BASE_URL,
   buildBopbopUrl,
+  extractBopbopErrorDetails,
   fetchBopbopContentResponse,
+  requestBopbop,
 } from '@/lib/providers/bopbop/client'
 import { formatBopbopExternalId } from '@/lib/providers/bopbop/external-id'
 import { generateBopbopImage } from '@/lib/providers/bopbop/image'
@@ -158,6 +160,51 @@ describe('BopBop provider catalog, contract & error sanitization', () => {
     expect(clean).toContain('GENERATION_SERVICE_HTTP_ERROR(401)')
     expect(clean).toContain('[已隐藏上游任务标识]')
     expect(clean).toContain('[已隐藏服务地址]')
+  })
+
+  it('extracts nested error detail, param, string detail, and requestId while keeping sanitization', () => {
+    const nested = extractBopbopErrorDetails(
+      {
+        error: {
+          code: 'invalid_request',
+          message: 'bad input',
+          detail: 'reference image too large',
+          param: 'references[0]',
+        },
+      },
+      'fallback',
+      new Headers({ 'x-request-id': 'req_hdr_123' }),
+    )
+    expect(nested.errorCode).toBe('invalid_request')
+    expect(nested.requestId).toBe('req_hdr_123')
+    expect(nested.message).toContain('invalid_request: bad input (reference image too large) [param: references[0]] [req: req_hdr_123]')
+
+    const strDetail = extractBopbopErrorDetails({ detail: 'upstream gateway timeout', request_id: 'req_body_456' }, 'fallback')
+    expect(strDetail.requestId).toBe('req_body_456')
+    expect(strDetail.message).toBe('upstream gateway timeout [req: req_body_456]')
+
+    const objDetail = extractBopbopErrorDetails({
+      detail: { error_code: 'queue_full', message: 'busy', reason: 'worker pool exhausted' },
+    }, 'fallback')
+    expect(objDetail.errorCode).toBe('queue_full')
+    expect(objDetail.message).toBe('queue_full: busy (worker pool exhausted)')
+  })
+
+  it('includes sanitized body snippet and requestId on non-JSON HTTP errors', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('<html>502 Bad Gateway at https://bopbop.tv/v1?k=1</html>', {
+      status: 502,
+      headers: { 'x-request-id': 'req_502_html' },
+    })))
+    try {
+      await expect(requestBopbop({
+        apiKey: TEST_API_KEY,
+        path: '/v1/videos',
+        method: 'POST',
+        body: { model: 'happywan-nv' },
+      })).rejects.toThrow(/BOPBOP_RESPONSE_INVALID_JSON: HTTP 502.*502 Bad Gateway.*\[req: req_502_html\]/)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

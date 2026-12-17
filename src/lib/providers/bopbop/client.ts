@@ -1,6 +1,9 @@
 import { sanitizePublicError } from '@/lib/errors/sanitize-public-error'
+import { createScopedLogger } from '@/lib/logging/core'
 
 export const BOPBOP_DEFAULT_BASE_URL = 'https://bopbop.tv'
+
+const bopbopLogger = createScopedLogger({ module: 'providers.bopbop' })
 
 export type JsonRecord = Record<string, unknown>
 
@@ -56,6 +59,34 @@ export class BopbopHttpError extends Error {
   }
 }
 
+function safeUrlPath(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).pathname
+  } catch {
+    return rawUrl.split('?')[0] || rawUrl
+  }
+}
+
+function readDetailText(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  const rec = asRecord(value)
+  if (!rec) return ''
+  return readString(rec.message) || readString(rec.reason) || readString(rec.detail) || ''
+}
+
+function formatErrorWithRequestId(message: string, requestId?: string): string {
+  const clean = sanitizePublicError(message)
+  if (!requestId || clean.includes(requestId)) return clean
+  return `${clean} [req: ${requestId}]`
+}
+
+function extractNetworkCauseCode(error: unknown): string {
+  if (!(error instanceof Error)) return ''
+  const cause = (error as Error & { cause?: unknown }).cause
+  const rec = asRecord(cause)
+  return readString(rec?.code) || readString((error as unknown as JsonRecord).code)
+}
+
 export function extractBopbopErrorDetails(
   payload: unknown,
   fallback: string,
@@ -66,41 +97,63 @@ export function extractBopbopErrorDetails(
   requestId?: string
 } {
   const root = asRecord(payload)
-  const requestId = readString(root?.request_id) || readString(headers?.get('x-request-id')) || undefined
   const nestedError = asRecord(root?.error)
+  const detailObj = asRecord(root?.detail)
+  const requestId = readString(root?.request_id)
+    || readString(root?.requestId)
+    || readString(nestedError?.request_id)
+    || readString(detailObj?.request_id)
+    || readString(headers?.get('x-request-id'))
+    || readString(headers?.get('x-bopbop-request-id'))
+    || undefined
+
   if (nestedError) {
-    const code = readString(nestedError.code) || undefined
-    const msg = readString(nestedError.message) || code || fallback
+    const code = readString(nestedError.code) || readString(nestedError.type) || undefined
+    const baseMsg = readString(nestedError.message) || code || fallback
+    const extra = readDetailText(nestedError.detail) || readString(nestedError.reason)
+    const param = readString(nestedError.param)
+    const withExtra = extra && !baseMsg.includes(extra) ? `${baseMsg} (${extra})` : baseMsg
+    const withParam = param && !withExtra.includes(param) ? `${withExtra} [param: ${param}]` : withExtra
+    const rawMsg = code && withParam !== code && !withParam.includes(code) ? `${code}: ${withParam}` : withParam
     return {
-      message: sanitizePublicError(code && msg !== code && !msg.includes(code) ? `${code}: ${msg}` : msg),
+      message: formatErrorWithRequestId(rawMsg, requestId),
       errorCode: code,
       requestId,
     }
   }
-  const detail = asRecord(root?.detail)
-  if (detail) {
-    const code = readString(detail.error_code) || readString(detail.code) || undefined
-    const msg = readString(detail.message) || code || fallback
+
+  if (detailObj) {
+    const code = readString(detailObj.error_code) || readString(detailObj.code) || undefined
+    const baseMsg = readString(detailObj.message) || code || fallback
+    const extra = readDetailText(detailObj.detail) || readString(detailObj.reason)
+    const withExtra = extra && !baseMsg.includes(extra) ? `${baseMsg} (${extra})` : baseMsg
+    const rawMsg = code && withExtra !== code && !withExtra.includes(code) ? `${code}: ${withExtra}` : withExtra
     return {
-      message: sanitizePublicError(msg),
+      message: formatErrorWithRequestId(rawMsg, requestId),
       errorCode: code,
       requestId,
     }
   }
-  const topLevelMessage = readString(root?.message) || readString(root?.error_message) || readString(root?.error)
-  const topLevelCode = readString(root?.code) || undefined
+
+  const detailText = readString(root?.detail)
+  const topLevelMessage = readString(root?.message)
+    || readString(root?.error_message)
+    || readString(root?.error_description)
+    || readString(root?.error)
+    || detailText
+  const topLevelCode = readString(root?.code) || readString(root?.error_code) || undefined
   if (topLevelMessage || topLevelCode) {
     const rawMsg = topLevelCode && topLevelMessage && !topLevelMessage.includes(topLevelCode)
       ? `${topLevelCode}: ${topLevelMessage}`
       : (topLevelMessage || topLevelCode || fallback)
     return {
-      message: sanitizePublicError(rawMsg),
+      message: formatErrorWithRequestId(rawMsg, requestId),
       errorCode: topLevelCode,
       requestId,
     }
   }
   return {
-    message: sanitizePublicError(fallback),
+    message: formatErrorWithRequestId(fallback, requestId),
     requestId,
   }
 }
@@ -109,15 +162,33 @@ function isTimeoutOrAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
 }
 
-async function readJsonResponse(response: Response): Promise<unknown> {
+async function readJsonResponse(response: Response, context: { method: string; path: string }): Promise<unknown> {
   const text = await response.text().catch(() => '')
   if (!text) return {}
   try {
     return JSON.parse(text) as unknown
   } catch {
-    throw new BopbopHttpError(`BOPBOP_RESPONSE_INVALID_JSON: HTTP ${response.status}`, {
+    const requestId = readString(response.headers.get('x-request-id'))
+      || readString(response.headers.get('x-bopbop-request-id'))
+      || undefined
+    const rawSnippet = text.replace(/\s+/g, ' ').trim().slice(0, 240)
+    const cleanSnippet = rawSnippet ? sanitizePublicError(rawSnippet) : ''
+    bopbopLogger.warn({
+      action: 'bopbop.http.invalid_json',
+      message: `BopBop returned non-JSON response (HTTP ${response.status})`,
+      details: {
+        method: context.method,
+        path: context.path,
+        status: response.status,
+        requestId,
+        bodySnippet: rawSnippet,
+      },
+    })
+    const suffix = cleanSnippet ? ` (${cleanSnippet})` : ''
+    const reqSuffix = requestId ? ` [req: ${requestId}]` : ''
+    throw new BopbopHttpError(`BOPBOP_RESPONSE_INVALID_JSON: HTTP ${response.status}${suffix}${reqSuffix}`, {
       status: response.status,
-      requestId: readString(response.headers.get('x-request-id')) || undefined,
+      requestId,
     })
   }
 }
@@ -130,6 +201,7 @@ async function executeBopbopFetch(input: {
   timeoutMs: number
   signal?: AbortSignal
 }): Promise<unknown> {
+  const path = safeUrlPath(input.url)
   let response: Response
   try {
     response = await fetch(input.url, {
@@ -140,21 +212,56 @@ async function executeBopbopFetch(input: {
     })
   } catch (error) {
     if (isTimeoutOrAbortError(error)) {
+      bopbopLogger.warn({
+        action: 'bopbop.http.timeout',
+        message: 'BopBop request timed out or aborted',
+        details: {
+          method: input.method,
+          path,
+          timeoutMs: input.timeoutMs,
+          errorName: error instanceof Error ? error.name : 'TimeoutError',
+        },
+      })
       const timeoutError = new Error('BOPBOP_REQUEST_TIMEOUT')
       timeoutError.name = error instanceof Error ? error.name : 'TimeoutError'
       throw timeoutError
     }
     const message = error instanceof Error ? error.message : String(error)
-    const networkError = new Error(`BOPBOP_NETWORK_ERROR: ${sanitizePublicError(message)}`)
+    const causeCode = extractNetworkCauseCode(error)
+    bopbopLogger.warn({
+      action: 'bopbop.http.network_error',
+      message: 'BopBop network request failed',
+      details: {
+        method: input.method,
+        path,
+        errorName: error instanceof Error ? error.name : 'Error',
+        causeCode: causeCode || undefined,
+        errorMessage: message,
+      },
+    })
+    const codeSuffix = causeCode ? ` [${causeCode}]` : ''
+    const networkError = new Error(`BOPBOP_NETWORK_ERROR: ${sanitizePublicError(message)}${codeSuffix}`)
     if (error instanceof Error && error.name === 'TypeError') {
       networkError.name = 'TypeError'
     }
     throw networkError
   }
 
-  const payload = await readJsonResponse(response)
+  const payload = await readJsonResponse(response, { method: input.method, path })
   if (!response.ok) {
     const details = extractBopbopErrorDetails(payload, response.statusText || 'request failed', response.headers)
+    bopbopLogger.warn({
+      action: 'bopbop.http.error',
+      message: `BopBop HTTP ${response.status}`,
+      errorCode: details.errorCode,
+      details: {
+        method: input.method,
+        path,
+        status: response.status,
+        requestId: details.requestId,
+        payload,
+      },
+    })
     throw new BopbopHttpError(
       `BOPBOP_HTTP_ERROR(${response.status}): ${details.message}`,
       {

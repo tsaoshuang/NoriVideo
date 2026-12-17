@@ -1,6 +1,7 @@
 import { getProviderConfig } from '@/lib/api-config'
 import type { PollResult } from '@/lib/async-poll'
 import { sanitizePublicError } from '@/lib/errors/sanitize-public-error'
+import { createScopedLogger } from '@/lib/logging/core'
 import { pickVideoResultMetadata } from '@/lib/video-result'
 import {
   BopbopHttpError,
@@ -13,6 +14,8 @@ import {
   resolveBopbopVideoDownloadTarget,
 } from './client'
 import { decodeBopbopExternalToken } from './external-id'
+
+const bopbopPollLogger = createScopedLogger({ module: 'providers.bopbop.poll' })
 
 function isTransientPollError(error: unknown): boolean {
   if (error instanceof BopbopHttpError) {
@@ -56,6 +59,19 @@ export async function queryBopbopTaskStatus(input: {
     const status = readString(record.status).toLowerCase()
     if (status === 'failed' || status === 'cancelled' || status === 'canceled' || status === 'expired') {
       const details = extractBopbopErrorDetails(record, `BopBop task ${status}`)
+      bopbopPollLogger.warn({
+        action: 'bopbop.poll.failed',
+        message: 'BopBop upstream task failed',
+        errorCode: details.errorCode,
+        details: {
+          taskId: input.taskId,
+          upstreamStatus: status,
+          requestId: details.requestId,
+          error: record.error,
+          detail: record.detail,
+          metadata: record.metadata,
+        },
+      })
       return {
         status: 'failed',
         error: details.message,
@@ -94,6 +110,17 @@ export async function queryBopbopTaskStatus(input: {
     }
   } catch (error) {
     if (isTransientPollError(error)) {
+      bopbopPollLogger.warn({
+        action: 'bopbop.poll.transient_error',
+        message: 'BopBop poll hit transient error, keeping task pending',
+        errorCode: error instanceof BopbopHttpError ? error.errorCode : undefined,
+        details: {
+          taskId: input.taskId,
+          status: error instanceof BopbopHttpError ? error.status : undefined,
+          requestId: error instanceof BopbopHttpError ? error.requestId : undefined,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        },
+      })
       return { status: 'pending' }
     }
     return {
