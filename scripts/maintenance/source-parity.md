@@ -24,4 +24,18 @@ python3 -B maintenance/source_parity.py maintenance/source-parity.json --strict
 
 ## 隔离构建
 
-在空目录解包已核对的 Git 提交，使用 `npm ci --ignore-scripts`、`node scripts/batch-workflow/sync-builtin-skill-packages.mjs --check` 和 `npm run build`。另用仓库 Dockerfile 构建镜像，必要时用 `DEBIAN_MIRROR_HOST` 指定 Debian 镜像站。用 `docker run --rm --network none --entrypoint sh IMAGE -ec 'python3 -I -B -c "import json" && node --check dist/worker.js && test -s .next/BUILD_ID'` 验证。不要向构建目录复制生产凭据。此检查不替代带独立数据库和运行配置的恢复演练。
+在仓库根目录指定已核对的提交。Docker 使用 `.dockerignore` 的生产文件范围。若在本机复核，下面的命令会在独立目录按生产范围提取源码，保留应用的完整类型检查。不要向构建目录复制生产凭据。完整仓库的 `npm run typecheck` 还会检查测试夹具，需单独报告结果。
+
+```sh
+set -euo pipefail
+ref=$(git rev-parse --verify "${REF:-HEAD}^{commit}")
+out=$(mktemp -d)
+git archive "$ref" -- . ':(exclude)tests' | tar -x -C "$out"
+cd "$out"
+npm ci --ignore-scripts --no-audit --no-fund
+node scripts/batch-workflow/sync-builtin-skill-packages.mjs --check
+NEXT_TELEMETRY_DISABLED=1 npm run build
+node --check dist/worker.js
+```
+
+另用仓库 Dockerfile 构建镜像，必要时用 `DEBIAN_MIRROR_HOST` 指定 Debian 镜像站。用 `docker run --rm --network none --entrypoint sh IMAGE -ec 'python3 -I -B -c "import json" && node --check dist/worker.js && test -s .next/BUILD_ID'` 验证。此检查不替代带独立数据库和运行配置的恢复演练。
