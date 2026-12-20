@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
   API_HANDLER_ALLOWLIST,
@@ -6,6 +7,25 @@ import {
 } from '../../../scripts/guards/api-route-contract-guard.mjs'
 
 describe('api route contract guard', () => {
+  it('requires the personal account and recovery checks in their own handlers', () => {
+    const path = 'src/app/api/auth/personal-password/route.ts'
+    const code = readFileSync(path, 'utf8')
+    expect(inspectRouteContract(path, code)).toEqual([])
+    for (const check of ['getAuthSession', 'currentAccount', 'checkRateLimit', 'consumeSmsCaptchaTicket', 'verifyAndConsumeSmsCode']) {
+      expect(inspectRouteContract(path, code.replace(`await ${check}(`, `await other(`)), check).not.toEqual([])
+    }
+    expect(inspectRouteContract(path, code + '\nexport const PATCH = POST')).not.toEqual([])
+  })
+
+  it('permits only the dedicated GET status route', () => {
+    const path = 'src/app/api/system/availability/route.ts'
+    const code = readFileSync(path, 'utf8')
+    expect(inspectRouteContract(path, code)).toEqual([])
+    expect(inspectRouteContract(path, code.replace('await availability()', 'null'))).not.toEqual([])
+    expect(inspectRouteContract(path, code + '\nexport { GET as POST }')).not.toEqual([])
+    expect(inspectRouteContract('src/app/api/system/private/route.ts', code)).not.toEqual([])
+  })
+
   it('allows explicit public and framework-managed exceptions', () => {
     expect(API_HANDLER_ALLOWLIST.has('src/app/api/auth/[...nextauth]/route.ts')).toBe(true)
     expect(PUBLIC_ROUTE_ALLOWLIST.has('src/app/api/system/boot-id/route.ts')).toBe(false)

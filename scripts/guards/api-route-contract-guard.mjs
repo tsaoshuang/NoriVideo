@@ -173,7 +173,56 @@ function hasRequiredAuth(relPath, content) {
   return AUTH_CALL_PATTERNS.some((pattern) => pattern.test(content))
 }
 
+// These two routes use dedicated flows. Keep exceptions scoped to the exact
+// exports and imported calls, without making either path a blanket allowlist.
+function dedicatedContract(relPath, content) {
+  const status = relPath === 'src/app/api/system/availability/route.ts'
+  if (!status && relPath !== 'src/app/api/auth/personal-password/route.ts') return null
+  const source = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true)
+  const imports = new Map()
+  const exports = new Map()
+  for (const stmt of source.statements) {
+    if (ts.isImportDeclaration(stmt) && !stmt.importClause?.isTypeOnly) {
+      const bindings = stmt.importClause?.namedBindings
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const item of bindings.elements) if (!item.isTypeOnly && !item.propertyName) {
+          imports.set(item.name.text, stmt.moduleSpecifier.text)
+        }
+      }
+    }
+    if (ts.isExportDeclaration(stmt) || ts.isExportAssignment(stmt)) return false
+    if (!stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)) continue
+    if (ts.isFunctionDeclaration(stmt)) exports.set(stmt.name?.text, stmt)
+    else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) exports.set(decl.name.getText(), decl.initializer)
+    } else return false
+  }
+  function awaitsCall(node, name, module) {
+    if (!node || (module && imports.get(name) !== module)) return false
+    if (ts.isAwaitExpression(node) && ts.isCallExpression(node.expression)
+      && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === name) return true
+    return ts.forEachChild(node, child => awaitsCall(child, name, module)) || false
+  }
+  const get = exports.get('GET')
+  if (status) {
+    return [...exports.keys()].every(key => ['dynamic', 'GET'].includes(key))
+      && !!get && ts.isFunctionDeclaration(get) && get.parameters.length === 0
+      && awaitsCall(get.body, 'availability', '@/lib/system/maintenance')
+  }
+  const post = exports.get('POST')
+  const account = source.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'currentAccount')
+  return exports.size === 2 && [get, post].every(handler => handler && ts.isCallExpression(handler)
+    && handler.expression.getText() === 'apiHandler' && imports.get('apiHandler') === '@/lib/api-errors'
+    && awaitsCall(handler.arguments[0], 'currentAccount'))
+    && awaitsCall(account?.body, 'getAuthSession', '@/lib/api-auth')
+    && awaitsCall(post, 'checkRateLimit', '@/lib/rate-limit')
+    && awaitsCall(post, 'consumeSmsCaptchaTicket', '@/lib/auth/slider-captcha')
+    && awaitsCall(post, 'verifyAndConsumeSmsCode', '@/lib/auth/personal-signup')
+}
+
 export function inspectRouteContract(relPath, content) {
+  const dedicated = dedicatedContract(relPath, content)
+  if (dedicated !== null) return dedicated ? [] : [`${relPath} invalid dedicated route contract`]
   const violations = []
 
   if (!API_HANDLER_ALLOWLIST.has(relPath) && !hasApiHandlerWrapper(content)) {

@@ -50,7 +50,7 @@ ARG DEBIAN_MIRROR_HOST=""
 # Install runtime media tools used by canvas video enhancement / subtitle erasing.
 RUN if [ -n "$DEBIAN_MIRROR_HOST" ]; then sed -i "s|deb.debian.org|$DEBIAN_MIRROR_HOST|g" /etc/apt/sources.list.d/debian.sources; fi \
 	&& apt-get update \
-	&& apt-get install -y --no-install-recommends ca-certificates ffmpeg openssl tini \
+	&& apt-get install -y --no-install-recommends ca-certificates ffmpeg openssl python3 tini \
 	&& rm -rf /var/lib/apt/lists/*
 
 # ---- 只安装生产依赖 ----
