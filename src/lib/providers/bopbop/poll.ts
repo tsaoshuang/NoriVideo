@@ -18,6 +18,12 @@ import { decodeBopbopExternalToken } from './external-id'
 
 const bopbopPollLogger = createScopedLogger({ module: 'providers.bopbop.poll' })
 
+function isPermanentInvalid404(error: BopbopHttpError): boolean {
+  const code = error.errorCode || ''
+  if (/invalid|malformed|bad_request|validation|unsupported/i.test(code)) return true
+  return /invalid[\s_-]*(?:task|id|param|request)/i.test(error.message)
+}
+
 function isTransientPollError(error: unknown): boolean {
   if (error instanceof BopbopHttpError) {
     return (error.status === 200 && error.message.startsWith('BOPBOP_RESPONSE_INVALID_JSON'))
@@ -103,6 +109,28 @@ export async function queryBopbopTaskStatus(input: Task): Promise<PollResult> {
       }),
     }
   } catch (error) {
+    if (error instanceof BopbopHttpError && error.status === 404 && !isPermanentInvalid404(error)) {
+      const sanitizedError = sanitizePublicError(error.message)
+      bopbopPollLogger.warn({
+        action: 'bopbop.poll.status_404',
+        message: 'BopBop status poll returned 404, treating as temporarily unavailable',
+        errorCode: error.errorCode,
+        details: {
+          taskId: input.taskId,
+          stage: 'status_poll',
+          status: 404,
+          requestId: error.requestId,
+          errorMessage: sanitizedError,
+        },
+      })
+      return {
+        status: 'pending',
+        transient: true,
+        httpStatus: 404,
+        retryAfterMs: error.retryAfterMs,
+        error: sanitizedError,
+      }
+    }
     if (isTransientPollError(error)) {
       bopbopPollLogger.warn({
         action: 'bopbop.poll.transient_error',
@@ -110,9 +138,10 @@ export async function queryBopbopTaskStatus(input: Task): Promise<PollResult> {
         errorCode: error instanceof BopbopHttpError ? error.errorCode : undefined,
         details: {
           taskId: input.taskId,
+          stage: 'status_poll',
           status: error instanceof BopbopHttpError ? error.status : undefined,
           requestId: error instanceof BopbopHttpError ? error.requestId : undefined,
-          errorMessage: error instanceof Error ? error.message : String(error),
+          errorMessage: sanitizePublicError(error instanceof Error ? error.message : String(error)),
         },
       })
       return {

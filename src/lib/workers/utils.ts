@@ -102,6 +102,9 @@ function normalizeExternalId(result: {
   throw new Error(`ASYNC_EXTERNAL_ID_MISSING: async ${mediaType} task returned without standard externalId`)
 }
 
+const BOPBOP_STATUS_404_MAX_ATTEMPTS = 6
+const BOPBOP_STATUS_404_WINDOW_MS = 90_000
+
 export async function waitExternalResult(
   job: Job<TaskJobData>,
   externalId: string,
@@ -112,6 +115,8 @@ export async function waitExternalResult(
   const isBopbop = externalId.startsWith('BOPBOP:VIDEO:')
   const intervalMs = isBopbop ? 5_000 : opts?.intervalMs ?? DEFAULT_POLL_INTERVAL_MS
   let backoff = intervalMs
+  let consecutiveStatus404 = 0
+  let status404StartedAt: number | null = null
   const progressStart = opts?.progressStart ?? 40
   const progressEnd = opts?.progressEnd ?? 90
   const startAt = Date.now()
@@ -180,6 +185,31 @@ export async function waitExternalResult(
         },
       })
       throw new Error(status.error || `External task failed: ${externalId}`)
+    }
+
+    if (isBopbop && status.httpStatus === 404) {
+      consecutiveStatus404 += 1
+      if (status404StartedAt === null) status404StartedAt = Date.now()
+      const status404ElapsedMs = Date.now() - status404StartedAt
+      if (consecutiveStatus404 >= BOPBOP_STATUS_404_MAX_ATTEMPTS || status404ElapsedMs >= BOPBOP_STATUS_404_WINDOW_MS) {
+        const message = `NOT_FOUND: ${status.error || 'BOPBOP_HTTP_ERROR(404): Not Found'}`
+        logger.error({
+          message,
+          errorCode: 'NOT_FOUND',
+          retryable: false,
+          durationMs: Date.now() - startAt,
+          details: {
+            externalId,
+            stage: 'status_poll',
+            consecutiveStatus404,
+            status404ElapsedMs,
+          },
+        })
+        throw new Error(message)
+      }
+    } else {
+      consecutiveStatus404 = 0
+      status404StartedAt = null
     }
 
     const elapsed = Date.now() - startAt
