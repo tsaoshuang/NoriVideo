@@ -102,6 +102,9 @@ function normalizeExternalId(result: {
   throw new Error(`ASYNC_EXTERNAL_ID_MISSING: async ${mediaType} task returned without standard externalId`)
 }
 
+const BOPBOP_STATUS_404_MAX_ATTEMPTS = 6
+const BOPBOP_STATUS_404_WINDOW_MS = 90_000
+
 export async function waitExternalResult(
   job: Job<TaskJobData>,
   externalId: string,
@@ -112,10 +115,30 @@ export async function waitExternalResult(
   const isBopbop = externalId.startsWith('BOPBOP:VIDEO:')
   const intervalMs = isBopbop ? 5_000 : opts?.intervalMs ?? DEFAULT_POLL_INTERVAL_MS
   let backoff = intervalMs
+  let consecutiveStatus404 = 0
+  let status404StartedAt: number | null = null
+  let lastStatus404Error: string | undefined
   const progressStart = opts?.progressStart ?? 40
   const progressEnd = opts?.progressEnd ?? 90
   const startAt = Date.now()
   const logger = scopedWorkerUtilLogger(job, 'worker.external.poll')
+
+  const throwBopbopStatus404NotFound = (errorText: string | undefined, status404ElapsedMs: number): never => {
+    const message = `NOT_FOUND: ${errorText || 'BOPBOP_HTTP_ERROR(404): Not Found'}`
+    logger.error({
+      message,
+      errorCode: 'NOT_FOUND',
+      retryable: false,
+      durationMs: Date.now() - startAt,
+      details: {
+        externalId,
+        stage: 'status_poll',
+        consecutiveStatus404,
+        status404ElapsedMs,
+      },
+    })
+    throw new Error(message)
+  }
 
   logger.info({
     message: 'external poll started',
@@ -129,6 +152,12 @@ export async function waitExternalResult(
   await trySetTaskExternalId(job.data.taskId, externalId)
 
   while (Date.now() - startAt <= timeoutMs) {
+    if (isBopbop && status404StartedAt !== null) {
+      const status404ElapsedMs = Date.now() - status404StartedAt
+      if (status404ElapsedMs >= BOPBOP_STATUS_404_WINDOW_MS) {
+        throwBopbopStatus404NotFound(lastStatus404Error, status404ElapsedMs)
+      }
+    }
     await assertTaskActive(job, 'polling_external')
     let status: PollResult
     try {
@@ -182,6 +211,20 @@ export async function waitExternalResult(
       throw new Error(status.error || `External task failed: ${externalId}`)
     }
 
+    if (isBopbop && status.httpStatus === 404) {
+      consecutiveStatus404 += 1
+      lastStatus404Error = status.error
+      if (status404StartedAt === null) status404StartedAt = Date.now()
+      const status404ElapsedMs = Date.now() - status404StartedAt
+      if (consecutiveStatus404 >= BOPBOP_STATUS_404_MAX_ATTEMPTS || status404ElapsedMs >= BOPBOP_STATUS_404_WINDOW_MS) {
+        throwBopbopStatus404NotFound(lastStatus404Error, status404ElapsedMs)
+      }
+    } else {
+      consecutiveStatus404 = 0
+      status404StartedAt = null
+      lastStatus404Error = undefined
+    }
+
     const elapsed = Date.now() - startAt
     const ratio = Math.max(0, Math.min(1, elapsed / timeoutMs))
     const progress = progressStart + Math.floor((progressEnd - progressStart) * ratio)
@@ -189,6 +232,12 @@ export async function waitExternalResult(
     await assertTaskActive(job, 'polling_external_wait')
     const delay = status.transient ? Math.max(intervalMs, status.retryAfterMs ?? backoff) : intervalMs
     backoff = status.transient ? Math.min(backoff * 2, 30_000) : intervalMs
+    if (isBopbop && status.httpStatus === 404 && status404StartedAt !== null) {
+      const nextStatus404ElapsedMs = Date.now() - status404StartedAt + delay
+      if (nextStatus404ElapsedMs >= BOPBOP_STATUS_404_WINDOW_MS) {
+        throwBopbopStatus404NotFound(lastStatus404Error, Date.now() - status404StartedAt)
+      }
+    }
     if (Date.now() - startAt + delay > timeoutMs) break
     await sleep(delay)
   }
