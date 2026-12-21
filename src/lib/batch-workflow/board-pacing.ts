@@ -21,7 +21,7 @@ export function pacingError(p: StoryboardStageParams, allowed?: number[]) {
 }
 
 export function clipPlan(p: StoryboardStageParams, options: number[], seconds: number) {
-  const allowed = [...options].sort((a, b) => a - b)
+  const allowed = [...new Set(options.filter(n=>Number.isFinite(n)&&n>0))].sort((a, b) => a - b)
   const high = allowed.at(-1) ?? 0
   const lo = p.clipStrategy === 'range' ? (p.clipMinSec ?? 0) : Math.ceil((high * 2) / 3)
   const hi = p.clipStrategy === 'range' ? (p.clipMaxSec ?? high) : high
@@ -45,7 +45,7 @@ export function pacingInstruction(p: StoryboardStageParams, allowed: number[], s
   const { preferred, estimate } = clipPlan(p, allowed, seconds)
   return [
     target,
-    `每条 shot 对应一次视频生成。优先选择 ${preferred.join('、')} 秒。`,
+    `每条 shot 对应一次视频生成。单镜上限不是必须填满的时长；连续剧情优先选择 ${preferred.join('、')} 秒。先编排全剧连续片段，再按场景分配执行请求；技术分段和上游小镜不等于独立视频。`,
     estimate && !p.targetShotCount ? `按时长估算约 ${estimate} 个生成片段，按剧情调整。` : '',
     '将连续剧情组织成多切镜片段，保留内部小镜头，在 videoPrompt 内用从零开始的连续时间码写明每个小镜的切点、景别、动作和原声。跨场合并标注 sceneEndIndex。转场、剧情转折、素材引用限制或收尾可用较短合法时长。不得跨越不连续的场景强行合并，不删减台词或压缩到无法表演。',
   ].join('')

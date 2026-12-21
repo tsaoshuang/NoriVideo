@@ -5381,6 +5381,16 @@ export function BatchWorkflowClient({
                       <WithElapsedSeconds active={isStageLlmRunning('storyboard')}>
                         {(elapsed) => (
                           <Stage4StoryboardView
+                            pacingControl={async body => {
+                              if (activeRevisionItemRef.current?.revision !== activeItem.revision || activeItemIdRef.current !== activeItem.id || activeStageDirtyRef.current) throw Error('请先保存当前分镜，再分析或合并。')
+                              const response=await apiFetch(`/api/batch-workflow/runs/${encodeURIComponent(activeRun.id)}/items/${encodeURIComponent(activeItem.id)}/pacing`,{
+                                method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(withExpectedRevision(body,activeItem)),
+                              })
+                              if(!response.ok) throw await readWorkflowMutationError(response,'时长分析或合并失败','generic')
+                              const result=await response.json()
+                              if(result.run) syncRunState(result.run,activeItem.id,{preserveDirtyDraft:true})
+                              return result
+                            }}
                             refinement={activeStageSkill && nextEngine === 'package_agent' && supportsRefinement(activeStageSkill) ? {
                               skill:activeStageSkill,
                               submit:async override => {

@@ -61,9 +61,13 @@ export interface StoryboardVideoCapabilities {
   durationOptions?: number[]
 }
 
+import { requiresPacingReview } from '@/lib/batch-workflow/shot-refinement'
+import { mergeKey } from '@/lib/batch-workflow/board-merge'
+import { BoardPacingPanel, type PacingControl } from '../BoardPacingPanel'
 import { RefinementPanel, type RefinementControl } from '../RefinementPanel'
 
 export interface Stage4StoryboardViewProps {
+  pacingControl?: PacingControl
   refinement?: RefinementControl
   item: BatchItemDTO
   assetsArtifact: AssetsArtifact | null
@@ -176,6 +180,7 @@ function parseStage4SavedDurationCap(
 
 export const Stage4StoryboardView = memo(function Stage4StoryboardView({
   refinement,
+  pacingControl,
   item,
   assetsArtifact,
   hasUpstreamScript,
@@ -209,6 +214,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
   simpleMode = false,
   hasBottomActionBar = false,
 }: Stage4StoryboardViewProps) {
+  const [pacingBusy, setPacingBusy] = useState(false)
   const [draft, setDraft] = useState<StoryboardArtifact | null>(artifact)
   const [dirty, setDirty] = useState(false)
   const [stageError, setStageError] = useState<{ kind: 'save' | 'run'; message: string } | null>(null)
@@ -294,6 +300,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
     itemId: item.id,
     isTrialView,
   })
+  const [mergePending, setMergePending] = useState(false)
   const prevRunningRef = useRef(running)
   const lastSyncNonceRef = useRef(draftSyncNonce)
 
@@ -859,7 +866,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
   const diagnostics = useMemo(()=>draft ? currentBoardWarnings(item,draft.shots,tracks) : [],[draft,item,tracks])
   const currentReview = draft && check && !isTrialView && check.key===boardKey(item,draft.shots) ? check : null
   return (
-    <div className="wf-stage-root" data-stage="storyboard">
+    <div className="wf-stage-root" data-stage="storyboard" inert={pacingBusy || undefined} aria-busy={pacingBusy}>
       {draft ? (
         <div ref={toolbarRef} className={`wf-stage-toolbar${toolbarStuck ? ' is-stuck' : ''}`}>
           <div className="wf-stage-toolbar-info">
@@ -1201,7 +1208,9 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
         )
       })()}
 
-      {!isTrialView && refinement && <RefinementPanel key={`${item.id}:${refinement.skill.id}`} item={item} control={refinement} dirty={dirty || saving} running={running}/>}
+      {!isTrialView && pacingControl && artifact && <BoardPacingPanel key={item.id} item={item} submit={async body=>{setPacingBusy(true);try{return await pacingControl(body)}finally{setPacingBusy(false)}}} blocked={dirty || saving || running || stageState.stale || stageState.status !== 'waiting_review'} onPending={setMergePending}/>}
+      {!isTrialView && refinement && requiresPacingReview(refinement.skill) && item.stageOutputs.pacingReviewedKey!==mergeKey(item) && <p>请先分析时长并确认合并，或确认保留当前编排，再进行精细化。</p>}
+      {!isTrialView && refinement && <RefinementPanel key={`${item.id}:${refinement.skill.id}`} item={item} control={refinement} dirty={dirty || saving || mergePending || (requiresPacingReview(refinement.skill) && item.stageOutputs.pacingReviewedKey!==mergeKey(item))} running={running}/>}
       {!isTrialView && <BoardModeControl item={item} mode={stageParams?.boardMode} min={durationBounds.min} max={durationBounds.max}
         params={stageParams ?? {}} update={onUpdateStageParams} shots={draft?.shots.map(s=>s.durationSec)}
         options={videoCapabilities.durationOptions} disabled={running||saving} reviewed={!!currentReview} hasDraft={!!draft} issues={diagnostics.length}
@@ -1337,11 +1346,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
             {draft.shots.map((shot, idx) => {
               const isSelected = selectedShotId === shot.shotId
               const isAdvOpen = expandedAdvancedShotId === shot.shotId
-              const allowedDurationList = buildShotDurationOptionsForCapabilities(
-                durationBounds,
-                undefined,
-                videoCapabilities.durationOptions,
-              )
+              const allowedDurationList = videoCapabilities.durationOptions ?? Array.from({length:durationBounds.max-durationBounds.min+1},(_,i)=>durationBounds.min+i)
               const selectDurationOptions = buildShotDurationOptionsForCapabilities(
                 durationBounds,
                 shot.durationSec,
@@ -1880,11 +1885,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
             const modalIdx = draft.shots.findIndex((s) => s.shotId === promptModalShotId)
             const modalShot = modalIdx >= 0 ? draft.shots[modalIdx] : null
             if (!modalShot) return null
-            const modalAllowedDurationList = buildShotDurationOptionsForCapabilities(
-              durationBounds,
-              undefined,
-              videoCapabilities.durationOptions,
-            )
+            const modalAllowedDurationList = videoCapabilities.durationOptions ?? Array.from({length:durationBounds.max-durationBounds.min+1},(_,i)=>durationBounds.min+i)
             const modalSelectDurationOptions = buildShotDurationOptionsForCapabilities(
               durationBounds,
               modalShot.durationSec,
