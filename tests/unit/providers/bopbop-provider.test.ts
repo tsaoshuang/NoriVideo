@@ -795,7 +795,7 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
     }))
 
     const polled = await pollAsyncTask(externalId, 'user-1')
-    expect(polled).toEqual({
+    expect(polled).toMatchObject({
       status: 'completed',
       resultUrl: 'https://media.cdn.example/final.mp4?sig=xyz',
       videoUrl: 'https://media.cdn.example/final.mp4?sig=xyz',
@@ -803,6 +803,7 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
       resolution: '720p',
       aspectRatio: '16:9',
     })
+    expect(typeof polled.downloadVideo).toBe('function')
     expect(polled.downloadHeaders).toBeUndefined()
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock.mock.calls[0][0]).toBe('https://bopbop.tv/v1/videos/task_999')
@@ -816,6 +817,10 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
       }))
       .mockResolvedValueOnce(redirectResponse('https://bopbop.tv/v1/videos/task_content_1/edge', 302))
       .mockResolvedValueOnce(redirectResponse('https://oss.cdn.example/video.mp4?Expires=123', 302))
+      .mockResolvedValueOnce(new Response(new Uint8Array([4, 5, 6]), {
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': '3' },
+      }))
 
     const externalId = formatBopbopExternalId({
       providerId: 'bopbop',
@@ -830,13 +835,15 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
       modelToken: parsed.modelKeyToken,
     })
 
-    expect(polled).toEqual({
+    expect(polled).toMatchObject({
       status: 'completed',
-      resultUrl: 'https://oss.cdn.example/video.mp4?Expires=123',
-      videoUrl: 'https://oss.cdn.example/video.mp4?Expires=123',
+      resultUrl: 'https://bopbop.tv/v1/videos/task_content_1/content',
+      videoUrl: 'https://bopbop.tv/v1/videos/task_content_1/content',
     })
     expect(polled.downloadHeaders).toBeUndefined()
-    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const videoBuf = await polled.downloadVideo?.(async () => {})
+    expect(videoBuf).toEqual(Buffer.from([4, 5, 6]))
+    expect(fetchMock).toHaveBeenCalledTimes(4)
     expect(fetchMock.mock.calls[1][0]).toBe('https://bopbop.tv/v1/videos/task_content_1/content')
     expect(fetchMock.mock.calls[1][1]).toMatchObject({
       redirect: 'manual',
@@ -846,6 +853,11 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
     expect(fetchMock.mock.calls[2][1]).toMatchObject({
       redirect: 'manual',
       headers: { Authorization: `Bearer ${TEST_API_KEY}` },
+    })
+    expect(fetchMock.mock.calls[3][0]).toBe('https://oss.cdn.example/video.mp4?Expires=123')
+    expect(fetchMock.mock.calls[3][1]).toMatchObject({
+      redirect: 'manual',
+      headers: {},
     })
 
     // Direct content fetch keeps Authorization permanently stripped after cross-origin hop
@@ -860,9 +872,9 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
     })
     expect(downloaded.usedAuth).toBe(false)
     expect(downloaded.finalUrl).toBe('https://bopbop.tv/back-to-origin')
-    expect(fetchMock.mock.calls[3][1].headers).toEqual({ Authorization: `Bearer ${TEST_API_KEY}` })
-    expect(fetchMock.mock.calls[4][1].headers).toEqual({})
+    expect(fetchMock.mock.calls[4][1].headers).toEqual({ Authorization: `Bearer ${TEST_API_KEY}` })
     expect(fetchMock.mock.calls[5][1].headers).toEqual({})
+    expect(fetchMock.mock.calls[6][1].headers).toEqual({})
   })
 
   it('keeps pending on unknown, recovery_required, and transient 503 errors, and sanitizes failure errors', async () => {
@@ -879,7 +891,7 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
 
     fetchMock.mockResolvedValueOnce(jsonResponse({ error: { message: 'upstream busy' } }, 503))
     await expect(queryBopbopTaskStatus({ taskId: 't1', apiKey: TEST_API_KEY }))
-      .resolves.toEqual({ status: 'pending' })
+      .resolves.toEqual({ status: 'pending', transient: true, retryAfterMs: undefined })
 
     fetchMock.mockResolvedValueOnce(jsonResponse({
       status: 'failed',

@@ -46,6 +46,7 @@ import { warmVideoPoster } from '../video-poster-warmup'
 type AnyObj = Record<string, unknown>
 type GeneratedVideo = VideoResultMetadata & {
   url: string
+  videoBuffer?: Buffer
   actualVideoTokens?: number
   downloadHeaders?: Record<string, string>
 }
@@ -527,7 +528,7 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
         options: buildGenerationOptions(normalized, retryPatch),
       })
     }
-    let storageKey = await uploadVideoSourceToCos(generated.url, prefix, asset.id, generated.downloadHeaders)
+    let storageKey = await uploadVideoSourceToCos(generated.videoBuffer ?? generated.url, prefix, asset.id, generated.downloadHeaders)
     const superresolveTarget = readString(payload.superresolveTarget)
     const actualResolution = readString(payload.resolution) || readString(generated.resolution)
     let outputMetadata: Record<string, unknown> = {}

@@ -49,16 +49,12 @@ export function isResumableAsyncExternalId(externalId: string | null | undefined
  * 查询 DB 中任务是否已有 externalId（服务重启后续接轮询用，避免重复提交外部 API）
  */
 export async function getTaskExistingExternalId(taskId: string): Promise<string | null> {
-  try {
-    const task = await prisma.task.findUnique({
-      where: { id: taskId },
-      select: { externalId: true },
-    })
-    const val = task?.externalId?.trim()
-    return val || null
-  } catch {
-    return null
-  }
+  // A failed lookup must never be treated as permission to submit another paid job.
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    select: { externalId: true },
+  })
+  return task?.externalId?.trim() || null
 }
 
 function scopedWorkerUtilLogger(job: Job<TaskJobData>, action: string) {
@@ -113,7 +109,9 @@ export async function waitExternalResult(
   opts?: { timeoutMs?: number; intervalMs?: number; progressStart?: number; progressEnd?: number },
 ) {
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_POLL_TIMEOUT_MS
-  const intervalMs = opts?.intervalMs ?? DEFAULT_POLL_INTERVAL_MS
+  const isBopbop = externalId.startsWith('BOPBOP:VIDEO:')
+  const intervalMs = isBopbop ? 5_000 : opts?.intervalMs ?? DEFAULT_POLL_INTERVAL_MS
+  let backoff = intervalMs
   const progressStart = opts?.progressStart ?? 40
   const progressEnd = opts?.progressEnd ?? 90
   const startAt = Date.now()
@@ -141,7 +139,7 @@ export async function waitExternalResult(
       )
     } catch (error) {
       if (error instanceof AsyncTimeoutError) {
-        status = { status: 'pending' }
+        status = { status: 'pending', transient: isBopbop }
       } else {
         throw error
       }
@@ -152,6 +150,8 @@ export async function waitExternalResult(
       if (!url) {
         throw new Error(`External task completed but no result URL: ${externalId}`)
       }
+      const videoBuffer = await status.downloadVideo?.(() => assertTaskActive(job, 'video_download'))
+      if (videoBuffer) await assertTaskActive(job, 'video_download_complete')
       logger.info({
         message: 'external poll completed',
         durationMs: Date.now() - startAt,
@@ -161,6 +161,7 @@ export async function waitExternalResult(
       })
       return {
         url,
+        ...(videoBuffer ? { videoBuffer } : {}),
         imageUrls: status.imageUrls,
         status,
         ...pickVideoResultMetadata(status),
@@ -186,7 +187,10 @@ export async function waitExternalResult(
     const progress = progressStart + Math.floor((progressEnd - progressStart) * ratio)
     await reportTaskProgress(job, progress, { stage: 'polling_external', externalId })
     await assertTaskActive(job, 'polling_external_wait')
-    await sleep(intervalMs)
+    const delay = status.transient ? Math.max(intervalMs, status.retryAfterMs ?? backoff) : intervalMs
+    backoff = status.transient ? Math.min(backoff * 2, 30_000) : intervalMs
+    if (Date.now() - startAt + delay > timeoutMs) break
+    await sleep(delay)
   }
 
   logger.error({
@@ -602,7 +606,7 @@ export async function resolveVideoSourceFromGeneration(
     }
     pollProgress?: { start?: number; end?: number }
   },
-): Promise<VideoResultMetadata & { url: string; downloadHeaders?: Record<string, string> }> {
+): Promise<VideoResultMetadata & { url: string; videoBuffer?: Buffer; downloadHeaders?: Record<string, string> }> {
   const logger = scopedWorkerUtilLogger(job, 'worker.video.generate_source')
   const startedAt = Date.now()
 
@@ -624,6 +628,7 @@ export async function resolveVideoSourceFromGeneration(
     })
     return {
       url: polled.url,
+      ...(polled.videoBuffer ? { videoBuffer: polled.videoBuffer } : {}),
       ...pickVideoResultMetadata(polled),
       ...(polled.downloadHeaders ? { downloadHeaders: polled.downloadHeaders } : {}),
     }
@@ -747,6 +752,7 @@ export async function resolveVideoSourceFromGeneration(
   })
   return {
     url: polled.url,
+    ...(polled.videoBuffer ? { videoBuffer: polled.videoBuffer } : {}),
     ...pickVideoResultMetadata(polled),
     ...(polled.downloadHeaders ? { downloadHeaders: polled.downloadHeaders } : {}),
   }
