@@ -60,6 +60,7 @@ export function MemberAgentControl({
           instruction: question ? answer.trim() : '',
           smart,
           ...(fresh && control ? {stagedReview:control.value.stagedReview,planBoard:control.value.planBoard,parallelScenes:control.value.parallelScenes} : {}),
+          ...(fresh && control?.value.autoRefine ? {autoRefine:true} : {}),
           ...(question ? { replyTo: question.id } : {}),
           ...(current?.failure ? { resume: true } : {}),
           ...(free ? { assembleOnly: true } : {}),

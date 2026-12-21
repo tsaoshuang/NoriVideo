@@ -61,7 +61,10 @@ export interface StoryboardVideoCapabilities {
   durationOptions?: number[]
 }
 
+import { RefinementPanel, type RefinementControl } from '../RefinementPanel'
+
 export interface Stage4StoryboardViewProps {
+  refinement?: RefinementControl
   item: BatchItemDTO
   assetsArtifact: AssetsArtifact | null
   hasUpstreamScript: boolean
@@ -172,6 +175,7 @@ function parseStage4SavedDurationCap(
 }
 
 export const Stage4StoryboardView = memo(function Stage4StoryboardView({
+  refinement,
   item,
   assetsArtifact,
   hasUpstreamScript,
@@ -1197,6 +1201,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
         )
       })()}
 
+      {!isTrialView && refinement && <RefinementPanel key={`${item.id}:${refinement.skill.id}`} item={item} control={refinement} dirty={dirty || saving} running={running}/>}
       {!isTrialView && <BoardModeControl item={item} mode={stageParams?.boardMode} min={durationBounds.min} max={durationBounds.max}
         params={stageParams ?? {}} update={onUpdateStageParams} shots={draft?.shots.map(s=>s.durationSec)}
         options={videoCapabilities.durationOptions} disabled={running||saving} reviewed={!!currentReview} hasDraft={!!draft} issues={diagnostics.length}

@@ -354,6 +354,68 @@ describe('workflow execution queue and recovery', () => {
     } finally {vi.unstubAllEnvs()}
   })
 
+  it('runs member auto refinement only after the planned board, never submitting video',async()=>{
+    const instructions='S4_REFINE_V1'
+    serviceMock.resolveWorkflowSkill.mockResolvedValue({...skill('storyboard'),persistedPackage:true,packageOrigin:'stored',skillPackage:{files:{'SKILL.md':instructions,'references/seedance-prompt-refinement.md':'member reference'},instructions,frontmatter:{}}})
+    const scenes=Array.from({length:20},(_,i)=>({...scene('人物走向小桌'),sceneIndex:i+1,location:`room ${Math.floor(i/4)}`,durationSec:12}))
+    db.items=[itemRow(0,{currentStage:'storyboard',stageStates:{storyboard:{status:'pending'},script_rewrite:{status:'approved'},asset_extraction:{status:'approved'}},stageOutputs:{script_rewrite:{title:'测试',scenes,fullScriptText:'剧本',estimatedDurationSec:240},asset_extraction:{items:[]}}})]
+    let ranges:any[]=[]
+    llmMock.runModelGatewayTextCompletion.mockImplementation(async ({messages})=>{
+      const user=messages.at(-1).content
+      if (!ranges.length) {
+        ranges=JSON.parse(user).ranges
+        return {content:JSON.stringify({plan:ranges.map(({start,end})=>({start,end,opening:'持笔面向窗户',closing:'背对柜台站好',design:'推近人物侧脸',quote:'人物走向小桌'}))})}
+      }
+      if (user.startsWith('{"operation":"refine_shot"')) {
+        const {locked}=JSON.parse(user)
+        return {content:JSON.stringify({...locked,videoPrompt:`第${locked.shotIndex}镜 0–${locked.durationSec}s\n人物走向小桌。\n镜尾停在桌前。`})}
+      }
+      const start=JSON.parse(user.split('\n').find((line:string)=>line.startsWith('[{"sceneIndex"')))[0].sceneIndex
+      return {content:JSON.stringify({shots:ranges.find(r=>r.start===start).units.map(({sceneIndex:n}:any)=>({shotId:`s${n}`,shotIndex:n,sceneIndex:n,durationSec:12,videoPrompt:`人物走向小桌，镜尾实拍交接点${n}。`,referencedAssetIds:[]}))})}
+    })
+    const args={workspaceOwnerId:'ws-1',actorId:'member',batchRunId:'run-1',itemId:'item-0',stage:'storyboard' as const}
+    await runBatchItemStage({...args,expectedRevision:0,stageParamsOverride:{maxShotDurationSec:45,boardMode:'director',packageAgentV2:{id:'skill-1',version:3,limit:16,serverMaterials:true,smart:true,autoRefine:true,instruction:'',planBoard:true,parallelScenes:true}} as any})
+    const {id,payload}=db.tasks[0]
+    const done=await runBatchItemStage({...args,taskId:id,executionKey:payload.executionKey,refinementSource:payload.refinementSource,stageParamsOverride:payload.stageParamsOverride})
+    expect(done.item.errorMessage).toBeFalsy()
+    const batch=done.item.stageOutputs.refinements?.[0]
+    expect(batch?.entries).toHaveLength(12)
+    expect(batch?.entries.filter(e=>e.status!=='ready')).toEqual([])
+    expect(batch?.source.shots).toEqual(done.item.stageOutputs.storyboard?.shots)
+    expect(db.tasks).toHaveLength(1)
+  })
+
+  it('queues a bound member refinement once, retains source and applies and restores with revision checks',async()=>{
+    const instructions='S4_REFINE_V1'
+    serviceMock.resolveWorkflowSkill.mockResolvedValue({...skill('storyboard'),persistedPackage:true,packageOrigin:'stored',skillPackage:{files:{'SKILL.md':instructions,'references/seedance-prompt-refinement.md':'isolated reference'},instructions,frontmatter:{}}})
+    const locked={shotId:'a',shotIndex:1,durationSec:6,dialogue:'父亲电话画外：“到家了吗？”',referencedAssetIds:[],visualDescription:'仍端着锅'}
+    const original='餐厅，低机位跟拍下摇，仍端着锅。'+locked.dialogue
+    const videoPrompt=`第1镜 0–6s\n低机位跟拍下摇。${locked.dialogue}\n餐厅里，镜尾仍端着黑砂锅。`
+    const board={shots:[{...locked,sceneIndex:1,inputMode:'text',videoPrompt:original}]}
+    db.items=[itemRow(0,{currentStage:'storyboard',status:'waiting_review',stageStates:{storyboard:{status:'waiting_review'},script_rewrite:{status:'approved'},asset_extraction:{status:'approved'}},stageOutputs:{script_rewrite:{fullScriptText:'剧本',scenes:[scene()]},storyboard:board,video_gen:{shots:[]}}})]
+    const args={workspaceOwnerId:'ws-1',actorId:'member',batchRunId:'run-1',itemId:'item-0',stage:'storyboard' as const,forceRerun:true}
+    const options={id:'skill-1',version:3,serverMaterials:true,instruction:'',limit:1,refine:{ids:['a'],note:'低机位'}}
+    const submit=()=>runBatchItemStage({...args,expectedRevision:db.items[0].revision,stageParamsOverride:{packageAgentV2:options} as any})
+    await submit()
+    const {payload,id}=db.tasks.at(-1)
+    await expect(submit()).rejects.toThrow()
+    llmMock.runModelGatewayTextCompletion.mockResolvedValueOnce({content:JSON.stringify({...locked,videoPrompt})})
+    const worker=()=>runBatchItemStage({...args,taskId:id,executionKey:payload.executionKey,refinementSource:payload.refinementSource,stageParamsOverride:payload.stageParamsOverride})
+    const result=await worker()
+    expect(result.item.stageOutputs.refinements?.[0].entries[0]).toMatchObject({status:'ready',prompt:videoPrompt})
+    expect(result.item.stageOutputs.storyboard).toEqual(board)
+    await worker()
+    await expect(submit()).rejects.toThrow()
+    expect(llmMock.runModelGatewayTextCompletion).toHaveBeenCalledTimes(1)
+    const edit=(action:string,expectedRevision=db.items[0].revision)=>runBatchItemStage({...args,expectedRevision,stageParamsOverride:{refinementChange:{batch:payload.executionKey,action,ids:['a']}} as any})
+    await expect(edit('apply',0)).rejects.toThrow()
+    const applied=await edit('apply')
+    expect(applied.item.stageOutputs.storyboard?.shots[0].videoPrompt).toBe(videoPrompt)
+    expect(applied.item.stageStates.video_gen.stale).toBe(true)
+    expect((await edit('restore')).item.stageOutputs.storyboard).toEqual(board)
+    expect(db.tasks).toHaveLength(1)
+  })
+
   it('reviews the saved board then verifies a bounded patch without overwriting the draft, asset choices or generation report',async()=>{
     vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR','ws-1')
     vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS','skill-1')

@@ -46,6 +46,8 @@ export function serverMaterials(
     limit: options.limit,
     paths: continuing && previous ? previous.preloaded : paths,
     instruction: options.resume === true ? previous?.instruction : options.instruction,
+    ...(options.refine !== undefined ? { refine: options.refine } : {}),
+    ...(options.autoRefine === true ? { autoRefine: true } : {}),
     ...(options.resume !== undefined ? { resume: options.resume, stagedReview: !!previous?.stagedReview } : {}),
     ...(options.assembleOnly !== undefined ? { assembleOnly: options.assembleOnly } : {}),
     ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
