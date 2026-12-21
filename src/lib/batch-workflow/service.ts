@@ -8,7 +8,7 @@
  * - Workspace custom skills (highest immutable version) override built-ins with the same slug.
  */
 
-import { supportsRefinement } from './shot-refinement'
+import { requiresPacingReview, supportsRefinement } from './shot-refinement'
 import { inspectRequiredReferences } from './stage-engine'
 import { currentVideoCounts } from './video-version'
 import { Prisma } from '@prisma/client'
@@ -292,6 +292,7 @@ export function mapWorkflowSkillRow(row: {
 }
 
 export interface WorkflowSkillSummaryDTO {
+  requiresPacingReview?: boolean
   supportsRefinement?: boolean
   supportsStagedReview?: boolean
   persistedPackage?: boolean
@@ -316,6 +317,7 @@ export interface WorkflowSkillSummaryDTO {
 export function toWorkflowSkillSummary(skill: WorkflowSkillDTO): WorkflowSkillSummaryDTO {
   const main = skill.skillPackage?.instructions || skill.skillPackage?.files['SKILL.md'] || ''
   return {
+    ...(requiresPacingReview(skill) ? { requiresPacingReview: true } : {}),
     ...(supportsRefinement(skill) ? { supportsRefinement: true } : {}),
     ...(skill.stage === 'script_rewrite' && skill.persistedPackage && /G1/.test(main) && /G4/.test(main) &&
       !inspectRequiredReferences(main, skill.skillPackage?.files, skill.stage).missing.length ? { supportsStagedReview: true } : {}),

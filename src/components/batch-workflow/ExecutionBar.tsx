@@ -1,6 +1,6 @@
 'use client'
 import type { BatchItemDTO, WorkflowSkillDTO } from '@/lib/batch-workflow/types'
-import { supportsRefinement } from '@/lib/batch-workflow/shot-refinement'
+import { requiresPacingReview, supportsRefinement } from '@/lib/batch-workflow/shot-refinement'
 import { directionNotices } from '@/lib/batch-workflow/direction-notices'
 import { inspectRequiredReferences } from '@/lib/batch-workflow/stage-engine'
 
@@ -21,7 +21,7 @@ export function executionChoices(skill: WorkflowSkillDTO, item: BatchItemDTO, sa
     stagedReview: canReview && (saved?.stagedReview ?? true),
     planBoard: skill.stage === 'storyboard' && (saved?.planBoard ?? true),
     ...(skill.stage === 'storyboard' && saved?.planBoard !== false ? { parallelScenes: saved?.parallelScenes ?? true } : {}),
-    ...(supportsRefinement(skill) && saved?.autoRefine ? {autoRefine:true} : {}),
+    ...(supportsRefinement(skill) && !requiresPacingReview(skill) && saved?.autoRefine ? {autoRefine:true} : {}),
     limit: saved?.limit ?? 16,
   }
 }
@@ -73,8 +73,9 @@ export function ExecutionBar({
       {executionChoices(skill, item).stagedReview && option('stagedReview', '分阶段审核与局部修订', '额外计费')}
       {skill.stage === 'storyboard' && option('planBoard', '全剧预规划', '增加 1 次')}
       {skill.stage === 'storyboard' && value.planBoard && option('parallelScenes', '按场景并行', '转场最多 3 组，关闭后逐段衔接')}
-      {supportsRefinement(skill) && <label><input type="checkbox" className="wf-agent-check" checked={!!value.autoRefine}
+      {supportsRefinement(skill) && !requiresPacingReview(skill) && <label><input type="checkbox" className="wf-agent-check" checked={!!value.autoRefine}
         disabled={locked} onChange={e => change({autoRefine:e.target.checked})}/>生成后精细化<small>前 12 镜 · 额外按量计费 · 仅候选</small></label>}
+      {requiresPacingReview(skill) && <small>先确认片段编排，再在分镜中选择精细化。</small>}
       <small>
         {value.autoRefine ? '首轮' : ''}上限 {value.limit} 次 · {locked ? '正在执行' : '下次生成生效'}
       </small>

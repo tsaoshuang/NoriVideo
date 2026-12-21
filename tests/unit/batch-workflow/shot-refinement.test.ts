@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { changeBoard, checkedPrompt, checkRefinement, lockedShot, readRefined, refinementPath } from '@/lib/batch-workflow/shot-refinement'
 import { fullRefinementPrompt, refineShots, startRefinement } from '@/lib/batch-workflow/refine-shots'
 import type { BatchItemDTO, StoryboardArtifact, StoryboardShotItem } from '@/lib/batch-workflow/types'
+import { executionChoices } from '@/components/batch-workflow/ExecutionBar'
+import { mergeKey } from '@/lib/batch-workflow/board-merge'
 import { workflowSkill } from './workflow-skill.fixture'
 
 const files = {'SKILL.md':'S4_REFINE_V1', [refinementPath]:'second pass', 'references/extra.md':'extra proof'}
@@ -41,6 +43,21 @@ describe('S4 refinement',()=>{
     const read=(name:string)=>readRefined(JSON.stringify({...lockedShot(shot),videoPrompt:answer(0).videoPrompt.replace('餐厅里',name+' 餐厅里')}),shot,item)
     expect(read('@黑砂锅')).toContain('@黑砂锅')
     for (const name of ['','@茶杯','@黑砂锅 @茶杯','@黑砂锅 @黑砂锅']) expect(()=>read(name)).toThrow()
+  })
+  it('requires a confirmed saved arrangement for the new private pacing package',()=>{
+    const item=fixture(), newer={...skill,requiresPacingReview:true}
+    expect(executionChoices(newer,item,{autoRefine:true}).autoRefine).toBeUndefined()
+    expect(()=>checkRefinement(item,newer,request,false)).toThrow('编排')
+    item.stageOutputs.pacingReviewedKey=mergeKey(item)
+    checkRefinement(item,newer,request,false)
+    item.stageOutputs.storyboard={...source,shots:source.shots.map((s,i)=>i? s:{...s,title:'人工修改'})}
+    expect(()=>checkRefinement(item,newer,request,false)).toThrow('编排')
+  })
+  it('allows independently timed dialogue lines in a merged clip without adding or dropping quotes',()=>{
+    const shot={...shots[0],durationSec:33,dialogue:'甲：“好。”\n乙：“走吧。”',videoPrompt:'0–15秒 甲：“好。”\n15–33秒 乙：“走吧。”'}
+    const output={...lockedShot(shot),videoPrompt:'第1镜 0–33s\n0–15秒 甲：“好。”\n15–33秒 乙：“走吧。”'}
+    expect(readRefined(JSON.stringify(output),shot,fixture())).toBe(output.videoPrompt)
+    expect(()=>readRefined(JSON.stringify({...output,videoPrompt:output.videoPrompt.replace('乙：','甲：')}),shot,fixture())).toThrow()
   })
   it('bounds concurrency and keeps cancelled work unclaimed',async()=>{
     const item=fixture(), batch=startRefinement('one',item,source,skill,request)

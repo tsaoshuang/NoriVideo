@@ -318,6 +318,7 @@ describe('workflow execution queue and recovery', () => {
       db.items=[itemRow(0,{currentStage:'storyboard',stageStates:{storyboard:{status:'pending'},script_rewrite:{status:'approved'},asset_extraction:{status:'approved'}},stageOutputs:{script_rewrite:{title:'测试',scenes,fullScriptText:'POST_ONLY',estimatedDurationSec:240},asset_extraction:{items:[]}}})]
       let ranges:any[]=[]
       const prompts=new Map<number,string>()
+      const generated:Array<{start:number;end:number}>=[]
       const sent:string[]=[]
       let running=0, peak=0
       llmMock.runModelGatewayTextCompletion.mockImplementation(async ({messages})=>{
@@ -326,31 +327,35 @@ describe('workflow execution queue and recovery', () => {
           ranges=JSON.parse(messages.at(-1).content).ranges
           return {content:JSON.stringify({plan:ranges.map(({start,end})=>({start,end,opening:'持笔面向窗户',closing:'背对柜台站好',design:'推近人物侧脸',quote:'人物走向小桌'}))})}
         }
-        const start=JSON.parse(messages.at(-1).content.split('\n').find((line:string)=>line.startsWith('[{"sceneIndex"')))[0].sceneIndex
-        const range=ranges.find(r=>r.start===start)
+        const units=JSON.parse(messages.at(-1).content.split('\n').find((line:string)=>line.startsWith('[{"sceneIndex"')))
+        const start=units[0].sceneIndex
+        const range=ranges.find(r=>r.start<=start && r.end>=start)
+        expect(range).toBeDefined()
+        generated.push({start,end:units.at(-1).sceneIndex})
         prompts.set(start,JSON.stringify(messages))
         peak=Math.max(peak,++running)
         await new Promise(resolve=>setTimeout(resolve,range.start===1?25:1))
         running--
-        return {content:JSON.stringify({shots:range.units.map(({sceneIndex:n}:any)=>({shotId:`s${n}`,shotIndex:n,sceneIndex:n,durationSec:12,videoPrompt:`人物走向小桌，镜尾实拍交接点${n}。`,referencedAssetIds:[]}))})}
+        return {content:JSON.stringify({shots:units.map(({sceneIndex:n}:any)=>({shotId:`s${n}`,shotIndex:n,sceneIndex:n,durationSec:12,videoPrompt:`人物走向小桌，镜尾实拍交接点${n}。`,referencedAssetIds:[]}))})}
       })
       const args={workspaceOwnerId:'ws-1',actorId:'ws-1',batchRunId:'run-1',itemId:'item-0',stage:'storyboard' as const,skillIdOverride:'skill-1'}
       await runBatchItemStage({...args,stageParamsOverride:{packageAgentV2:{id:'skill-1',version:1,limit:16,paths:[],instruction:'',planBoard:true,...(parallelScenes?{parallelScenes:true}:{})}} as any})
       const {id,payload}=db.tasks[0]
       const done=await runBatchItemStage({...args,taskId:id,executionKey:payload.executionKey,stageParamsOverride:payload.stageParamsOverride})
       expect(done.item.errorMessage).toBeFalsy(); expect(done.outcome).toBe('waiting_review')
-      expect(ranges.length).toBeGreaterThan(1);expect(sent.length).toBe(1+ranges.length)
+      generated.sort((a,b)=>a.start-b.start)
+      expect(ranges.length).toBeGreaterThan(1);expect(sent.length).toBe(1+generated.length)
       expect(sent.join()).not.toContain('POST_ONLY')
-      const independent = ranges.filter((r,i)=>!i || (parallelScenes && (mode!=='mixed' || r.start>9)))
+      const independent = generated.filter((r,i)=>!i || (parallelScenes && ranges.some(p=>p.start===r.start)))
       expect(peak).toBe(Math.min(3,independent.length))
       expect(done.item.stageOutputs.storyboard?.shots.map(s=>s.sceneIndex)).toEqual(scenes.map(s=>s.sceneIndex))
-      for (let i=1;i<ranges.length;i++) {
-        const prompt=prompts.get(ranges[i].start)
+      for (let i=1;i<generated.length;i++) {
+        const prompt=prompts.get(generated[i].start)
         expect(prompt).toContain('推近人物侧脸')
-        if (independent.includes(ranges[i])) expect(prompt).not.toContain('上一段真实末镜')
-        else expect(prompt).toContain(`实拍交接点${ranges[i-1].end}。`)
+        if (independent.includes(generated[i])) expect(prompt).not.toContain('上一段真实末镜')
+        else expect(prompt).toContain(`实拍交接点${generated[i-1].end}。`)
       }
-      expect(done.item.stageOutputs.packageReports?.storyboard?.boundaries).toEqual(ranges.slice(0,-1).map(r=>r.end))
+      expect(done.item.stageOutputs.packageReports?.storyboard?.boundaries).toEqual(generated.slice(0,-1).map(r=>r.end))
     } finally {vi.unstubAllEnvs()}
   })
 

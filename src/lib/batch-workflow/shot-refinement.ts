@@ -1,5 +1,6 @@
 import type { BatchItemDTO, StoryboardArtifact, StoryboardShotItem, WorkflowSkillDTO } from './types'
 import { reconcileShotAssetMentions, stripAssetMentionsInDialogue } from './types'
+import { mergeKey } from './board-merge'
 import { assetIdentities, identity, scriptIdentity } from './stage-integrity'
 
 export const refinementPath = 'references/seedance-prompt-refinement.md'
@@ -11,6 +12,10 @@ export type Refinement = {
   entries: { id: string; status: 'pending' | 'running' | 'ready' | 'failed' | 'cancelled'; prompt?: string; error?: string; model?: string; cost?: number }[]
 }
 export type RefinementChange = { batch: string; action: 'apply' | 'restore' | 'cancel'; ids: string[] }
+
+export function requiresPacingReview(skill?: WorkflowSkillDTO | null) {
+  return skill?.requiresPacingReview===true || !!skill?.skillPackage?.files['SKILL.md']?.includes('S4_PACING_REVIEW_V2')
+}
 
 export function supportsRefinement(skill?: WorkflowSkillDTO | null) {
   if (!skill?.persistedPackage || skill.stage !== 'storyboard' || skill.packageOrigin !== 'stored') return false
@@ -31,6 +36,7 @@ function idsValid(ids: string[], source: StoryboardArtifact) {
 
 export function checkRefinement(item: BatchItemDTO, skill: WorkflowSkillDTO, request: RefineRequest, worker: boolean) {
   const board = item.stageOutputs.storyboard, state = item.stageStates.storyboard
+  if(requiresPacingReview(skill) && item.stageOutputs.pacingReviewedKey!==mergeKey(item)) throw Error('请先分析时长并确认合并，或明确保留当前编排，再进行精细化。')
   if (!board || state.stale || state.status !== (worker ? 'running' : 'waiting_review') || !supportsRefinement(skill) ||
       !request || !idsValid(request.ids, board) || typeof request.note !== 'string' || request.note.length > 1000 ||
       Object.keys(request).some(k => !['ids','note','retry'].includes(k))) throw Error('请选择当前待审核分镜的 1–12 镜，补充要求最多 1000 字。')
@@ -62,7 +68,7 @@ export function readRefined(raw: string, shot: StoryboardShotItem, item: BatchIt
   if (!header || Number(header[1]) !== shot.shotIndex || Number(header[2]) !== shot.durationSec || !prompt.includes('\n') ||
       /```|系统提示|输出契约|S4_REFINE|SKILL\.md|作为.{0,6}模型|以下是/.test(prompt) || /第\d+镜/.test(prompt.slice(header[0].length))) throw Error('请核对镜号时间、自然分段和正文格式。')
   const quotes = (s: string) => s.match(/“[^”]*”|「[^」]*」|"[^"\n]*"|『[^』]*』/g) ?? []
-  if (JSON.stringify(quotes(source)) !== JSON.stringify(quotes(prompt)) || (shot.dialogue?.trim() && !prompt.includes(shot.dialogue.trim()))) throw Error('对白或引文与原镜不一致。')
+  if (JSON.stringify(quotes(source)) !== JSON.stringify(quotes(prompt)) || (shot.dialogue?.trim() && shot.dialogue.trim().split('\n').filter(Boolean).some(line=>!prompt.includes(line)))) throw Error('对白或引文与原镜不一致。')
   const assets = item.stageOutputs.asset_extraction?.items ?? []
   const mentions = (s: string) => s.match(/@[^\s，。！？、；：,.!?:;（）()【】「」“”@]+/gu) ?? []
   const refs = reconcileShotAssetMentions(prompt, assets).referencedAssetIds
