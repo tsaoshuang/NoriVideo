@@ -153,7 +153,13 @@ describe('BOPBOP GET /v1/videos/{taskId} status poll 404 handling', () => {
       modelId: 'seedance2.5',
       taskId: 'task_persistent_404',
     })
-    fetchMock.mockImplementation(async () => jsonResponse({ message: 'Not Found' }, 404, { 'x-request-id': 'req_404_persist' }))
+    // Use Retry-After: 5 so 6 attempts complete within 25s (<90s window) and exercise the 6-attempt cap.
+    fetchMock.mockImplementation(async () =>
+      jsonResponse({ message: 'Not Found' }, 404, {
+        'retry-after': '5',
+        'x-request-id': 'req_404_persist',
+      }),
+    )
 
     const promise = waitExternalResult(makeJob(), externalId, 'user-1')
     const caughtPromise = promise.catch((err) => err)
@@ -165,6 +171,66 @@ describe('BOPBOP GET /v1/videos/{taskId} status poll 404 handling', () => {
 
     // Bounded to 6 attempts (well below 20m poll timeout) and non-retryable in outer BullMQ queue
     expect(fetchMock).toHaveBeenCalledTimes(6)
+    const normalized = normalizeAnyError(error, { context: 'worker' })
+    expect(normalized.code).toBe('NOT_FOUND')
+    expect(normalized.retryable).toBe(false)
+  })
+
+  it('enforces 90s window pre-request hard cutoff (<6 attempts) with deterministic clock and no duplicate POST', async () => {
+    vi.setSystemTime(new Date('2026-12-21T00:00:00.000Z'))
+    const externalId = formatBopbopExternalId({
+      providerId: 'bopbop',
+      modelId: 'seedance2.5',
+      taskId: 'task_90s_window_404',
+    })
+    prismaMock.task.findUnique.mockResolvedValueOnce({ externalId: null })
+    generatorMock.generateVideo.mockResolvedValueOnce({
+      success: true,
+      async: true,
+      externalId,
+    })
+
+    // First 404 response starts the 90s clock; Retry-After=35s schedules polls at 0s, 35s, 70s (<6 attempts).
+    // Next poll at 70s + 35s = 105s would exceed 90s, so pre-request hard cutoff terminates at 70s without a 4th GET.
+    fetchMock.mockImplementation(async () =>
+      jsonResponse({ message: 'Not Found' }, 404, {
+        'retry-after': '35',
+        'x-request-id': 'req_404_90s',
+      }),
+    )
+
+    const promise = resolveVideoSourceFromGeneration(makeJob(), {
+      userId: 'user-1',
+      modelId: 'bopbop::seedance2.5',
+      imageUrl: '',
+      options: { prompt: 'status 404 90s window' },
+    })
+    const caughtPromise = promise.catch((err) => err)
+
+    // Poll #1 fires at t=0s (first 404 response sets status404StartedAt=0s)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Just before 35s boundary: still 1 request
+    await vi.advanceTimersByTimeAsync(34_999)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // At t=35s: Poll #2 fires
+    await vi.advanceTimersByTimeAsync(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    // At t=70s: Poll #3 fires, next delay (35s) would cross 90s -> hard cutoff before 4th GET
+    await vi.advanceTimersByTimeAsync(35_000)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+
+    // Advancing past 90s must NOT trigger any further GET or duplicate POST
+    await vi.advanceTimersByTimeAsync(50_000)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(generatorMock.generateVideo).toHaveBeenCalledTimes(1)
+
+    const error = await caughtPromise
+    expect(error).toBeInstanceOf(Error)
+    expect(error.message).toMatch(/^NOT_FOUND:.*404.*\[req: req_404_90s\]/)
     const normalized = normalizeAnyError(error, { context: 'worker' })
     expect(normalized.code).toBe('NOT_FOUND')
     expect(normalized.retryable).toBe(false)
