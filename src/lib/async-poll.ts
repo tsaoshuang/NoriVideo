@@ -17,6 +17,10 @@ export interface PollResult extends VideoResultMetadata {
   videoUrl?: string
   audioUrl?: string
   actualVideoTokens?: number
+  // Provider-managed delivery runs outside the short status-query timeout.
+  downloadVideo?: (assertActive: () => Promise<void>) => Promise<Buffer>
+  transient?: boolean
+  retryAfterMs?: number
   downloadHeaders?: Record<string, string>
   error?: string
 }

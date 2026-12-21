@@ -617,6 +617,7 @@ export async function handleCanvasVideoOperationTask(job: Job<TaskJobData>) {
     await assertTaskActive(job, 'canvas_video_edit_submit')
     const externalId = await getTaskExistingExternalId(job.data.taskId)
     let editedUrl: string
+    let editedBody: Buffer | undefined
     let downloadHeaders: Record<string, string> | undefined
     let videoMetadata: ReturnType<typeof pickVideoResultMetadata>
     if (!externalId) {
@@ -651,6 +652,7 @@ export async function handleCanvasVideoOperationTask(job: Job<TaskJobData>) {
         throw new Error('视频编辑任务未返回可用结果')
       }
       editedUrl = generated.url
+      editedBody = generated.videoBuffer
       downloadHeaders = generated.downloadHeaders
       videoMetadata = pickVideoResultMetadata(generated)
     } else {
@@ -661,15 +663,18 @@ export async function handleCanvasVideoOperationTask(job: Job<TaskJobData>) {
         progressStart: 55, progressEnd: 80, intervalMs: 5_000,
       })
       editedUrl = polled.url
+      editedBody = polled.videoBuffer
       downloadHeaders = polled.downloadHeaders
       videoMetadata = pickVideoResultMetadata(polled)
     }
 
     await assertTaskActive(job, 'canvas_video_edit_download')
     await reportTaskProgress(job, 84, { stage: 'canvas_video_edit_download' })
-    const editedResponse = await fetch(editedUrl, { headers: downloadHeaders })
-    if (!editedResponse.ok) throw new Error(`无法下载编辑结果：${editedResponse.status}`)
-    const editedBody = Buffer.from(await editedResponse.arrayBuffer())
+    if (!editedBody) {
+      const editedResponse = await fetch(editedUrl, { headers: downloadHeaders })
+      if (!editedResponse.ok) throw new Error(`无法下载编辑结果：${editedResponse.status}`)
+      editedBody = Buffer.from(await editedResponse.arrayBuffer())
+    }
     const processed = {
       width: trimmed.width,
       height: trimmed.height,

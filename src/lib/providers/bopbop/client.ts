@@ -46,15 +46,24 @@ export function buildBopbopUrl(baseUrl: string | undefined, path: string): strin
   return `${base}${normalizedPath}`
 }
 
+function retryAfterMs(headers: Headers): number | undefined {
+  const value = headers.get('retry-after')?.trim()
+  if (!value) return undefined
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now()
+  return Number.isFinite(delay) ? Math.max(0, delay) : undefined
+}
+
 export class BopbopHttpError extends Error {
+  readonly retryAfterMs?: number
   readonly status: number
   readonly errorCode?: string
   readonly requestId?: string
 
-  constructor(message: string, options: { status: number; errorCode?: string; requestId?: string }) {
+  constructor(message: string, options: { status: number; retryAfterMs?: number; errorCode?: string; requestId?: string }) {
     super(message)
     this.name = 'BopbopHttpError'
     this.status = options.status
+    this.retryAfterMs = options.retryAfterMs
     this.errorCode = options.errorCode
     this.requestId = options.requestId
   }
@@ -191,6 +200,7 @@ async function readJsonResponse(response: Response, context: { method: string; p
     const reqSuffix = safeRequestId ? ` [req: ${safeRequestId}]` : ''
     throw new BopbopHttpError(`BOPBOP_RESPONSE_INVALID_JSON: HTTP ${response.status}${suffix}${reqSuffix}`, {
       status: response.status,
+      retryAfterMs: retryAfterMs(response.headers),
       requestId,
     })
   }
@@ -210,6 +220,7 @@ async function executeBopbopFetch(input: {
     response = await fetch(input.url, {
       method: input.method,
       headers: input.headers,
+      ...(input.method === 'GET' ? { cache: 'no-store' } : {}),
       ...(input.body !== undefined ? { body: input.body } : {}),
       signal: input.signal || AbortSignal.timeout(input.timeoutMs),
     })
@@ -269,6 +280,7 @@ async function executeBopbopFetch(input: {
       `BOPBOP_HTTP_ERROR(${response.status}): ${details.message}`,
       {
         status: response.status,
+        retryAfterMs: retryAfterMs(response.headers),
         errorCode: details.errorCode,
         requestId: details.requestId,
       },
@@ -336,65 +348,9 @@ function parseDownloadUrl(rawUrl: string, base: string, baseProtocol: string): U
   return parsed
 }
 
-/**
- * Resolves a video download URL safely. Same-origin `/v1/videos/{id}/content`
- * endpoints are probed with `redirect: 'manual'`; any cross-origin redirect
- * drops `Authorization` immediately so the API key is never leaked to a CDN.
- */
-export async function resolveBopbopVideoDownloadTarget(input: {
-  candidateUrl: string
-  apiKey: string
-  baseUrl?: string
-  timeoutMs?: number
-  signal?: AbortSignal
-}): Promise<{ url: string; downloadHeaders?: Record<string, string> }> {
-  const baseRoot = new URL(buildBopbopUrl(input.baseUrl, '/'))
-  let currentUrl = parseDownloadUrl(input.candidateUrl, baseRoot.href, baseRoot.protocol)
-  if (currentUrl.origin !== baseRoot.origin) {
-    return { url: currentUrl.href }
-  }
-
-  for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop += 1) {
-    const response = await fetch(currentUrl.href, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${input.apiKey}` },
-      redirect: 'manual',
-      signal: input.signal || AbortSignal.timeout(input.timeoutMs || BOPBOP_DOWNLOAD_TIMEOUT_MS),
-    })
-
-    if (REDIRECT_STATUS_CODES.has(response.status)) {
-      const location = response.headers.get('location')
-      await response.body?.cancel().catch(() => undefined)
-      if (!location) {
-        throw new Error('BOPBOP_DOWNLOAD_REDIRECT_INVALID')
-      }
-      const nextUrl = parseDownloadUrl(location, currentUrl.href, baseRoot.protocol)
-      if (nextUrl.origin !== baseRoot.origin) {
-        return { url: nextUrl.href }
-      }
-      currentUrl = nextUrl
-      continue
-    }
-
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined)
-      throw new BopbopHttpError(
-        `BOPBOP_HTTP_ERROR(${response.status}): ${sanitizePublicError(response.statusText || 'download failed')}`,
-        {
-          status: response.status,
-          requestId: readString(response.headers.get('x-request-id')) || undefined,
-        },
-      )
-    }
-
-    await response.body?.cancel().catch(() => undefined)
-    return {
-      url: currentUrl.href,
-      downloadHeaders: { Authorization: `Bearer ${input.apiKey}` },
-    }
-  }
-
-  throw new Error('BOPBOP_DOWNLOAD_TOO_MANY_REDIRECTS')
+export function bopbopVideoUrl(candidate: string, baseUrl?: string): string {
+  const base = new URL(buildBopbopUrl(baseUrl, '/'))
+  return parseDownloadUrl(candidate, base.href, base.protocol).href
 }
 
 /**
@@ -415,6 +371,7 @@ export async function fetchBopbopContentResponse(input: {
   for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop += 1) {
     const response = await fetch(currentUrl.href, {
       method: 'GET',
+      cache: 'no-store',
       headers: trusted ? { Authorization: `Bearer ${input.apiKey}` } : {},
       redirect: 'manual',
       signal: input.signal || AbortSignal.timeout(input.timeoutMs || BOPBOP_DOWNLOAD_TIMEOUT_MS),
@@ -438,6 +395,7 @@ export async function fetchBopbopContentResponse(input: {
         `BOPBOP_HTTP_ERROR(${response.status}): ${sanitizePublicError(response.statusText || 'download failed')}`,
         {
           status: response.status,
+          retryAfterMs: retryAfterMs(response.headers),
           requestId: readString(response.headers.get('x-request-id')) || undefined,
         },
       )

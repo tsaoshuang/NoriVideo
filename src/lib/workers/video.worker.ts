@@ -553,7 +553,7 @@ async function generateVideoForPanel(
   })
 
   const downloadHeaders = generatedVideo.downloadHeaders
-  const videoSource = generatedVideo.url
+  const videoSource = generatedVideo.videoBuffer ?? generatedVideo.url
 
   const cosKey = await uploadVideoSourceToCos(videoSource, 'panel-video', panel.id, downloadHeaders)
   warmVideoPoster(cosKey)
