@@ -49,6 +49,9 @@ import { stageEngine, requiredReferences } from './stage-engine'
 import { shotVersion, takeMatch, usableMatch, currentVideoCounts, reviewableHistory, type HistorySelection } from './video-version'
 import { serverMaterials } from './server-materials'
 import { isReverseLocation, needsBatchImage, removableImageLessIds } from './asset-safety'
+import { checkedPrompt, checkRefinement, refinementKey, type RefineRequest, type RefinementChange } from './shot-refinement'
+import { editRefinement, refinementStore } from './refinement-store'
+import { fullRefinementPrompt, refineShots, startRefinement } from './refine-shots'
 import { keepReviewedOutput, restoreReviewedOutput } from './package-attempt'
 import { outlineText, parseArtifact } from './skill-artifact'
 import { originalProducts, hasCommerceSignal, preservationPrompt, verifyProducts, ProductProtectionError } from './product-protection'
@@ -5536,9 +5539,9 @@ export function buildStage5ShotSubmissionPlan<
     finalAudioEntries,
     finalVideoEntries,
     mentionReferences,
-    compiledPrompt: !compiled.prompt.trim() || compiled.prompt.includes(cleanVideoRule)
+    compiledPrompt: checkedPrompt(!compiled.prompt.trim() || compiled.prompt.includes(cleanVideoRule)
       ? compiled.prompt
-      : `${compiled.prompt}\n${cleanVideoRule}`,
+      : `${compiled.prompt}\n${cleanVideoRule}`),
     unresolvedMentions: compiled.unresolved,
     shotDuration,
     shotGenerateAudio,
@@ -7802,6 +7805,7 @@ export type RunBatchItemStageParams = {
   sourceVideoFileName?: string | null
   sourceVideoDurationSec?: number | null
   locale?: 'zh' | 'en'
+  refinementSource?: string
   expectedRevision?: number
   executionKey?: string
   taskId?: string
@@ -7983,6 +7987,27 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
     : null
   skill = selectSkillSource(skill, selectedSource)
   const manual = run.runMode === 'gated' && stageConfig.gateMode === 'manual_review'
+  const change = asRecord(params.stageParamsOverride).refinementChange as RefinementChange | undefined
+  const refine = asRecord(packageRequest).refine as RefineRequest | undefined
+  const autoRefine = asRecord(packageRequest).autoRefine === true
+  if (change !== undefined || refine !== undefined || autoRefine) {
+    if (params.stage !== 'storyboard' || !manual || !skill || selectedSource === 'system_prompt' || params.skillSlugOverride || params.skillIdOverride ||
+        (!isWorkerExecution && expectedRev !== (item.revision ?? 0))) {
+      throw new ApiError('INVALID_PARAMS', {message:'仅可操作当前已保存的分镜版本和绑定安装包。'})
+    }
+    if (change !== undefined) {
+      if (isWorkerExecution || packageRequest !== undefined) throw new ApiError('INVALID_PARAMS')
+      const updated = await editRefinement(item,skill,change,params.workspaceOwnerId)
+      return { item:updated, run:{...run,items:run.items?.map(i => i.id === updated.id ? updated : i)}, stage:params.stage, outcome:change.action === 'cancel' ? 'running' : 'waiting_review' }
+    }
+    try {
+      fullRefinementPrompt(skill)
+      if (refine !== undefined) {
+        checkRefinement(item,skill,refine,isWorkerExecution)
+        if (autoRefine || asRecord(packageRequest).limit !== refine.ids.length) throw Error('精细化预算与选择不符。')
+      }
+    } catch (error) { throw new ApiError('INVALID_PARAMS',{message:String(error)}) }
+  }
   // Resolve once at submission. A worker must not silently upgrade a previously queued task.
   if (!isWorkerExecution && packageRequest === undefined && skill?.skillPackage &&
     stageEngine(skill, params.stage, selectedSource, manual) === 'package_agent') {
@@ -7999,7 +8024,7 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
   const revisionInput = asRecord(params.stageParamsOverride).reviseSavedRewrite
   const revise = revisionInput !== undefined
   const boardInput = asRecord(packageRequest).boardCheck
-  const reviewOnly = reviewInput !== undefined || boardInput !== undefined
+  const reviewOnly = reviewInput !== undefined || boardInput !== undefined || refine !== undefined
   const resume = asRecord(packageRequest).resume === true
   const previousPackage = resume
     ? item.stageOutputs.packageFailures?.[params.stage] ?? (item.stageOutputs.packageFallback?.[params.stage] && !item.stageOutputs.packageReports?.[params.stage]?.failure ? undefined : (isWorkerExecution || item.stageStates[params.stage].status === 'failed') ? item.stageOutputs.packageReports?.[params.stage] : undefined)
@@ -8239,6 +8264,7 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
               stageParamsOverride: packageRequest !== undefined
                 ? { ...asRecord(params.stageParamsOverride), packageAgentV2: packageRequest }
                 : params.stageParamsOverride || null,
+              ...(refine || autoRefine ? {refinementSource:refinementKey(item)} : {}),
               targetStage: params.targetStage || null,
               personalOwnerId: params.actorId,
             },
@@ -8331,6 +8357,46 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
       }
       if (params.stage==='storyboard' && executionKey && !reviewOnly) session.audit.checkpointExecution=executionKey
       if (session.audit.reuse) resolveReuse(item,session.audit.reuse)
+    }
+    const runRefinement = async (source: StoryboardArtifact) => {
+      if (!session || !skill || !executionKey || !item || refinementKey(item) !== params.refinementSource) throw Error('分镜输入发生变化，未发起精细化。')
+      const batch = startRefinement(executionKey, item, source, skill, refine)
+      const store = refinementStore(item,batch,params.workspaceOwnerId)
+      if (!await store.begin()) return false
+      try {
+        const priority = resolveStageLlmModelPriority({stageModelOverride:stageConfig.modelKey,userSelectedTextModelKey:run.modelConfig.textModelKey,
+          platformDefaultLlmModelKey:resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(),'llm',{userId:params.actorId,actorId:params.actorId,workspaceOwnerId:params.workspaceOwnerId}),skillLlmModelKey:skill.modelPreferences?.llmModelKey})
+        await refineShots({ batch, item, skill, script:activeRewrite(item) ?? boardSource(item) ?? sourceText(item),
+          model:run.modelConfig, reuse: refine ? item.stageOutputs.packageReports?.storyboard?.reuse : session.audit.reuse,
+          claim:store.claim, save:store.save,
+          call:async (systemPrompt,userPrompt,index) => {
+            const action = 'batch-workflow.storyboard.refine_shot'
+            await session.onRequest?.(action,index,batch.entries.length)
+            try {
+              const response = await callWorkflowLlmJson({workspaceOwnerId:params.workspaceOwnerId,actorId:params.actorId,projectId:run.projectId,action,
+                modelKey:priority.requestedModelKey,explicitModel:priority.explicitRequested,temperature:0.2,packageTextOnly:true,enableSkillTools:false,
+                boardRequest:{stopped:false},systemPrompt,userPrompt,maxTokens:8000})
+              if (response.usage) executionMeta.usage=addUsage(executionMeta.usage,response.usage)
+              addChargedCost(executionMeta,response.chargedCostCny)
+              return {text:String(response.json.text),model:response.modelKey,cost:response.chargedCostCny,truncated:response.truncated}
+            } catch (error) { recordPackageErrorUsage(executionMeta,error); throw error }
+          },
+        })
+      } finally { await store.finish() }
+      return true
+    }
+    if (refine !== undefined) {
+      if (!await runRefinement(item.stageOutputs.storyboard!)) return {item,run,stage:params.stage,outcome:'skipped'}
+      const row = await updateBatchItemWithRetry(item.id,latest => {
+        const current = mapBatchItemRow(latest), state = current.stageStates.storyboard
+        if (state.status !== 'running' || !matchesStageExecutionKey(current,'storyboard',executionKey)) return null
+        return {
+          ...(WORKFLOW_STAGES.some(s=>s!=='storyboard' && current.stageStates[s].status==='running') ? {} : {status:'waiting_review' as const,currentStage:'storyboard' as const}),
+          ...(current.executionKey===executionKey ? {executionKey:null} : {}),
+          stageStates:{...current.stageStates,storyboard:{...state,status:'waiting_review' as const,executionKey:null,finishedAt:new Date().toISOString(),durationMs:Date.now()-startedAtMs,...buildStageCostPatch(state,executionMeta)}},
+        }
+      },{workspaceOwnerId:params.workspaceOwnerId})
+      return {item:mapBatchItemRow(row),run:(await recomputeBatchRunSummary(run.id))||run,stage:params.stage,outcome:'waiting_review'}
     }
     if (boardInput !== undefined && session && skill) {
       const previous=item.stageOutputs.boardReview
@@ -8554,6 +8620,9 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
       asyncPending = result.asyncPending
     }
 
+    if (autoRefine && session && params.stage === 'storyboard' && !session.audit.question && !session.audit.failure) {
+      if (!await runRefinement(stageOutput as StoryboardArtifact)) return {item,run,stage:params.stage,outcome:'skipped'}
+    }
     const packageAudit = session ? auditStage(session, params.stage, stageOutput, item) : undefined
     if (packageAudit && params.stage === 'script_rewrite') {
       const comparison = compareDialogue(sourceText(item), (stageOutput as RewrittenScriptArtifact).scenes)
@@ -10021,7 +10090,7 @@ export async function reviewBatchItemStage(params: {
           ? clientShot.title.trim().slice(0, 200)
           : existingShot.title
         const nextPrompt = typeof clientShot.prompt === 'string' && clientShot.prompt.trim()
-          ? clientShot.prompt.trim().slice(0, 4000)
+          ? checkedPrompt(clientShot.prompt.trim())
           : existingShot.prompt
         const nextDurationSec = typeof clientShot.durationSec === 'number'
           && Number.isFinite(clientShot.durationSec)

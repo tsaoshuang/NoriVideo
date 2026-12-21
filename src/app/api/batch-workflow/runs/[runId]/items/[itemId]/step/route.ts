@@ -144,7 +144,24 @@ export const POST = apiHandler(async (
   if ((skillIdOverride || skillSlugOverride) && !admin) {
     throw new ApiError('FORBIDDEN', { message: '仅管理员可临时覆盖单阶段 Skill 配方。' })
   }
-  const packageOptions = isPlainObject(body.stageParamsOverride) ? body.stageParamsOverride.packageAgentV2 : undefined
+  const override = isPlainObject(body.stageParamsOverride) ? body.stageParamsOverride : {}
+  const packageOptions = override.packageAgentV2
+  const options = isPlainObject(packageOptions) ? packageOptions : {}
+  if (!admin && body.stage === 'storyboard' && ['modelKey','textModelKey','videoModelKey','modelConfig','skillId','skillSlug','skillSource','systemPrompt','paths'].some(k => k in override || k in body)) {
+    throw new ApiError('FORBIDDEN', {message:'请使用工作流绑定的模型和安装包。'})
+  }
+  const refining = 'refine' in options
+  const changing = 'refinementChange' in override
+  if (refining || changing || 'autoRefine' in options) {
+    const invalid = body.stage !== 'storyboard' || body.expectedRevision === undefined || skillIdOverride || skillSlugOverride ||
+      options.resume !== undefined || options.replyTo !== undefined || options.assembleOnly !== undefined || options.boardCheck !== undefined ||
+      (changing && (!isPlainObject(override.refinementChange) || Object.keys(override).length !== 1)) ||
+      (refining && (!isPlainObject(options.refine) || options.serverMaterials !== true || options.instruction !== '' ||
+        Object.keys(options).some(k => !['serverMaterials','id','version','limit','instruction','refine'].includes(k)) || Object.keys(override).length !== 1)) ||
+      ('autoRefine' in options && (options.autoRefine !== true || options.stagedReview === true ||
+        Object.keys(override).some(k => !['packageAgentV2','boardMode','clipStrategy','clipMinSec','clipMaxSec','boardTargetSec','maxShotDurationSec','enforceMaxShotDurationSec','targetShotCount','pacingStyle','customInstruction'].includes(k))))
+    if (invalid) throw new ApiError(admin ? 'INVALID_PARAMS' : 'FORBIDDEN', {message:'精细化仅支持当前绑定的 S4 安装包和已保存版本。'})
+  }
   if (isPlainObject(packageOptions) && 'parallelScenes' in packageOptions && (
     body.stage !== 'storyboard' || packageOptions.planBoard !== true || typeof packageOptions.parallelScenes !== 'boolean' ||
     packageOptions.resume !== undefined || packageOptions.replyTo !== undefined || packageOptions.assembleOnly !== undefined ||
@@ -154,7 +171,7 @@ export const POST = apiHandler(async (
   }
   if (packageOptions !== undefined && !admin &&
       (!isPlainObject(packageOptions) || packageOptions.serverMaterials !== true ||
-       Object.keys(packageOptions).some(key => !['serverMaterials','id','version','smart','stagedReview','planBoard','parallelScenes','instruction','limit','resume','assembleOnly','replyTo'].includes(key)) ||
+       Object.keys(packageOptions).some(key => !['serverMaterials','id','version','smart','stagedReview','planBoard','parallelScenes','autoRefine','refine','instruction','limit','resume','assembleOnly','replyTo'].includes(key)) ||
        (!packageOptions.replyTo && packageOptions.instruction !== ''))) {
     throw new ApiError('FORBIDDEN', { message: '请使用当前工作流绑定的安装包执行设置。' })
   }

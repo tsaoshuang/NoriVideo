@@ -637,6 +637,7 @@ export interface WorkflowSkillDTO {
   qcRules: WorkflowSkillQcRules | null
   skillPackage?: WorkflowSkillPackage | null
   supportsStagedReview?: boolean
+  supportsRefinement?: boolean
   persistedPackage?: boolean
   packageOrigin?: 'stored' | 'builtin' | 'generated'
   executionSource?: SkillSourceMode
@@ -1234,6 +1235,7 @@ export type BatchItemStageState = BatchStageState
 
 export interface BatchItemStageOutputs {
   assetScriptKey?: string
+  refinements?: import('./shot-refinement').Refinement[]
   boardReview?: import('./board-direction').BoardReview
   boardReviewHistory?: import('./board-direction').BoardReview[]
   storyboardAssetKey?: string
