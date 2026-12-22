@@ -210,4 +210,264 @@ describe('staged evidence and bounded repairs', () => {
       'G2 有阻断问题（人物动机与知情状态（P1）：总纲提前泄露人物认知，违背起点设定）',
     )
   })
+
+  it('omits "scene":1 and enforces 1:1 rule mapping in G1/G2/G4 prompts while keeping "scene":1 for G3', async () => {
+    const multiSceneSource = JSON.stringify([
+      [1, '书房', '他翻开《见人识相》', '主角：这本书写得真透彻'],
+    ])
+    const prompts: Record<string, string> = {}
+    const report = audit()
+    const gates = stagedChecks(report, 'G1 G4 五视角', multiSceneSource, async (action, prompt) => {
+      prompts[action] = prompt
+      if (action.startsWith('g1_')) {
+        return {
+          checks: ['源事件与人物关系', '核心事实与授权边界'].map(rule => ({
+            rule,
+            quote: '他翻开《见人识相》',
+            result: 'pass',
+            severity: 'none',
+            finding: `已核对${rule}并确认无误`,
+          })),
+        }
+      }
+      if (action.startsWith('g2_')) {
+        return {
+          checks: ['主线与反转', '人物动机与知情状态', '道具与空间交接', '导演预演'].map(rule => ({
+            rule,
+            quote: '总纲保留《见人识相》书名线索',
+            result: 'pass',
+            severity: 'none',
+            finding: `已核对${rule}并确认无误`,
+          })),
+        }
+      }
+      if (action.startsWith('g3_')) {
+        return {
+          checks: [{
+            rule: '场1',
+            scene: 1,
+            quote: '她起身端起盘子',
+            result: 'pass',
+            severity: 'none',
+            finding: '第1场戏剧功能与道具衔接完整',
+          }],
+        }
+      }
+      return {
+        checks: ['源事实与商品承诺', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复', '原片事实', '编剧因果', '导演执行', '商品融合', '普通观众理解'].map(rule => ({
+          rule,
+          quote: '她起身端起盘子',
+          result: 'pass',
+          severity: 'none',
+          finding: `终审${rule}已核对无误`,
+        })),
+      }
+    }, [], { commerceMode: false })
+
+    await expect(gates.check('G1', null)).resolves.toEqual([])
+    await expect(gates.check('G2', { summary: '总纲保留《见人识相》书名线索' })).resolves.toEqual([])
+    await expect(gates.check('G3', null, [scene])).resolves.toEqual([])
+    await expect(gates.check('G4', null, [scene])).resolves.toEqual([])
+
+    for (const action of ['g1_1', 'g2_1', 'g4_1']) {
+      expect(prompts[action]).not.toContain('"scene":1')
+      expect(prompts[action]).toContain('checks 数组必须与 rules 一一对应')
+      expect(prompts[action]).toContain('每条 rule 仅输出 1 个对象，不要按场次拆分同一条 rule')
+    }
+    expect(prompts.g3_1).toContain('"scene":1')
+    expect(prompts.g3_1).not.toContain('不要按场次拆分同一条 rule')
+  })
+
+  it('aggregates valid multi-scene checks per rule for non-G3 gates (158.2 scenario) while blocking severe/unknown/unlocatable/extra-rule checks', async () => {
+    const sixSceneSource = JSON.stringify([
+      [1, '出租屋', '第1场大壮看着房租提醒发愁', '大壮：这个月工资又延后了'],
+      [2, '模拟空间', '第2场咕噜挥手展开账单面板', '咕噜：先算清不靠工资你能撑几天'],
+      [3, '便利店', '第3场大壮核对兼职排班表', '大壮：晚上去便利店顶班'],
+      [4, '公交站', '第4场大壮计算每日通勤花销', '大壮：走路能省四块钱'],
+      [5, '厨房', '第5场大壮自己做饭减少外卖', '大壮：一顿只要八块钱'],
+      [6, '出租屋', '第6场大壮盘点月底结余', '大壮：终于把房租凑齐了'],
+    ])
+
+    // 1. 158.2 reproduction: 6 checks for rule 1 + 2 checks for rule 2, all pass/none with scene 1..6
+    const passAudit = audit()
+    const passGates = stagedChecks(passAudit, 'G1 G4', sixSceneSource, async () => ({
+      checks: [
+        ...[
+          { scene: 1, quote: '第1场大壮看着房租提醒发愁', finding: '第1场确立大壮因工资延后与房租压力陷入焦虑' },
+          { scene: 2, quote: '第2场咕噜挥手展开账单面板', finding: '第2场咕噜以模拟面板引导计算生存天数' },
+          { scene: 3, quote: '第3场大壮核对兼职排班表', finding: '第3场大壮主动寻找便利店兼职机会' },
+          { scene: 4, quote: '第4场大壮计算每日通勤花销', finding: '第4场大壮通过步行压缩日常通勤支出' },
+          { scene: 5, quote: '第5场大壮自己做饭减少外卖', finding: '第5场大壮改为自炊控制餐饮成本' },
+          { scene: 6, quote: '第6场大壮盘点月底结余', finding: '第6场大壮月底结余足以覆盖房租' },
+        ].map(item => ({
+          rule: '源事件与人物关系',
+          scene: item.scene,
+          result: 'pass',
+          severity: 'none',
+          quote: item.quote,
+          finding: item.finding,
+        })),
+        {
+          rule: '核心事实与授权边界',
+          scene: 1,
+          result: 'pass',
+          severity: 'none',
+          quote: '这个月工资又延后了',
+          finding: '第1场工资延后与房租核心事实清晰',
+        },
+        {
+          rule: '核心事实与授权边界',
+          scene: 6,
+          result: 'pass',
+          severity: 'none',
+          quote: '终于把房租凑齐了',
+          finding: '第6场纯剧情收束且无未授权商品承诺',
+        },
+      ],
+    }), [], { commerceMode: false })
+
+    await expect(passGates.check('G1', null)).resolves.toEqual([])
+    expect(passAudit.gates?.[0].passed).toBe(true)
+    expect(passAudit.gates?.[0].missing).toEqual([])
+    expect(passAudit.gates?.[0].results).toHaveLength(2)
+    expect(passAudit.gates?.[0].results[0]).toMatchObject({ rule: '源事件与人物关系', result: 'pass', severity: 'none' })
+    expect(passAudit.gates?.[0].results[0].finding).toContain('第1场确立大壮')
+    expect(passAudit.gates?.[0].results[0].finding).toContain('第6场大壮月底结余')
+
+    // 2. Aggregating when one of the multi-checks is issue/P1 keeps P1 and blocks
+    const p1Audit = audit()
+    const p1Gates = stagedChecks(p1Audit, 'G1 G4', sixSceneSource, async () => ({
+      checks: [
+        {
+          rule: '源事件与人物关系',
+          scene: 1,
+          result: 'pass',
+          severity: 'none',
+          quote: '第1场大壮看着房租提醒发愁',
+          finding: '第1场人物关系交代清楚',
+        },
+        {
+          rule: '源事件与人物关系',
+          scene: 2,
+          result: 'issue',
+          severity: 'P1',
+          quote: '第2场咕噜挥手展开账单面板',
+          finding: '第2场咕噜身份与第1场设定存在明显矛盾，缺少衔接说明',
+        },
+        {
+          rule: '核心事实与授权边界',
+          scene: 6,
+          result: 'pass',
+          severity: 'none',
+          quote: '终于把房租凑齐了',
+          finding: '核心事实与授权边界完整',
+        },
+      ],
+    }), [], { commerceMode: false })
+
+    await expect(p1Gates.check('G1', null)).rejects.toThrow('G1 有阻断问题（源事件与人物关系（P1）：')
+    expect(p1Audit.gates?.[0].passed).toBe(false)
+    expect(p1Audit.gates?.[0].results[0]).toMatchObject({ rule: '源事件与人物关系', result: 'issue', severity: 'P1' })
+
+    // 3. Aggregating when one of the multi-checks is unknown keeps unknown (highest priority) and blocks as incomplete
+    const unknownAudit = audit()
+    const unknownGates = stagedChecks(unknownAudit, 'G1 G4', sixSceneSource, async () => ({
+      checks: [
+        {
+          rule: '源事件与人物关系',
+          scene: 1,
+          result: 'issue',
+          severity: 'P0',
+          quote: '第1场大壮看着房租提醒发愁',
+          finding: '第1场存在重大事实冲突',
+        },
+        {
+          rule: '源事件与人物关系',
+          scene: 2,
+          result: 'unknown',
+          severity: 'P1',
+          quote: '第2场咕噜挥手展开账单面板',
+          finding: '第2场账单来源缺少源文支撑无法核实',
+        },
+        {
+          rule: '核心事实与授权边界',
+          scene: 6,
+          result: 'pass',
+          severity: 'none',
+          quote: '终于把房租凑齐了',
+          finding: '第6场核心事实完整',
+        },
+      ],
+    }), [], { commerceMode: false })
+
+    await expect(unknownGates.check('G1', null)).rejects.toThrow('G1 缺少可核验的证据或检查范围不完整')
+    expect(unknownAudit.gates?.[0].passed).toBe(false)
+    expect(unknownAudit.gates?.[0].results[0]).toMatchObject({ rule: '源事件与人物关系', result: 'unknown' })
+
+    // 4. Unlocatable quote in any split check still pushes the rule into missing and blocks
+    const unlocatableAudit = audit()
+    const unlocatableGates = stagedChecks(unlocatableAudit, 'G1 G4', sixSceneSource, async () => ({
+      checks: [
+        {
+          rule: '源事件与人物关系',
+          scene: 1,
+          result: 'pass',
+          severity: 'none',
+          quote: '第1场大壮看着房租提醒发愁',
+          finding: '第1场人物关系交代清楚',
+        },
+        {
+          rule: '源事件与人物关系',
+          scene: 2,
+          result: 'pass',
+          severity: 'none',
+          quote: '这段原文根本不存在于源节拍中',
+          finding: '第2场伪造摘录不应放行',
+        },
+        {
+          rule: '核心事实与授权边界',
+          scene: 6,
+          result: 'pass',
+          severity: 'none',
+          quote: '终于把房租凑齐了',
+          finding: '第6场核心事实完整',
+        },
+      ],
+    }), [], { commerceMode: false })
+
+    await expect(unlocatableGates.check('G1', null)).rejects.toThrow('缺证项：源事件与人物关系')
+    expect(unlocatableAudit.gates?.[0].passed).toBe(false)
+    expect(unlocatableAudit.gates?.[0].missing).toContain('源事件与人物关系')
+
+    // 5. Extra unknown rule fabricated by the model still triggers incomplete
+    const extraRuleAudit = audit()
+    const extraRuleGates = stagedChecks(extraRuleAudit, 'G1 G4', sixSceneSource, async () => ({
+      checks: [
+        {
+          rule: '源事件与人物关系',
+          result: 'pass',
+          severity: 'none',
+          quote: '第1场大壮看着房租提醒发愁',
+          finding: '源事件与人物关系清楚',
+        },
+        {
+          rule: '核心事实与授权边界',
+          result: 'pass',
+          severity: 'none',
+          quote: '终于把房租凑齐了',
+          finding: '核心事实与授权边界清楚',
+        },
+        {
+          rule: '模型编造的未知规则',
+          result: 'pass',
+          severity: 'none',
+          quote: '第2场咕噜挥手展开账单面板',
+          finding: '不应该被放行的未知规则',
+        },
+      ],
+    }), [], { commerceMode: false })
+
+    await expect(extraRuleGates.check('G1', null)).rejects.toThrow('G1 缺少可核验的证据或检查范围不完整')
+    expect(extraRuleAudit.gates?.[0].passed).toBe(false)
+  })
 })
