@@ -37,6 +37,11 @@ import {
   type AsrTranscriptArtifact,
 } from './audio-asr'
 import {
+  fillMissingBeatLocations,
+  inferLocationFromSceneHeading,
+  isPseudoLocationLabel,
+} from './s1-script-common'
+import {
   formatBeatDialogueForScript,
   normalizeScriptDialogueLines,
   syncBeatDialogueFields,
@@ -252,12 +257,18 @@ export function offsetSegmentBeats(
       }
     })
 
+    const rawHeading = cleanText(obj.sceneHeading ?? obj.location, `场景 ${idx + 1}`)
+    const rawLocation = cleanText(obj.location)
+    const resolvedLoc = rawLocation && !isPseudoLocationLabel(rawLocation)
+      ? rawLocation
+      : inferLocationFromSceneHeading(rawHeading)
     const baseBeat: OriginalScriptBeat = {
       beatIndex: idx + 1,
       startSec: clampedStart,
       endSec: clampedEnd,
       timecode: formatTimecodeRange(clampedStart, clampedEnd),
-      sceneHeading: cleanText(obj.sceneHeading ?? obj.location, `场景 ${idx + 1}`),
+      ...(resolvedLoc ? { location: resolvedLoc } : {}),
+      sceneHeading: rawHeading,
       visualAction: cleanText(obj.visualAction ?? obj.action ?? obj.visual, ''),
       dialogue: cleanText(obj.dialogue, ''),
       ...(cleanText(obj.voiceover) ? { voiceover: cleanText(obj.voiceover) } : {}),
@@ -1409,7 +1420,7 @@ export async function analyzeStorageVideoForStage1(
     const primaryModel = completedSegments.find((s) => s.model)?.model
       || (params.videoEngine === 'gemini-3.8-flash' ? 'openlux::gemini-3.6-flash' : 'doubao-seed-2-1-pro-260628')
 
-    const artifact: OriginalScriptArtifact = {
+    const normalizedArtifact = fillMissingBeatLocations({
       sourceMode: 'video_analysis',
       title: merged.title,
       summary: merged.summary,
@@ -1447,6 +1458,17 @@ export async function analyzeStorageVideoForStage1(
       arkFileId: null,
       arkModel: primaryModel,
       rawAnalysisText: truncateRawAnalysisText(fullScriptText),
+    })
+
+    const refreshedFullScriptText = formatChapteredFullScriptText(
+      normalizedArtifact.title,
+      normalizedArtifact.beats,
+      normalizedArtifact.chapters || [],
+    )
+    const artifact: OriginalScriptArtifact = {
+      ...normalizedArtifact,
+      fullScriptText: refreshedFullScriptText,
+      rawAnalysisText: truncateRawAnalysisText(refreshedFullScriptText),
     }
 
     await params.onProgressUpdate?.(buildProgress('completed')).catch(() => undefined)

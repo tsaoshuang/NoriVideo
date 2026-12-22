@@ -557,6 +557,7 @@ function useOptionalViewerSession() {
   ).SessionContext
   const ctxVal = useContext(rawCtx ?? FALLBACK_VIEWER_SESSION_CTX)
   if (rawCtx) return ctxVal?.data ?? null
+  // eslint-disable-next-line react-hooks/rules-of-hooks -- NextAuthReact.SessionContext is a static module-level constant
   return NextAuthReact.useSession()?.data ?? null
 }
 
@@ -4752,8 +4753,22 @@ export function BatchWorkflowClient({
               }}
             >
               <AppIcon name="brain" className="h-3.5 w-3.5 shrink-0 wf-ctrl-icon" />
-              <span className="wf-ctrl-label">{activeStage === 'script_analysis' ? '视频理解' : '文本推理'}</span>
-              <strong className="wf-ctrl-val">{activeStage === 'script_analysis' ? videoUnderstandingLabel : textModelLabel}</strong>
+              <span className="wf-ctrl-label">
+                {activeStage === 'script_analysis' && !(
+                  activeItem?.inputPayload.sourceType === 'pasted_script'
+                  || (activeItem?.inputPayload.skipVideoAnalysis && !activeItem?.inputPayload.sourceVideoStorageKey && !activeItem?.inputPayload.sourceVideoMaterialId)
+                )
+                  ? '视频理解'
+                  : '文本推理'}
+              </span>
+              <strong className="wf-ctrl-val">
+                {activeStage === 'script_analysis' && !(
+                  activeItem?.inputPayload.sourceType === 'pasted_script'
+                  || (activeItem?.inputPayload.skipVideoAnalysis && !activeItem?.inputPayload.sourceVideoStorageKey && !activeItem?.inputPayload.sourceVideoMaterialId)
+                )
+                  ? videoUnderstandingLabel
+                  : textModelLabel}
+              </strong>
               <AppIcon name="chevronDown" className="h-3 w-3 shrink-0 wf-ctrl-caret" />
             </button>
 

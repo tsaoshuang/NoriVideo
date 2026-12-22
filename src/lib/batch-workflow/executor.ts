@@ -149,6 +149,7 @@ import {
   WORKFLOW_MAX_SHOTS,
 } from './quality'
 import { analyzeStorageVideoForStage1 } from './long-video-understanding'
+import { fillMissingBeatLocations } from './s1-script-common'
 import { standardizePastedScriptWithLlm } from './s1-text-script'
 import { resolveEffectiveWorkflowVisualStyle } from './visual-styles'
 import {
@@ -335,6 +336,9 @@ function buildSystemPromptWithExamples(
       .map((ex, idx) => `### 示例 ${idx + 1}：${ex.title}\n输入：${ex.input}\n输出：\n${ex.output}`)
       .join('\n\n')
     sections.push(`---\n参考高质量范例：\n${examplesBlock}`)
+  }
+  if (skill.outputSchema && Object.keys(skill.outputSchema).length > 0) {
+    sections.push(`---\n输出 JSON Schema 约束：\n${JSON.stringify(skill.outputSchema, null, 2)}`)
   }
   return sections.join('\n\n')
 }
@@ -1240,7 +1244,7 @@ export function normalizeStage1OriginalScript(params: {
     7200,
   )
 
-  return {
+  const normalized = fillMissingBeatLocations({
     sourceMode: 'video_analysis',
     title,
     summary: cleanText(raw.summary, fullScriptText.slice(0, 120)),
@@ -1263,7 +1267,12 @@ export function normalizeStage1OriginalScript(params: {
     arkFileId: params.arkFileId ?? null,
     arkModel: params.arkModel ?? null,
     rawAnalysisText: truncateRawAnalysisText(params.rawText),
+  })
+
+  if (beats.length > 0) {
+    normalized.fullScriptText = formatOriginalScriptTextFromBeats(title, normalized.beats)
   }
+  return normalized
 }
 
 function formatRewrittenScriptTextFromScenes(
@@ -2312,6 +2321,19 @@ async function executeStage1ScriptAnalysisCore(params: {
       title: params.item.title,
       pastedScript: pasted,
       durationTargetSec: params.item.inputPayload.durationTargetSec,
+      skill: params.skill,
+      customInstruction: params.stageParams.customInstruction,
+      productName: params.item.inputPayload.productName,
+      extraNotes: params.item.inputPayload.extraNotes,
+      compileSkillPrompt: (selectedSkill) =>
+        buildSystemPromptWithExamples(
+          {
+            systemPrompt: selectedSkill.systemPrompt ?? '',
+            fewShotExamples: selectedSkill.fewShotExamples ?? [],
+            ...selectedSkill,
+          },
+          { mode: 'inline' },
+        ),
       executionMeta: params.executionMeta,
       callLlmJson: async ({ action, systemPrompt, userPrompt, maxTokens }) => {
         const res = await callWorkflowLlmJson({

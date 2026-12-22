@@ -428,7 +428,7 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
     }
   }, [onNotify])
 
-  const handleImportPastedScript = useCallback(async (target: 'script_rewrite' | 'asset_extraction') => {
+  const handleImportPastedScript = useCallback(async (target: 'script_analysis' | 'script_rewrite' | 'asset_extraction' = 'script_analysis') => {
     const trimmed = pastedScript.trim()
     if (!trimmed) {
       onNotify('请先粘贴或输入剧本内容。', 'error')
@@ -439,9 +439,13 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
     try {
       await onRunStage({
         pastedScript: trimmed,
-        stageParamsOverride: { targetStage: target },
+        ...(target === 'script_analysis'
+          ? {}
+          : {
+              stageParamsOverride: { targetStage: target },
+              jumpAfterRun: target,
+            }),
         forceRerun: true,
-        jumpAfterRun: target,
       })
       setShowRepasteBox(false)
     } catch (err) {
@@ -910,21 +914,37 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
             </div>
           </div>
         ) : simpleMode ? (
-          <WorkflowSourceInput
-            size="hero"
-            mode={sourceMode}
-            video={null}
-            script={pastedScript}
-            uploading={uploading}
-            uploadProgress={uploadProgress}
-            uploadingFileName={uploadingFileName}
-            disabled={running}
-            onModeChange={setSourceMode}
-            onPickFile={(file) => void uploadLocalVideo(file)}
-            onClearVideo={() => undefined}
-            onCancelUpload={uploading ? handleCancelUpload : undefined}
-            onScriptChange={setPastedScript}
-          />
+          <div className="flex flex-col gap-3">
+            <WorkflowSourceInput
+              size="hero"
+              mode={sourceMode}
+              video={null}
+              script={pastedScript}
+              uploading={uploading}
+              uploadProgress={uploadProgress}
+              uploadingFileName={uploadingFileName}
+              disabled={running}
+              onModeChange={setSourceMode}
+              onPickFile={(file) => void uploadLocalVideo(file)}
+              onClearVideo={() => undefined}
+              onCancelUpload={uploading ? handleCancelUpload : undefined}
+              onScriptChange={setPastedScript}
+            />
+            {sourceMode === 'script' ? (
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  className="wf-btn wf-btn-primary"
+                  data-testid="wf-s1-parse-script-btn"
+                  disabled={running || uploading || !pastedScript.trim()}
+                  onClick={() => void handleImportPastedScript('script_analysis')}
+                >
+                  <AppIcon name="sparkles" className="h-3.5 w-3.5" />
+                  <span>{running ? '正在按 S1 Skill 解析…' : '按当前 S1 Skill 解析并格式化剧本'}</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
         ) : (
           <div
             className={`wf-s1-dropzone${dragOver ? ' is-dragover' : ''}`}
@@ -1011,7 +1031,7 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
           </div>
         ) : null}
 
-        <div className="wf-divider" data-expert-only>跳过视频解析，直接粘贴剧本</div>
+        <div className="wf-divider" data-expert-only>导入已有剧本，按当前 S1 Skill 解析并格式化</div>
 
         <div className="wf-s1-paste-box" data-expert-only>
           <input
@@ -1050,6 +1070,15 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
               >
                 <AppIcon name="fileText" className="h-3.5 w-3.5" />
                 {extractingScriptFile ? '正在读取文件…' : '上传剧本文件'}
+              </button>
+              <button
+                type="button"
+                className="wf-btn wf-btn-primary"
+                data-testid="wf-s1-parse-script-btn"
+                disabled={running || uploading || !pastedScript.trim()}
+                onClick={() => void handleImportPastedScript('script_analysis')}
+              >
+                <AppIcon name="sparkles" className="h-3.5 w-3.5" />按当前 S1 Skill 解析并格式化剧本
               </button>
               <button
                 type="button"
@@ -1193,13 +1222,17 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
             <div className="wf-card-head">
               <div className="wf-card-title">
                 <AppIcon name="fileText" className="h-4 w-4" />
-                <span>{simpleMode ? '文字剧本' : '纯文字剧本导入模式'}</span>
+                <span>{simpleMode ? '文字剧本' : (draft.arkModel ? '文字剧本（S1 Skill 解析标准化）' : '文字剧本（免模型结构化直通）')}</span>
               </div>
-              <span className="wf-badge is-stage" data-expert-only>已跳过视频解析</span>
+              <span className="wf-badge is-stage" data-testid="wf-s1-text-mode-badge">
+                {draft.arkModel ? '经 S1 Skill 解析标准化' : '免模型结构化直通'}
+              </span>
             </div>
             <div className="wf-card-body flex flex-col gap-3">
               <p className="wf-field-hint" data-expert-only>
-                当前条目由粘贴剧本直接生成结构化原剧本。你可以在右侧逐拍编辑，也可以随时切换为上传参考视频或重新粘贴原文。
+                {draft.arkModel
+                  ? '当前条目已按当前 S1 Skill 解析并标准化为结构化原剧本。你可以在右侧逐拍编辑，也可以随时切换参考视频或重新解析。'
+                  : '当前条目为完整结构化导入，已免模型直通映射为原剧本。你可以在右侧逐拍编辑，也可以随时按当前 S1 Skill 重新解析。'}
               </p>
               <div className="wf-meta-line wf-num">
                 {draft.beats.length} 个节拍 · 预估 {draft.estimatedDurationSec}s{draft.estimatedDurationSec >= 120 ? `（约 ${(draft.estimatedDurationSec / 60).toFixed(draft.estimatedDurationSec % 60 === 0 ? 0 : 1)} 分）` : ''} · {draft.characters.length} 角色
@@ -1218,7 +1251,7 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
                     }}
                   >
                     {running ? <span className="wf-spinner" /> : <AppIcon name="refresh" className="h-3.5 w-3.5" />}
-                    <span>重新拆解节拍</span>
+                    <span>按当前 S1 Skill 重新解析并格式化</span>
                   </button>
                 ) : null}
                 <button

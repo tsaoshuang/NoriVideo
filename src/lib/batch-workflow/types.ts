@@ -3315,7 +3315,10 @@ export function buildOriginalScriptFromPastedText(params: {
     summary: fullScriptText.slice(0, 140) + (fullScriptText.length > 140 ? '…' : ''),
     ...(groupIssue ? { groupIssue } : {}),
     estimatedDurationSec: inferredDuration,
-    hookAnalysis: '直接导入的文字剧本（已跳过视频解析阶段，可直接进入 S2 洗稿或 S3 资产提取）',
+    hookAnalysis:
+      sceneGroups.length === 0
+        ? '已降级为本地规则分段（未检测到标准场头，建议通过 S1 Skill 重新解析并补齐结构）'
+        : '本地规则导入的文字剧本（若需按 S1 Skill 标准化资产与节拍，可在 S1 重新解析）',
     characters: Array.from(characterNames).map((name, idx) => ({
       name,
       role: idx === 0 ? '主角' : '角色',

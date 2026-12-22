@@ -791,8 +791,12 @@ export function getUpdatedStageSkillInfo(
   // Local imports inherited the template ID and a placeholder v1 in older runs.
   // Prefer the actual output over the input, which may have changed since generation.
   if (stage === 'script_analysis') {
-    const mode = item.stageOutputs.script_analysis?.sourceMode
-    if (mode === 'pasted_script' || (!mode && item.inputPayload?.skipVideoAnalysis)) return null
+    const s1 = item.stageOutputs.script_analysis
+    const mode = s1?.sourceMode
+    const executedBySkillLlm = Boolean(s1?.arkModel)
+    if (!executedBySkillLlm && (mode === 'pasted_script' || (!mode && item.inputPayload?.skipVideoAnalysis))) {
+      return null
+    }
   }
   const usedId = (state.skillId || '').trim()
   const usedSlug = (state.skillSlug || '').trim()
@@ -826,6 +830,8 @@ export function getUpdatedStageSkillInfo(
     targetSkillVersion: activeSkill.version,
   }
 }
+
+export const resolveStageSkillUpdateInfo = getUpdatedStageSkillInfo
 
 export type StaleBannerMode =
   | 's4_skill_to_prompts'
@@ -936,12 +942,15 @@ export function getStaleBannerModel(params: {
         dismissLabel: '暂不重生成',
       }
     }
+    const isS1 = activeStage === 'script_analysis'
     return {
       mode: 'stage_skill_updated',
       dismissKey: activeSkillUpdate.key,
-      headline: '当前环节 Skill 已更新',
-      detail: `（${activeSkillUpdate.targetSkillName} v${activeSkillUpdate.targetSkillVersion}），是否用更新后的 Skill 重新生成本环节？`,
-      primaryLabel: '用新 Skill 重新生成',
+      headline: isS1 ? 'S1 Skill 已更新，建议重新解析' : '当前环节 Skill 已更新',
+      detail: isS1
+        ? `（${activeSkillUpdate.targetSkillName} v${activeSkillUpdate.targetSkillVersion}），是否用更新后的 S1 Skill 重新解析当前剧本？`
+        : `（${activeSkillUpdate.targetSkillName} v${activeSkillUpdate.targetSkillVersion}），是否用更新后的 Skill 重新生成本环节？`,
+      primaryLabel: isS1 ? '用新 Skill 重新解析' : '用新 Skill 重新生成',
       dismissLabel: '暂不重生成',
       targetSkillId: activeSkillUpdate.targetSkillId,
     }

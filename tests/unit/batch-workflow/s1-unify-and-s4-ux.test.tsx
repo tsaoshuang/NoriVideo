@@ -160,7 +160,7 @@ describe('S1 text-script standardization pipeline', () => {
             beatIndex: 1,
             location: action.includes('1') ? '办公室' : '天台',
             sceneHeading: action.includes('1') ? '第一场｜办公室' : '第二场｜天台',
-            visualAction: '动作',
+            visualAction: action.includes('1') ? '甲在办公室整理文件。' : '乙站在天台吹风。',
           },
         ],
       },
