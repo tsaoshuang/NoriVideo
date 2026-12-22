@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { cleanDialogueTags, continuityWarnings } from '@/lib/batch-workflow/rewrite-continuity'
 import { safeRewriteChange } from '@/lib/batch-workflow/product-protection'
-import { stagedChecks } from '@/lib/batch-workflow/rewrite-gates'
+import { quoteMatchesEvidence, stagedChecks } from '@/lib/batch-workflow/rewrite-gates'
 import type { PackageAudit } from '@/lib/batch-workflow/package-agent'
 
 const scene = { sceneIndex: 1, durationSec: 14, location: '厨房', visualAction: '她起身端起盘子', dialogue: '妈妈：饭已经做好了', beat: '摆桌' }
@@ -868,5 +868,144 @@ describe('staged evidence and bounded repairs', () => {
     await expect(fabricatedGates.check('G4', dramaOutline, dramaScenes)).rejects.toThrow('缺证项：源事实与授权边界')
     expect(fabricatedAudit.gates?.[0].passed).toBe(false)
     expect(fabricatedAudit.gates?.[0].missing).toEqual(['源事实与授权边界'])
+  })
+
+  it('matches quotes across quote-style/punctuation differences and local multi-clause compression (FD12/FD08) while rejecting fabrications (FD06)', () => {
+    const evidence = '总纲核心台词：“钱会断，账不会”。第4场画面：左罐标注3000元、右罐标注9000元，金色液位差异明显。'
+
+    // FD12: corner quotes vs curly double quotes + punctuation normalization
+    expect(quoteMatchesEvidence(evidence, '「钱会断，账不会」')).toBe(true)
+    expect(quoteMatchesEvidence(evidence, '钱会断, 账不会')).toBe(true)
+
+    // FD08: compressed multi-clause quote within local 200-char window
+    expect(quoteMatchesEvidence(evidence, '储备罐标注3000元、9000元，金色液位差异明显')).toBe(true)
+
+    // FD06: fabricated quote or partial fabrication must be rejected
+    expect(quoteMatchesEvidence(evidence, '表示动作“表示止损”')).toBe(false)
+    expect(quoteMatchesEvidence(evidence, '金色液位差异明显，表示止损')).toBe(false)
+    expect(quoteMatchesEvidence(evidence, '左罐标注3000元、右罐标注9000元，最后表示止损')).toBe(false)
+    expect(quoteMatchesEvidence(evidence, '表示止损3000元，9000元')).toBe(false)
+
+    // Distance > 200 chars between clauses must be rejected
+    const farApart = `左罐标注3000元，${'填充'.repeat(120)}金色液位差异明显`
+    expect(quoteMatchesEvidence(farApart, '左罐标注3000元，金色液位差异明显')).toBe(false)
+  })
+
+  it('allows unknown with severity "none" when quote is valid, surfaces specific finding, and injects G4 dialogue-evidence boundary in prompt', async () => {
+    const dramaSource = JSON.stringify([
+      [1, '路口', '大壮站在两个储备罐前', '大壮：我把情境卡片递给你。'],
+    ])
+    const dramaScenes = [
+      { sceneIndex: 1, durationSec: 12, location: '路口', visualAction: '程野站在左右两个储备罐前', dialogue: '程野：我先看清两边。', beat: '起点' },
+    ]
+    const report = audit()
+    let capturedPrompt = ''
+    const gates = stagedChecks(report, 'G1 G4', dramaSource, async (_action, prompt) => {
+      capturedPrompt = prompt
+      return {
+        checks: [
+          { rule: '源事实与授权边界', quote: '大壮：我把情境卡片递给你。', result: 'unknown', severity: 'none', finding: '情境卡片仅在源稿对白提及，正文未体现卡片去向' },
+          { rule: '总纲兑现与人物动机', quote: '程野站在左右两个储备罐前', result: 'pass', severity: 'none', finding: '人物动机与总纲一致' },
+          { rule: '跨场道具与动作', quote: '程野站在左右两个储备罐前', result: 'pass', severity: 'none', finding: '道具动作连贯' },
+          { rule: '对白重合与结尾重复', quote: '程野：我先看清两边。', result: 'pass', severity: 'none', finding: '对白无重合且无结尾重复' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    await expect(gates.check('G4', null, dramaScenes)).rejects.toThrow(
+      'G4 缺少可核验的证据或检查范围不完整（源事实与授权边界（证据不足）：情境卡片仅在源稿对白提及，正文未体现卡片去向），已停止交付。',
+    )
+    expect(capturedPrompt).toContain('源稿任何字段（包含对白台词、旁白或声效）中出现过的道具/设定/元素即为有效源证据')
+    expect(report.gates?.[0].passed).toBe(false)
+    expect(report.gates?.[0].missing).toEqual([])
+    expect(report.gates?.[0].results.find(r => r.rule === '源事实与授权边界')).toMatchObject({
+      result: 'unknown',
+      severity: 'none',
+    })
+  })
+
+  it('performs 1 targeted missing_retry when budget allows (passing on recovery, blocking if still missing or budget exhausted)', async () => {
+    const dramaSource = JSON.stringify([
+      [1, '路口', '左罐标注3000元、右罐标注9000元，金色液位差异明显', '大壮：钱会断，账不会'],
+    ])
+    const dramaScenes = [
+      { sceneIndex: 1, durationSec: 12, location: '路口', visualAction: '左罐标注3000元、右罐标注9000元，金色液位差异明显', dialogue: '程野：“钱会断，账不会”', beat: '对比' },
+    ]
+
+    // 1. Recovery succeeds on g4_missing_retry
+    const recoverAudit = { ...audit(), requests: 1, limit: 5 } as PackageAudit
+    const recoverActions: string[] = []
+    let retryPrompt = ''
+    const recoverGates = stagedChecks(recoverAudit, 'G1 G4', dramaSource, async (action, prompt) => {
+      recoverActions.push(action)
+      if (action === 'g4_1') {
+        return {
+          checks: [
+            { rule: '源事实与授权边界', quote: '左罐标注3000元、右罐标注9000元，金色液位差异明显', result: 'pass', severity: 'none', finding: '源事实核对通过' },
+            { rule: '总纲兑现与人物动机', quote: '完全编造的摘录', result: 'pass', severity: 'none', finding: '首轮误摘应触发补摘' },
+            { rule: '跨场道具与动作', quote: '程野：“钱会断，账不会”', result: 'pass', severity: 'none', finding: '道具动作核对通过' },
+            { rule: '对白重合与结尾重复', quote: '大壮：钱会断，账不会', result: 'pass', severity: 'none', finding: '对白无重合且无结尾重复' },
+          ],
+        }
+      }
+      retryPrompt = prompt
+      return {
+        checks: [
+          { rule: '总纲兑现与人物动机', quote: '程野：“钱会断，账不会”', result: 'pass', severity: 'none', finding: '补摘后总纲兑现核对通过' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    await expect(recoverGates.check('G4', null, dramaScenes)).resolves.toEqual([])
+    expect(recoverActions).toEqual(['g4_1', 'g4_missing_retry'])
+    expect(retryPrompt).toContain('missing 定向补摘')
+    expect(retryPrompt).toContain('["总纲兑现与人物动机"]')
+    expect(recoverAudit.gates?.[0].passed).toBe(true)
+    expect(recoverAudit.gates?.[0].missing).toEqual([])
+    expect(recoverAudit.gates?.[0].results).toHaveLength(4)
+
+    // 2. Still missing after 1 retry strictly blocks without a 2nd retry
+    const failAudit = { ...audit(), requests: 1, limit: 5 } as PackageAudit
+    const failActions: string[] = []
+    const failGates = stagedChecks(failAudit, 'G1 G4', dramaSource, async (action) => {
+      failActions.push(action)
+      if (action === 'g4_1') {
+        return {
+          checks: [
+            { rule: '源事实与授权边界', quote: '左罐标注3000元、右罐标注9000元，金色液位差异明显', result: 'pass', severity: 'none', finding: '源事实核对通过' },
+            { rule: '总纲兑现与人物动机', quote: '完全编造的摘录', result: 'pass', severity: 'none', finding: '首轮误摘应触发补摘' },
+            { rule: '跨场道具与动作', quote: '程野：“钱会断，账不会”', result: 'pass', severity: 'none', finding: '道具动作核对通过' },
+            { rule: '对白重合与结尾重复', quote: '大壮：钱会断，账不会', result: 'pass', severity: 'none', finding: '对白无重合且无结尾重复' },
+          ],
+        }
+      }
+      return {
+        checks: [
+          { rule: '总纲兑现与人物动机', quote: '二次依然编造', result: 'pass', severity: 'none', finding: '二次补摘仍无法定位' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    await expect(failGates.check('G4', null, dramaScenes)).rejects.toThrow('缺证项：总纲兑现与人物动机')
+    expect(failActions).toEqual(['g4_1', 'g4_missing_retry'])
+    expect(failAudit.gates?.[0].passed).toBe(false)
+
+    // 3. Exhausted budget (requests >= limit) skips missing_retry and blocks immediately
+    const noBudgetAudit = { ...audit(), requests: 5, limit: 5 } as PackageAudit
+    const noBudgetActions: string[] = []
+    const noBudgetGates = stagedChecks(noBudgetAudit, 'G1 G4', dramaSource, async (action) => {
+      noBudgetActions.push(action)
+      return {
+        checks: [
+          { rule: '源事实与授权边界', quote: '完全编造的摘录', result: 'pass', severity: 'none', finding: '预算已满不应补摘' },
+          { rule: '总纲兑现与人物动机', quote: '程野：“钱会断，账不会”', result: 'pass', severity: 'none', finding: '总纲兑现核对通过' },
+          { rule: '跨场道具与动作', quote: '左罐标注3000元、右罐标注9000元，金色液位差异明显', result: 'pass', severity: 'none', finding: '道具动作核对通过' },
+          { rule: '对白重合与结尾重复', quote: '大壮：钱会断，账不会', result: 'pass', severity: 'none', finding: '对白无重合' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    await expect(noBudgetGates.check('G4', null, dramaScenes)).rejects.toThrow('缺证项：源事实与授权边界')
+    expect(noBudgetActions).toEqual(['g4_1'])
   })
 })

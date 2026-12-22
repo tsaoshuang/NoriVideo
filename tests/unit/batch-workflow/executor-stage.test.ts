@@ -730,7 +730,7 @@ describe('workflow execution queue and recovery', () => {
       } else {
         expect(done.outcome).toBe('failed')
         expect(done.item.stageOutputs.script_rewrite).toEqual(old)
-        expect(report?.requests).toBe(mode === 'budget' ? 0 : mode === 'missing' ? 1 : 10)
+        expect(report?.requests).toBe(mode === 'budget' ? 0 : mode === 'missing' ? 2 : 10)
         await expect(reviewBatchItemStage({ ...args, action: 'approve' })).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
       }
     } finally { vi.unstubAllEnvs() }

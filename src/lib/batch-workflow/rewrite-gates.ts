@@ -97,6 +97,107 @@ function matchesBeforeWithReplacementTolerance(actual: unknown, before: string):
   return new RegExp(`^${pattern}$`).test(before)
 }
 
+function normalizeEvidenceText(value: string): string {
+  return value
+    .replace(/[「」『』“”"‘’']/g, '"')
+    .replace(/，/g, ',')
+    .replace(/。/g, '.')
+    .replace(/；/g, ';')
+    .replace(/：/g, ':')
+    .replace(/！/g, '!')
+    .replace(/？/g, '?')
+    .replace(/、/g, ',')
+    .replace(/（/g, '(')
+    .replace(/）/g, ')')
+    .replace(/【/g, '[')
+    .replace(/】/g, ']')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([,.;:!?()[\]"])\s*/g, '$1')
+    .replace(/([\u4e00-\u9fa5])\s+([\u4e00-\u9fa5])/g, '$1$2')
+    .trim()
+}
+
+function findAllPositions(haystack: string, needle: string): number[] {
+  const positions: number[] = []
+  let idx = haystack.indexOf(needle)
+  while (idx !== -1) {
+    positions.push(idx)
+    idx = haystack.indexOf(needle, idx + 1)
+  }
+  return positions
+}
+
+function hasAnyBigramInText(haystack: string, text: string): boolean {
+  if (text.length < 2) return true
+  for (let i = 0; i <= text.length - 2; i++) {
+    if (haystack.includes(text.slice(i, i + 2))) return true
+  }
+  return false
+}
+
+/**
+ * Verifies that a model-extracted quote is grounded in the evidence text.
+ * Supports exact match, punctuation/quote normalization, and bounded
+ * multi-clause matching within a 200-char local window while rejecting fabrications.
+ */
+export function quoteMatchesEvidence(text: string, quote: string): boolean {
+  if (!text || typeof quote !== 'string' || quote.trim().length < 4) return false
+  if (text.includes(quote)) return true
+
+  const normalizedText = normalizeEvidenceText(text)
+  const normalizedQuote = normalizeEvidenceText(quote)
+  if (normalizedQuote.length < 4) return false
+  if (normalizedText.includes(normalizedQuote)) return true
+
+  const clauses = normalizedQuote
+    .split(/[,.;:!?()[\]"]+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  if (clauses.length < 2) return false
+
+  const anchors: { text: string; positions: number[] }[] = []
+  for (const clause of clauses) {
+    if (clause.length < 2) continue
+    const directPositions = findAllPositions(normalizedText, clause)
+    if (directPositions.length > 0) {
+      anchors.push({ text: clause, positions: directPositions })
+      continue
+    }
+    const numericTokens = clause.match(/\d+(?:\.\d+)?[\u4e00-\u9fa5%a-zA-Z]*/g) ?? []
+    const numericAnchors = numericTokens.filter(tok => tok.length >= 3 && normalizedText.includes(tok))
+    if (numericAnchors.length > 0) {
+      const nonNumericRemainder = clause.replace(/\d+(?:\.\d+)?[\u4e00-\u9fa5%a-zA-Z]*/g, '').trim()
+      if (nonNumericRemainder.length <= 6 && hasAnyBigramInText(normalizedText, nonNumericRemainder)) {
+        for (const tok of numericAnchors) {
+          anchors.push({ text: tok, positions: findAllPositions(normalizedText, tok) })
+        }
+        continue
+      }
+    }
+    if (clause.length >= 3) return false
+  }
+
+  if (anchors.length < 2) return false
+  if (!anchors.some(a => a.text.length >= 4)) return false
+
+  const matchedChars = anchors.reduce((sum, a) => sum + a.text.length, 0)
+  const quoteContentChars = clauses.join('').length
+  if (quoteContentChars === 0 || matchedChars / quoteContentChars < 0.5) return false
+
+  const windowSize = 200
+  const candidateStarts = new Set<number>()
+  for (const a of anchors) {
+    for (const pos of a.positions) candidateStarts.add(pos)
+  }
+  for (const start of candidateStarts) {
+    const end = start + windowSize
+    if (anchors.every(a => a.positions.some(pos => pos >= start && pos + a.text.length <= end))) {
+      return true
+    }
+  }
+  return false
+}
+
 function summarizeBlockingResults(results: GateRecord['results']): string {
   return results
     .map((r) => {
@@ -151,7 +252,9 @@ export function stagedChecks(
             `仅以下结构性硬伤标为 P0/P1：主线/反转顺序错乱、人物知情线提前剧透或人设崩塌、核心道具/空间在跨段交接中发生矛盾或遗失、${commerceMode ? '带货场景违背商品约束、' : ''}或完全缺失 directorPrevis 方向。`,
             '以下微观执行细节应标为 P2（给出建议并放行进入正文写作，由后续 chunk 与 G3 落实）：总纲已声明道具归属与总体机位/视听方向，但尚未写全逐拍手部搁置/拿取过渡、非屏幕替代音效细节、人物微观步位触发等细化执行项。',
           ].join('')
-        : ''
+        : gate === 'G4'
+          ? 'G4 证据判定边界：源稿任何字段（包含对白台词、旁白或声效）中出现过的道具/设定/元素即为有效源证据，不得仅因“没有独立动作描写、只在对白提及”就标 unknown 或编造原文不存在的 quote。'
+          : ''
     const isG3 = gate === 'G3'
     const quoteHint = gate === 'G1'
       ? '从源节拍摘录'
@@ -184,72 +287,105 @@ export function stagedChecks(
     const record: GateRecord = { gate, round: round + 1, passed: false, results: [], missing: [] }
     const sourceLines = JSON.parse(source) as unknown[]
     const seenFindings = new Set<string>()
-    const checks: unknown[] = Array.isArray(raw.checks) ? raw.checks : []
-    for (const rule of rules) {
-      const matches = checks.filter((c): c is Record<string, unknown> => !!c && typeof c === 'object' && 'rule' in c && c.rule === rule)
-      if (!matches.length || (isG3 && matches.length !== 1)) {
-        record.missing.push(rule)
-        continue
-      }
-      const normalizedMatches: {
-        result: 'pass' | 'issue' | 'unknown'
-        severity: string
-        quote: string
-        finding: string
-        scene?: RewrittenScriptScene
-      }[] = []
-      let allValid = true
-      for (const c of matches) {
-        const { scene, text } = evidenceTextForCheck(gate, sourceLines, outline, scenes, c.scene)
-        if ((isG3 && rule !== `场${scene?.sceneIndex}`) ||
-            typeof c.quote !== 'string' || c.quote.trim().length < 4 || !text.includes(c.quote) ||
-            typeof c.finding !== 'string' || c.finding.trim().length < 6 || seenFindings.has(c.finding.trim()) ||
-            (c.result !== 'pass' && c.result !== 'issue' && c.result !== 'unknown') ||
-            (c.result !== 'pass' && (typeof c.severity !== 'string' || !/^P[0-3]$/.test(c.severity)))) {
-          allValid = false
-          break
+    const checks: unknown[] = Array.isArray(raw?.checks) ? raw.checks : []
+    const applyChecksForRules = (targetRules: string[], sourceChecks: unknown[]): string[] => {
+      const stillMissing: string[] = []
+      for (const rule of targetRules) {
+        const matches = sourceChecks.filter((c): c is Record<string, unknown> => !!c && typeof c === 'object' && 'rule' in c && c.rule === rule)
+        if (!matches.length || (isG3 && matches.length !== 1)) {
+          stillMissing.push(rule)
+          continue
         }
-        const rawSeverity = c.result === 'pass' ? 'none' : (c.severity as string)
-        const falsePositive = isG1FalsePositiveGuardrailIssue(gate, commerceMode, c.result, rawSeverity, c.finding)
-        const normalizedResult: 'pass' | 'issue' | 'unknown' = falsePositive ? 'pass' : c.result
-        const normalizedSeverity = normalizedResult === 'pass' ? 'none' : rawSeverity
-        normalizedMatches.push({
-          result: normalizedResult,
-          severity: normalizedSeverity,
-          quote: c.quote,
-          finding: c.finding,
-          scene,
+        const normalizedMatches: {
+          result: 'pass' | 'issue' | 'unknown'
+          severity: string
+          quote: string
+          finding: string
+          scene?: RewrittenScriptScene
+        }[] = []
+        let allValid = true
+        for (const c of matches) {
+          const { scene, text } = evidenceTextForCheck(gate, sourceLines, outline, scenes, c.scene)
+          const validSeverity = c.result === 'pass'
+            || (c.result === 'issue' && typeof c.severity === 'string' && /^P[0-3]$/.test(c.severity))
+            || (c.result === 'unknown' && typeof c.severity === 'string' && (c.severity === 'none' || /^P[0-3]$/.test(c.severity)))
+          if ((isG3 && rule !== `场${scene?.sceneIndex}`) ||
+              typeof c.quote !== 'string' || !quoteMatchesEvidence(text, c.quote) ||
+              typeof c.finding !== 'string' || c.finding.trim().length < 6 || seenFindings.has(c.finding.trim()) ||
+              (c.result !== 'pass' && c.result !== 'issue' && c.result !== 'unknown') ||
+              !validSeverity) {
+            allValid = false
+            break
+          }
+          const rawSeverity = c.result === 'pass' ? 'none' : (c.severity as string)
+          const falsePositive = isG1FalsePositiveGuardrailIssue(gate, commerceMode, c.result, rawSeverity, c.finding)
+          const normalizedResult: 'pass' | 'issue' | 'unknown' = falsePositive ? 'pass' : c.result
+          const normalizedSeverity = normalizedResult === 'pass' ? 'none' : rawSeverity
+          normalizedMatches.push({
+            result: normalizedResult,
+            severity: normalizedSeverity,
+            quote: c.quote,
+            finding: c.finding,
+            scene,
+          })
+        }
+        if (!allValid || !normalizedMatches.length) {
+          stillMissing.push(rule)
+          continue
+        }
+        const uniqueFindings = [...new Set(normalizedMatches.map(m => m.finding.trim()))]
+        const mergedFinding = uniqueFindings.join('；')
+        if (uniqueFindings.length > 1 && seenFindings.has(mergedFinding)) {
+          stillMissing.push(rule)
+          continue
+        }
+        for (const f of uniqueFindings) seenFindings.add(f)
+        seenFindings.add(mergedFinding)
+        let primary = normalizedMatches[0]
+        for (const item of normalizedMatches) {
+          if (resultRank(item.result, item.severity) > resultRank(primary.result, primary.severity)) {
+            primary = item
+          }
+        }
+        record.results.push({
+          rule,
+          result: primary.result,
+          severity: primary.severity,
+          quote: primary.quote,
+          finding: mergedFinding,
+          ...(primary.scene ? { scene: primary.scene.sceneIndex } : {}),
         })
       }
-      if (!allValid || !normalizedMatches.length) {
-        record.missing.push(rule)
-        continue
-      }
-      const uniqueFindings = [...new Set(normalizedMatches.map(m => m.finding.trim()))]
-      const mergedFinding = uniqueFindings.join('；')
-      if (uniqueFindings.length > 1 && seenFindings.has(mergedFinding)) {
-        record.missing.push(rule)
-        continue
-      }
-      for (const f of uniqueFindings) seenFindings.add(f)
-      seenFindings.add(mergedFinding)
-      let primary = normalizedMatches[0]
-      for (const item of normalizedMatches) {
-        if (resultRank(item.result, item.severity) > resultRank(primary.result, primary.severity)) {
-          primary = item
-        }
-      }
-      record.results.push({
-        rule,
-        result: primary.result,
-        severity: primary.severity,
-        quote: primary.quote,
-        finding: mergedFinding,
-        ...(primary.scene ? { scene: primary.scene.sceneIndex } : {}),
-      })
+      return stillMissing
     }
+    record.missing = applyChecksForRules(rules, checks)
     const ruleSet = new Set(rules)
-    const hasUnknownRule = checks.some(c => !c || typeof c !== 'object' || !('rule' in c) || typeof c.rule !== 'string' || !ruleSet.has(c.rule))
+    let hasUnknownRule = checks.some(c => !c || typeof c !== 'object' || !('rule' in c) || typeof c.rule !== 'string' || !ruleSet.has(c.rule))
+    const hasMissingRetryBudget = typeof audit.limit !== 'number' || typeof audit.requests !== 'number' || audit.requests < audit.limit
+    if (record.missing.length > 0 && hasMissingRetryBudget) {
+      const missingRules = [...record.missing]
+      const missingOneToOneHint = isG3
+        ? ''
+        : `checks 数组必须与 rules 一一对应（共 ${missingRules.length} 项，每条 rule 仅输出 1 个对象，不要按场次拆分同一条 rule）。`
+      const missingRetryPrompt = [
+        `${gate} 第 ${round + 1} 次审核（missing 定向补摘）。仅针对以下缺证项重新摘录并核对，不要重复输出已通过的规则。`,
+        gateBoundary,
+        `rule 必须逐字对应 ${JSON.stringify(missingRules)}。${missingOneToOneHint}`,
+        `quote 必须使用 Ctrl+C 原样从原文复制至少四个连续字符，禁止改写、缩写、合并或替换引号，禁止编造原文没有的词，${quoteHint}。`,
+        `每项分别给出具体结论，不得与前序结论重复。证据不足标 unknown（可填 severity: "none" 或 P0-P3，并从待核对字段原样摘录相关原文）。${jsonTemplate}`,
+        JSON.stringify({
+          missingRules,
+          source,
+          ...(outline ? { outline } : {}),
+          ...(scenes.length ? { scenes } : {}),
+        }),
+      ].filter(Boolean).join('\n')
+      const retryRaw = await request(`${gate.toLowerCase()}_missing_retry`, missingRetryPrompt)
+      const retryChecks: unknown[] = Array.isArray(retryRaw?.checks) ? retryRaw.checks : []
+      record.missing = applyChecksForRules(missingRules, retryChecks)
+      hasUnknownRule = hasUnknownRule || retryChecks.some(c => !c || typeof c !== 'object' || !('rule' in c) || typeof c.rule !== 'string' || !ruleSet.has(c.rule))
+      audit.events.push(`${gate} · 第 ${round + 1} 次补摘 · 补回 ${missingRules.length - record.missing.length}/${missingRules.length} 项`)
+    }
     const hard = record.results.filter(r => r.severity === 'P0' || r.severity === 'P1')
     const incomplete = record.missing.length > 0 || hasUnknownRule || !rules.length || record.results.length !== rules.length || record.results.some(r => r.result === 'unknown')
     record.passed = !incomplete && hard.length === 0
