@@ -3287,6 +3287,16 @@ export function buildOriginalScriptFromPastedText(params: {
   }
 }
 
+export const MAX_RAW_ANALYSIS_TEXT_CHARS = 120_000
+
+export function truncateRawAnalysisText(
+  rawText: string,
+  maxChars = MAX_RAW_ANALYSIS_TEXT_CHARS,
+): string {
+  if (rawText.length <= maxChars) return rawText
+  return `${rawText.slice(0, maxChars)}\n...[已截断：原始长度 ${rawText.length} 字符，保留前 ${maxChars} 字符]`
+}
+
 export function hasItemPendingAsyncTasks(
   item: Pick<BatchItemDTO, 'stageOutputs' | 'stageStates'> & { hasPendingAsyncTasks?: boolean },
 ): boolean {

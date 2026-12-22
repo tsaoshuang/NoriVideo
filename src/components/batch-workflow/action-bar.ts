@@ -99,6 +99,8 @@ export interface DeriveActionBarInput {
 }
 
 const ERROR_RULES: Array<[RegExp, string]> = [
+  [/G[1-4]\s*(?:缺少可核验的证据|有阻断问题)|已停止交付|分阶段审核|定向修订|两轮定向修订/i, '剧本核验未通过，请检查源剧本或改编设定后重试'],
+  [/商品保护未通过/i, '商品信息核验未通过，请核对原商品名称后重试'],
   [/timeout|timed out|超时/i, '等太久了'],
   [/quota|insufficient|余额|积分不足|402/i, '积分不够了'],
   [/429|rate.?limit|too many/i, '现在人多，稍等再试'],

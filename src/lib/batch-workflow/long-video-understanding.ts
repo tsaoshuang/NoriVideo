@@ -34,6 +34,7 @@ import {
   formatBeatDialogueForScript,
   normalizeScriptDialogueLines,
   syncBeatDialogueFields,
+  truncateRawAnalysisText,
   type LongVideoAnalysisCheckpoint,
   type LongVideoProgressSummary,
   type LongVideoSegmentCheckpoint,
@@ -1419,7 +1420,7 @@ export async function analyzeStorageVideoForStage1(
       fullScriptText,
       arkFileId: null,
       arkModel: primaryModel,
-      rawAnalysisText: fullScriptText.slice(0, 20000),
+      rawAnalysisText: truncateRawAnalysisText(fullScriptText),
     }
 
     await params.onProgressUpdate?.(buildProgress('completed')).catch(() => undefined)

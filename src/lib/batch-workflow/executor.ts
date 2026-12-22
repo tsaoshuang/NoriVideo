@@ -158,6 +158,7 @@ import {
   WORKFLOW_STAGE_META,
   WORKFLOW_TARGET_DURATION_MAX_SEC,
   WORKFLOW_TARGET_DURATION_MIN_SEC,
+  truncateRawAnalysisText,
   buildOriginalScriptFromPastedText,
   clampImagePrompt,
   formatBeatDialogueForScript,
@@ -1120,7 +1121,7 @@ function formatOriginalScriptTextFromBeats(title: string, beats: readonly Origin
   return lines.join('\n').trim()
 }
 
-function normalizeStage1OriginalScript(params: {
+export function normalizeStage1OriginalScript(params: {
   raw: Record<string, unknown> | null
   rawText: string
   item: BatchItemDTO
@@ -1211,8 +1212,9 @@ function normalizeStage1OriginalScript(params: {
     }
   })
 
-  const fullScriptText = cleanText(raw.fullScriptText)
-    || (beats.length > 0 ? formatOriginalScriptTextFromBeats(title, beats) : params.rawText.trim())
+  const fullScriptText = beats.length > 0
+    ? formatOriginalScriptTextFromBeats(title, beats)
+    : (cleanText(raw.fullScriptText) || params.rawText.trim())
 
   const measuredDuration =
     (typeof params.durationSeconds === 'number' && Number.isFinite(params.durationSeconds) && params.durationSeconds > 0
@@ -1253,7 +1255,7 @@ function normalizeStage1OriginalScript(params: {
     ...(params.cutHints && params.cutHints.length > 0 ? { cutHints: params.cutHints } : {}),
     arkFileId: params.arkFileId ?? null,
     arkModel: params.arkModel ?? null,
-    rawAnalysisText: params.rawText.slice(0, 20000),
+    rawAnalysisText: truncateRawAnalysisText(params.rawText),
   }
 }
 
@@ -2785,6 +2787,11 @@ async function executeStage2LongFormParallelCore(params: {
   const rewriteSession = currentPackageSession(params.skill)
   const scopedStory = rewriteSession ? JSON.stringify(params.scopedBeats.map(b => [b.beatIndex, b.sceneHeading, b.visualAction, b.dialogue, b.voiceover])) : ''
   const includeStory = scopedStory.length > 0 && scopedStory.length <= 32000
+  const isCommerceMode = Boolean(
+    params.protectedNames !== undefined ||
+    params.targetProductName ||
+    params.productBrief,
+  )
   const gates = rewriteSession?.audit.stagedReview ? stagedChecks(rewriteSession.audit, rewriteSession.files['SKILL.md'],
     scopedStory, async (action, prompt) => {
       const systemPrompt = '本次仅执行指定的剧本审核或局部修订。按照本轮 JSON 契约返回，禁止脚本。'
@@ -2801,7 +2808,7 @@ async function executeStage2LongFormParallelCore(params: {
         recordPackageErrorUsage(params.executionMeta, err)
         throw err
       }
-    }, [...(params.protectedNames ?? []), ...(params.targetProductName ? [params.targetProductName] : [])]) : null
+    }, [...(params.protectedNames ?? []), ...(params.targetProductName ? [params.targetProductName] : [])], { commerceMode: isCommerceMode }) : null
   if (gates && rewriteSession) {
     if (!includeStory || !chunks.length) throw Error('分阶段审核需要完整源节拍，请缩小选中章节范围。')
     if (rewriteSession.audit.limit < chunks.length + 5) throw Error(`分阶段审核至少需要 ${chunks.length + 5} 次请求，请调整上限。`)

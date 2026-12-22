@@ -48,4 +48,45 @@ describe('staged evidence and bounded repairs', () => {
     expect(repairs).toBe(mode === 'persistent' ? 2 : 1)
     expect(scene.visualAction).toBe('她起身端起盘子')
   })
+
+  it('omits 商品与承诺 from G1/G2 in pure drama mode (commerceMode: false) while keeping strict checks in commerce mode', async () => {
+    const dramaSource = JSON.stringify([[1, '书房', '他翻开《见人识相》', '主角：这本书写得真透彻']])
+    const dramaAudit = audit()
+    const dramaGates = stagedChecks(dramaAudit, 'G1 G4', dramaSource, async (_action, prompt) => {
+      expect(prompt).not.toContain('商品与承诺')
+      expect(prompt).not.toContain('商品规划与导演预演')
+      const isG1 = prompt.includes('G1 第')
+      const rules = isG1
+        ? ['源事件与人物关系', '核心事实与授权边界']
+        : ['主线与反转', '人物动机与知情状态', '道具与空间交接', '导演预演']
+      return {
+        checks: rules.map(rule => ({
+          rule,
+          quote: isG1 ? '他翻开《见人识相》' : '总纲保留《见人识相》书名线索',
+          result: 'pass',
+          severity: 'none',
+          finding: `已核对${rule}并确认无误`,
+        })),
+      }
+    }, [], { commerceMode: false })
+
+    await expect(dramaGates.check('G1', null)).resolves.toEqual([])
+    expect(dramaAudit.gates?.[0].passed).toBe(true)
+    await expect(dramaGates.check('G2', { summary: '总纲保留《见人识相》书名线索' })).resolves.toEqual([])
+    expect(dramaAudit.gates?.[1].passed).toBe(true)
+
+    const commerceAudit = audit()
+    const commerceGates = stagedChecks(commerceAudit, 'G1 G4', dramaSource, async () => ({
+      checks: ['源事件与人物关系', '核心事实与授权边界', '商品与承诺'].map(rule => ({
+        rule,
+        quote: '他翻开《见人识相》',
+        result: rule === '商品与承诺' ? 'unknown' : 'pass',
+        severity: rule === '商品与承诺' ? 'P1' : 'none',
+        finding: rule === '商品与承诺' ? '缺少外部商品资料' : `已核对${rule}并确认`,
+      })),
+    }), ['见人识相'], { commerceMode: true })
+
+    await expect(commerceGates.check('G1', null)).rejects.toThrow('G1 缺少可核验的证据')
+    expect(commerceAudit.gates?.[0].passed).toBe(false)
+  })
 })
