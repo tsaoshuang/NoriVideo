@@ -11,3 +11,9 @@ export async function signIn(_provider: string, options: Record<string, unknown>
 export async function getSession() {
   return await (await fetch('/__fixture/auth/session')).json()
 }
+export async function signOut() {
+  return { url: '/auth/signin' }
+}
+export function useSession() {
+  return { data: null, status: 'loading' }
+}

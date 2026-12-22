@@ -24,8 +24,15 @@ export async function createAuthPreview({ port = 0 } = {}) {
     define: { 'process.env.NODE_ENV': '"development"', 'process.env': '{}' },
   })
   const input = path.join(root, 'src/app/globals.css')
+  // Component-level CSS (e.g. personal-password.css) is emitted by esbuild as a second stylesheet.
+  const componentCss = bundle.outputFiles
+    .filter((file) => file.path.endsWith('.css'))
+    .map((file) => Buffer.from(file.contents).toString('utf8'))
+    .join('\n')
   const css = (await postcss([tailwindcss()]).process(await readFile(input, 'utf8'), { from: input, map: false })).css
-  const image = await readFile(path.join(root, 'public/auth/cinematic-landscape.webp'))
+    + `\n${componentCss}`
+  // CSS `mask: url('../components/brand/lanmiao-wordmark.svg')` resolves to /components/brand/... from /global.css.
+  const wordmark = await readFile(path.join(root, 'src/components/brand/lanmiao-wordmark.svg'))
   const brandImages = new Map(await Promise.all(['lanmiao-cat.png', 'lanmiao-cat-icon.png', 'lanmiao-cat-apple.png'].map(async (name) => [
     `/brand/${name}`, await readFile(path.join(root, 'public/brand', name)),
   ])))
@@ -36,8 +43,8 @@ export async function createAuthPreview({ port = 0 } = {}) {
     if (brandImages.has(pathname)) {
       res.setHeader('Content-Type', 'image/png'); return res.end(brandImages.get(pathname))
     }
-    if (req.url?.startsWith('/auth/cinematic-landscape.webp')) {
-      res.setHeader('Content-Type', 'image/webp'); return res.end(image)
+    if (pathname === '/components/brand/lanmiao-wordmark.svg') {
+      res.setHeader('Content-Type', 'image/svg+xml'); return res.end(wordmark)
     }
     if (req.url === '/fixture.js') {
       res.setHeader('Content-Type', 'text/javascript'); return res.end(script)
@@ -53,8 +60,12 @@ export async function createAuthPreview({ port = 0 } = {}) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8')
       return res.end('<!doctype html><html lang="zh"><h1>登录跳转验证完成</h1><p>这是独立界面预览，不连接业务账号。</p></html>')
     }
+    // Mirror the real layout.tsx theme attributes (production defaults to the orange night palette).
+    const themeParam = new URL(req.url || '/', 'http://localhost').searchParams.get('theme')
+    const preference = themeParam === 'light' || themeParam === 'dark' ? themeParam : 'orange'
+    const resolvedTheme = preference === 'light' ? 'light' : 'dark'
     res.setHeader('Content-Type', 'text/html; charset=utf-8')
-    res.end('<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>NoriVideo — 登录首页设计预览</title><link rel="icon" type="image/png" href="/brand/lanmiao-cat-icon.png?v=4"><link rel="stylesheet" href="/global.css"></head><body style="margin:0"><div id="root"></div><script src="/fixture.js"></script></body></html>')
+    res.end(`<!doctype html><html lang="zh" data-nori-theme="${resolvedTheme}" data-nori-theme-pref="${preference}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>LanmiaoTV — 登录首页设计预览</title><link rel="icon" type="image/png" href="/brand/lanmiao-cat-icon.png?v=4"><link rel="stylesheet" href="/global.css"></head><body style="margin:0"><div id="root"></div><script src="/fixture.js"></script></body></html>`)
   })
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve) })
   return { server, base: `http://127.0.0.1:${server.address().port}` }

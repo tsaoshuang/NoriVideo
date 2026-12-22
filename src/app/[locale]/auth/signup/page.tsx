@@ -248,8 +248,7 @@ export default function SignUpPersonalPage() {
               type="button"
               onClick={() => void sendCode()}
               disabled={sending || countdown > 0 || submitting || !isValidChinaPhone}
-              className="nori-auth-submit"
-              style={{ width: 'auto', minWidth: 118, paddingInline: 14, marginTop: 0, fontSize: 13 }}
+              className="nori-auth-sms-button"
             >
               {sending ? '发送中...' : countdown > 0 ? `${countdown}s 后重发` : '获取验证码'}
             </button>

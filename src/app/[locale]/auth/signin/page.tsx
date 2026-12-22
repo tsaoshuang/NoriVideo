@@ -201,7 +201,6 @@ export default function SignIn() {
       )}
     >
       <div className="nori-auth-tabs" data-active={loginTab} role="tablist" aria-label={english ? 'Sign-in method' : '登录方式'}>
-        <span className="nori-auth-tabs-thumb" aria-hidden="true" />
         <button
           type="button"
           role="tab"
@@ -327,8 +326,7 @@ export default function SignIn() {
                   type="button"
                   onClick={() => void handleSendLoginSms()}
                   disabled={sendingSms || smsCountdown > 0 || loading || !isValidChinaPhone}
-                  className="nori-auth-submit"
-                  style={{ width: 'auto', minWidth: 112, paddingInline: 12, marginTop: 0, fontSize: 12 }}
+                  className="nori-auth-sms-button"
                 >
                   {sendingSms ? '发送中...' : smsCountdown > 0 ? `${smsCountdown}s` : '获取验证码'}
                 </button>
@@ -351,11 +349,6 @@ export default function SignIn() {
           <span>{loading ? t('loginButtonLoading') : english ? 'Enter your workspace' : '进入创作工作台'}</span>
           {loading ? <Loader2 size={16} className="nori-auth-spinner" aria-hidden="true" /> : <ArrowRight size={16} aria-hidden="true" />}
         </button>
-        <div className="mt-2 flex items-center justify-center gap-2 text-[12px]">
-          <Link className="text-[var(--workspace-accent)] underline hover:text-[var(--workspace-text)]" href={signupQuery ? { pathname: '/auth/signup', query: signupQuery } : { pathname: '/auth/signup' }}>
-            {english ? 'Register personal account' : '手机号注册账号'}
-          </Link>
-        </div>
       </form>
       <SliderCaptchaModal
         open={captchaOpen}

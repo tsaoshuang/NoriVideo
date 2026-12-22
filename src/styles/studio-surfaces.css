@@ -120,29 +120,10 @@ html body .nori-auth {
   background: var(--workspace-bg);
   color: var(--workspace-text);
 }
-html body .nori-auth .nori-auth-header-actions {
-  gap: 10px;
-  flex-wrap: wrap;
-}
-html body .nori-auth .nori-auth-header {
-  min-height: 76px;
-}
-@media (min-width: 940px) {
-  html .nori-auth .nori-auth-layout {
-    padding-inline: 22px 6vw;
-    gap: 6vw;
-    grid-template-columns: minmax(0, 1.25fr) minmax(365px, 0.85fr);
-  }
-}
 @media (max-width: 660px) {
   html body .fos-workspace-shell .fos-toolbox-layout {
     padding: 6px;
     gap: 8px;
-  }
-  html body .nori-auth .nori-auth-header {
-    flex-wrap: wrap;
-    gap: 10px;
-    padding-block: 10px;
   }
 }
 /* Keep measured editor coordinates and the floating controls in the same CSS pixels. */

@@ -1,9 +1,24 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
+import { readdirSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import path from 'node:path'
 import { createAuthPreview } from '../../scripts/auth-home-preview.mjs'
 
-const { chromium } = createRequire('/private/tmp/nori-browser-tools-local/package.json')('playwright-core')
+function loadPlaywright() {
+  const candidates = [process.env.PLAYWRIGHT_CORE_PATH, path.join(process.cwd(), 'package.json')].filter(Boolean)
+  const npxRoot = path.join(homedir(), '.npm', '_npx')
+  try {
+    for (const entry of readdirSync(npxRoot)) candidates.push(path.join(npxRoot, entry, 'node_modules', 'playwright-core', 'package.json'))
+  } catch { /* no npx cache */ }
+  candidates.push('/private/tmp/nori-browser-tools-local/package.json')
+  for (const candidate of candidates) {
+    try { return createRequire(candidate)('playwright-core') } catch { /* try next */ }
+  }
+  throw new Error('playwright-core not found; set PLAYWRIGHT_CORE_PATH to a package.json that resolves it')
+}
+const { chromium } = loadPlaywright()
 const { server, base } = await createAuthPreview()
 const output = 'test-results/auth-redesign'
 await mkdir(output, { recursive: true })
@@ -16,7 +31,7 @@ async function open(viewport = { width: 1440, height: 900 }, query = '') {
   latest = page
   page.on('pageerror', (error) => browserErrors.push(error.name))
   await page.goto(`${base}/${query}`, { waitUntil: 'networkidle' })
-    await page.getByRole('heading', { name: query.includes('signup') ? '账号由管理员分配' : query.includes('lang=en') ? 'Welcome Back' : '欢迎回来', exact: true }).waitFor()
+    await page.getByRole('heading', { name: query.includes('signup') ? '注册 LanMiaoTV 个人账号' : query.includes('lang=en') ? 'Welcome Back' : '欢迎回来', exact: true }).waitFor()
     await page.locator('.nori-auth-creative-scene[data-scene-state="ready"] canvas').waitFor()
     await page.waitForTimeout(150)
     await page.waitForFunction(() => {
@@ -75,22 +90,26 @@ try {
       ambientColor: color(document.querySelector('.nori-auth-ambient')),
       fallback: getComputedStyle(document.querySelector('.nori-auth-scene-fallback')).backgroundImage,
       actionImage: getComputedStyle(document.querySelector('.nori-auth-submit')).backgroundImage,
+      cardBackdrop: getComputedStyle(document.querySelector('.nori-auth-card')).backdropFilter,
+      screenBg: color(document.querySelector('.nori-auth-screen')),
+      themePref: document.documentElement.getAttribute('data-nori-theme-pref'),
     }
     probe.remove()
     return result
   })
+  assert.equal(colors.themePref, 'orange', 'Preview mirrors the production default night palette')
   assert.equal(colors.page, colors.workspacePage)
-  assert.notEqual(colors.panel, colors.workspacePanel, 'Glass login card intentionally differs from opaque workspace cards')
-  assert.equal(colors.input, 'rgb(19, 19, 25)')
+  assert.equal(colors.panel, colors.workspacePanel, 'Sign-in panel uses the opaque workspace panel token')
+  assert.notEqual(colors.panel, colors.page, 'Sign-in panel separates from the page with a solid surface')
+  assert.equal(colors.input, colors.page, 'Inputs use the workspace inset token (same as the page surface)')
   assert.equal(colors.action, colors.workspaceAction)
   assert.equal(colors.ambient, 'none', 'Decorative ambient gradient must be removed')
   assert.equal(colors.ambientColor, 'rgba(0, 0, 0, 0)', 'Ambient layer must stay transparent so the creative scene supplies color')
   assert.equal(colors.fallback, 'none', 'Scene fallback must be a flat token color, not a gradient')
   assert.equal(colors.actionImage, 'none', 'Primary CTA must be a solid brand fill')
-  assert.match(colors.panel, /rgba\(20, 20, 27, 0\.82\)/)
-  cases.push('workspace-neutral-tokens-with-colorful-light-field-glass-card')
-  await password.getByRole('link', { name: '进入工作台', exact: true }).click()
-  assert.equal(await password.locator('#username').evaluate((element) => document.activeElement === element), true)
+  assert.equal(colors.cardBackdrop, 'none', 'Sign-in panel is solid, not a glass card')
+  assert.equal(colors.screenBg, 'rgb(11, 10, 9)', 'Screening panel stays cinema-dark in every theme')
+  cases.push('workspace-tokens-opaque-panel-solid-cta-cinema-screen')
   await fill(password)
   await password.getByRole('button', { name: '显示密码', exact: true }).click()
   assert.equal(await password.locator('#password').getAttribute('type'), 'text')
@@ -132,7 +151,7 @@ try {
     [401, 'CredentialsSignin', '账号或密码不正确'],
     [429, 'RateLimited', '请求过于频繁'],
     [500, 'CredentialsSignin', '登录服务暂时异常'],
-    [401, 'AdminSurfaceRequired', '平台 Admin 必须从下方'],
+    [401, 'AdminSurfaceRequired', '请前往平台独立管理后台登录'],
   ]) {
     const page = await open(status === 500 ? { width: 320, height: 568 } : undefined)
     await page.route('**/__fixture/auth/signin', (route) => route.fulfill({ json: { ok: false, status, error } }))
@@ -190,10 +209,11 @@ try {
     cases.push(`success-role-${role}-existing-redirect-preserved`)
   }
   const signup = await open({ width: 390, height: 700 }, '?signup=1')
-  assert.equal(await signup.locator('form').count(), 0)
+  assert.ok(await signup.locator('form').count() > 0, 'Personal signup form renders inside the shared stage')
   await bounds(signup.getByRole('link', { name: '返回登录', exact: true }))
+  await bounds(signup.locator('#personal-phone'))
   await signup.close()
-  cases.push('managed-registration-remains-closed-small-screen')
+  cases.push('personal-signup-shares-stage-small-screen')
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 700 }]) {
     const page = await open(viewport, '?lang=en')
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false)
