@@ -50,7 +50,8 @@ vi.mock('@/lib/model-capabilities/lookup', () => ({
 
 import { advanceBatchRun, reviewBatchItemStage, runBatchItemStage, selectShotTake, syncBatchItemTaskStatuses } from '@/lib/batch-workflow/executor'
 import { reviewKey } from '@/lib/batch-workflow/rewrite-review'
-import { WORKFLOW_STAGES, type WorkflowStage } from '@/lib/batch-workflow/types'
+import { WORKFLOW_STAGES, type StoryboardStageParams, type WorkflowStage } from '@/lib/batch-workflow/types'
+import type { RefinementChange } from '@/lib/batch-workflow/shot-refinement'
 
 function itemRow(index = 0, overrides: Record<string, unknown> = {}) {
   return {
@@ -364,7 +365,7 @@ describe('workflow execution queue and recovery', () => {
     serviceMock.resolveWorkflowSkill.mockResolvedValue({...skill('storyboard'),persistedPackage:true,packageOrigin:'stored',skillPackage:{files:{'SKILL.md':instructions,'references/seedance-prompt-refinement.md':'member reference'},instructions,frontmatter:{}}})
     const scenes=Array.from({length:20},(_,i)=>({...scene('人物走向小桌'),sceneIndex:i+1,location:`room ${Math.floor(i/4)}`,durationSec:12}))
     db.items=[itemRow(0,{currentStage:'storyboard',stageStates:{storyboard:{status:'pending'},script_rewrite:{status:'approved'},asset_extraction:{status:'approved'}},stageOutputs:{script_rewrite:{title:'测试',scenes,fullScriptText:'剧本',estimatedDurationSec:240},asset_extraction:{items:[]}}})]
-    let ranges:any[]=[]
+    let ranges:Array<{start:number;end:number;units:Array<{sceneIndex:number}>}>=[]
     llmMock.runModelGatewayTextCompletion.mockImplementation(async ({messages})=>{
       const user=messages.at(-1).content
       if (!ranges.length) {
@@ -376,10 +377,13 @@ describe('workflow execution queue and recovery', () => {
         return {content:JSON.stringify({...locked,videoPrompt:`第${locked.shotIndex}镜 0–${locked.durationSec}s\n人物走向小桌。\n镜尾停在桌前。`})}
       }
       const start=JSON.parse(user.split('\n').find((line:string)=>line.startsWith('[{"sceneIndex"')))[0].sceneIndex
-      return {content:JSON.stringify({shots:ranges.find(r=>r.start===start).units.map(({sceneIndex:n}:any)=>({shotId:`s${n}`,shotIndex:n,sceneIndex:n,durationSec:12,videoPrompt:`人物走向小桌，镜尾实拍交接点${n}。`,referencedAssetIds:[]}))})}
+      const range=ranges.find(r=>r.start===start)
+      if (!range) throw new Error(`Missing planned scene range for ${start}`)
+      return {content:JSON.stringify({shots:range.units.map(({sceneIndex:n})=>({shotId:`s${n}`,shotIndex:n,sceneIndex:n,durationSec:12,videoPrompt:`人物走向小桌，镜尾实拍交接点${n}。`,referencedAssetIds:[]}))})}
     })
     const args={workspaceOwnerId:'ws-1',actorId:'member',batchRunId:'run-1',itemId:'item-0',stage:'storyboard' as const}
-    await runBatchItemStage({...args,expectedRevision:0,stageParamsOverride:{maxShotDurationSec:45,boardMode:'director',packageAgentV2:{id:'skill-1',version:3,limit:16,serverMaterials:true,smart:true,autoRefine:true,instruction:'',planBoard:true,parallelScenes:true}} as any})
+    const stageParamsOverride={maxShotDurationSec:45,boardMode:'director' as const,packageAgentV2:{id:'skill-1',version:3,limit:16,serverMaterials:true,smart:true,autoRefine:true,instruction:'',planBoard:true,parallelScenes:true}}
+    await runBatchItemStage({...args,expectedRevision:0,stageParamsOverride})
     const {id,payload}=db.tasks[0]
     const done=await runBatchItemStage({...args,taskId:id,executionKey:payload.executionKey,refinementSource:payload.refinementSource,stageParamsOverride:payload.stageParamsOverride})
     expect(done.item.errorMessage).toBeFalsy()
@@ -400,7 +404,8 @@ describe('workflow execution queue and recovery', () => {
     db.items=[itemRow(0,{currentStage:'storyboard',status:'waiting_review',stageStates:{storyboard:{status:'waiting_review'},script_rewrite:{status:'approved'},asset_extraction:{status:'approved'}},stageOutputs:{script_rewrite:{fullScriptText:'剧本',scenes:[scene()]},storyboard:board,video_gen:{shots:[]}}})]
     const args={workspaceOwnerId:'ws-1',actorId:'member',batchRunId:'run-1',itemId:'item-0',stage:'storyboard' as const,forceRerun:true}
     const options={id:'skill-1',version:3,serverMaterials:true,instruction:'',limit:1,refine:{ids:['a'],note:'低机位'}}
-    const submit=()=>runBatchItemStage({...args,expectedRevision:db.items[0].revision,stageParamsOverride:{packageAgentV2:options} as any})
+    const stageParamsOverride:StoryboardStageParams & {packageAgentV2:typeof options}={packageAgentV2:options}
+    const submit=()=>runBatchItemStage({...args,expectedRevision:db.items[0].revision,stageParamsOverride})
     await submit()
     const {payload,id}=db.tasks.at(-1)
     await expect(submit()).rejects.toThrow()
@@ -412,7 +417,10 @@ describe('workflow execution queue and recovery', () => {
     await worker()
     await expect(submit()).rejects.toThrow()
     expect(llmMock.runModelGatewayTextCompletion).toHaveBeenCalledTimes(1)
-    const edit=(action:string,expectedRevision=db.items[0].revision)=>runBatchItemStage({...args,expectedRevision,stageParamsOverride:{refinementChange:{batch:payload.executionKey,action,ids:['a']}} as any})
+    const edit=(action:RefinementChange['action'],expectedRevision=db.items[0].revision)=>{
+      const stageParamsOverride:StoryboardStageParams & {refinementChange:RefinementChange}={refinementChange:{batch:payload.executionKey,action,ids:['a']}}
+      return runBatchItemStage({...args,expectedRevision,stageParamsOverride})
+    }
     await expect(edit('apply',0)).rejects.toThrow()
     const applied=await edit('apply')
     expect(applied.item.stageOutputs.storyboard?.shots[0].videoPrompt).toBe(videoPrompt)
