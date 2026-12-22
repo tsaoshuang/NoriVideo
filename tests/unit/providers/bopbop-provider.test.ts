@@ -796,7 +796,7 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
     }))
 
     const polled = await pollAsyncTask(externalId, 'user-1')
-    expect(polled).toEqual({
+    expect(polled).toMatchObject({
       downloadVideo: expect.any(Function),
       status: 'completed',
       resultUrl: 'https://media.cdn.example/final.mp4?sig=xyz',
@@ -805,6 +805,7 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
       resolution: '720p',
       aspectRatio: '16:9',
     })
+    expect(typeof polled.downloadVideo).toBe('function')
     expect(polled.downloadHeaders).toBeUndefined()
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock.mock.calls[0][0]).toBe('https://bopbop.tv/v1/videos/task_999')
@@ -818,7 +819,10 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
       }))
       .mockResolvedValueOnce(redirectResponse('https://bopbop.tv/v1/videos/task_content_1/edge', 302))
       .mockResolvedValueOnce(redirectResponse('https://oss.cdn.example/video.mp4?Expires=123', 307))
-      .mockResolvedValueOnce(new Response(Buffer.from('video')))
+      .mockResolvedValueOnce(new Response(new Uint8Array([4, 5, 6]), {
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': '3' },
+      }))
 
     const externalId = formatBopbopExternalId({
       providerId: 'bopbop',
@@ -833,9 +837,15 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
       modelToken: parsed.modelKeyToken,
     })
 
-    expect(polled.videoUrl).toBe('https://bopbop.tv/v1/videos/task_content_1/content')
+    expect(polled).toMatchObject({
+      status: 'completed',
+      resultUrl: 'https://bopbop.tv/v1/videos/task_content_1/content',
+      videoUrl: 'https://bopbop.tv/v1/videos/task_content_1/content',
+    })
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(await polled.downloadVideo!(async () => {})).toEqual(Buffer.from('video'))
+    expect(await polled.downloadVideo!(async () => {})).toEqual(Buffer.from([4, 5, 6]))
+    expect(polled.downloadHeaders).toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(4)
     expect(fetchMock.mock.calls[3][1].headers).toEqual({})
     expect(fetchMock.mock.calls[1][0]).toBe('https://bopbop.tv/v1/videos/task_content_1/content')
     expect(fetchMock.mock.calls[1][1]).toMatchObject({
@@ -846,6 +856,11 @@ describe('BopBop async video polling, cross-origin auth stripping & generator-ap
     expect(fetchMock.mock.calls[2][1]).toMatchObject({
       redirect: 'manual',
       headers: { Authorization: `Bearer ${TEST_API_KEY}` },
+    })
+    expect(fetchMock.mock.calls[3][0]).toBe('https://oss.cdn.example/video.mp4?Expires=123')
+    expect(fetchMock.mock.calls[3][1]).toMatchObject({
+      redirect: 'manual',
+      headers: {},
     })
 
     fetchMock.mockClear()

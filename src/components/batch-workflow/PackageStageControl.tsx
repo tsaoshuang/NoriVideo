@@ -154,8 +154,11 @@ export function PackageStageControl({
       if (question && report?.planBoard && !await confirmAction({title:'继续按原规划设置生成分镜？',message:`沿用原规划选项，剩余上限 ${limit-report.requests} 次请求，新请求按量计费。`,confirmLabel:'确认按量计费'})) return
       if (!question && planBoard && !await confirmAction({title:parallelScenes?'预规划后按场景并行生成？':'预规划后逐段生成分镜？',message:`增加 1 次全剧规划请求。${planDescription}工具续读、重试和准备步骤合计上限 ${limit} 次，失败也可能计费。`,confirmLabel:'确认按量计费'})) return
       if (!question && steps.length && !await confirmAction({title:'执行选中的准备步骤？',message:`生成前增加 ${steps.length} 次基础请求，工具续读和重试另计，合计上限 ${limit} 次。缺少原文证据将停止，已用请求照常计费。`,confirmLabel:'确认按量计费'})) return
+      const autoRefine = !question && skill.stage === 'storyboard' && control?.value.autoRefine
+      if (autoRefine && !await confirmAction({title:'生成后再精细化？',message:'首轮预算外，前 12 镜每镜另发一次完整资料请求，失败也可能计费。只生成候选，不会自动应用或生成视频。',confirmLabel:'确认额外计费',focusCancel:true})) return
       await onRun({
         packageAgentV2: {
+          ...(autoRefine ? {autoRefine:true} : {}),
           id: skill.id,
           version: skill.version,
           limit,

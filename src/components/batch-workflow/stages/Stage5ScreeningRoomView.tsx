@@ -873,6 +873,7 @@ export const Stage5ScreeningRoomView = memo(function Stage5ScreeningRoomView({
 
   return (
     <div className="wf-stage-root wf-s5-root" data-stage="video_gen">
+      {!!artifact?.archivedShots?.length && <details className="wf-card p-3"><summary>合并前视频历史（{artifact.archivedShots.length} 镜）</summary><p>保留全部原镜版本，可播放或打开核对。历史视频不会自动用于当前片段，也不会重新生成。</p>{artifact.archivedShots.map(s=><details key={s.shotId}><summary>原第{s.shotIndex}镜 · {s.title} · {s.takes.length} 个版本</summary>{s.takes.map((take,i)=>{const url=resolveTakeVideoUrl(take);return <div key={`${take.taskId??s.shotId}:${i}`} className="space-y-2 py-2"><p>版本 {i+1} · {take.durationSec} 秒 · {take.status}</p><pre className="whitespace-pre-wrap break-words text-sm">{take.prompt}</pre>{url&&<><video controls preload="none" className="max-h-72 max-w-full" src={url} aria-label={`原第${s.shotIndex}镜版本${i+1}`}/><a className="wf-btn wf-btn-subtle" href={url} target="_blank" rel="noreferrer">打开原视频</a></>}</div>})}</details>)}</details>}
       <div ref={toolbarRef} className={`wf-stage-toolbar${toolbarStuck ? ' is-stuck' : ''}`}>
         <div className="wf-stage-toolbar-info">
           <span className="wf-stage-toolbar-title">成片</span>

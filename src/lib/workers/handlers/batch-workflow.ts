@@ -36,6 +36,7 @@ export async function handleBatchWorkflowStageTask(job: Job<TaskJobData>) {
     stage: stage as WorkflowStage,
     skillIdOverride: typeof payload.skillIdOverride === 'string' ? payload.skillIdOverride : null,
     skillSlugOverride: typeof payload.skillSlugOverride === 'string' ? payload.skillSlugOverride : null,
+    refinementSource: typeof payload.refinementSource === 'string' ? payload.refinementSource : undefined,
     stageParamsOverride: (payload.stageParamsOverride || null) as StageParams | null,
     targetStage: typeof payload.targetStage === 'string' && isWorkflowStage(payload.targetStage) ? payload.targetStage : null,
     locale: job.data.locale,
@@ -57,7 +58,7 @@ export async function handleBatchWorkflowStageTask(job: Job<TaskJobData>) {
       const key = action.split('.').at(-1) || ''
       const gate = /^g([1-4])_(\d+)$/.exec(key)
       const title = gate ? `G${gate[1]} · 第 ${gate[2]} 轮审核` : key === 'bible' ? '编制总纲'
-        : key === 'direction_plan' ? '规划全剧分镜' : key === 'board_review' ? '整稿逐镜复核' : key === 'board_verify' ? '修订后整稿复查'
+        : key === 'refine_shot' ? '逐镜精细化' : key === 'direction_plan' ? '规划全剧分镜' : key === 'board_review' ? '整稿逐镜复核' : key === 'board_verify' ? '修订后整稿复查'
         : key.startsWith('prepare_') ? `准备步骤 ${key.slice(8)}` : key.startsWith('chunk_') ? `${stage === 'storyboard' ? '分镜' : '正文'}第 ${key.slice(6)} 段` : key.includes('repair') ? '局部修订' : '生成阶段成果'
       const message = `${title} · 第 ${index} 次请求，上限 ${limit} 次`
       // Phase milestones, independent of the billing limit and of parallel completion order.

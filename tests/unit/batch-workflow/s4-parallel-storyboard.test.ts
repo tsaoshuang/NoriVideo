@@ -45,6 +45,15 @@ function makeUnits(count: number, durationEach = 15): Stage4UpstreamUnit[] {
 }
 
 describe('S4 long-form parallel storyboard chunking', () => {
+  it('budgets continuous director clips from the actual 30–45 second preference',()=>{
+    const units=makeUnits(6,5.5).map(u=>({...u,payload:{...u.payload,location:'实验室'},label:'实验室'}))
+    const chunks=partitionUpstreamUnitsForParallelStoryboard({sourceKind:'scenes',units,maxShotDuration:45,preferredDurations:[30,33,45],preserveInputGroups:false})
+    expect(chunks).toHaveLength(1)
+    expect(chunks[0].targetSec).toBe(33)
+    expect(chunks[0].recommendedMinShots).toBe(1)
+    expect(chunks[0].recommendedMaxShots).toBe(1)
+    expect(chunks[0].units).toHaveLength(6)
+  })
   it('partitions a 51-scene (765s) drama into <=8 duration-balanced chunks covering scenes 1..51 in 1 parallel wave', () => {
     const units = makeUnits(51, 15)
     const chunks = partitionUpstreamUnitsForParallelStoryboard({
@@ -284,6 +293,7 @@ describe('S4 long-form parallel storyboard chunking', () => {
     expect(stitched.map((s) => s.shotIndex)).toEqual([1, 2, 3, 4])
     expect(stitched.map((s) => s.shotId)).toEqual(['shot_1', 'shot_2', 'shot_3', 'shot_4'])
     expect(stitched.map((s) => s.sceneIndex)).toEqual([1, 2, 7, 8])
+    expect(()=>stitchParallelStoryboardShots([Array.from({length:WORKFLOW_MAX_SHOTS+1},()=>chunkA[0])])).toThrow('未截断')
   })
 })
 

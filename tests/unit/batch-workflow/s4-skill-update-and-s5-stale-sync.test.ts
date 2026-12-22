@@ -358,6 +358,11 @@ describe('S4 Skill update & S5 stale synchronization behavior', () => {
     expect(synced.readyCount).toBe(1)
     expect(synced.pendingCount).toBe(2)
     expect(synced.totalCount).toBe(3)
+    expect(synced.archivedShots).toEqual(existingVideoGen.shots.filter(s=>!updatedStoryboard.shots.some(b=>b.shotId===s.shotId)))
+    const restored=syncVideoGenArtifactWithStoryboard({existingVideoGen:synced,storyboard:{...updatedStoryboard,shots:existingVideoGen.shots.map(s=>({...updatedStoryboard.shots[0],shotId:s.shotId,shotIndex:s.shotIndex}))}})
+    for(const original of existingVideoGen.shots) expect(restored.shots.find(s=>s.shotId===original.shotId)?.takes).toEqual(original.takes)
+    const again=syncVideoGenArtifactWithStoryboard({existingVideoGen:restored,storyboard:updatedStoryboard})
+    expect(again.archivedShots?.map(s=>s.shotId)).toEqual(synced.archivedShots?.map(s=>s.shotId))
   })
 
   it('auto-binds newly published versions under same custom or builtin slug so platform default promotion works on first click', () => {

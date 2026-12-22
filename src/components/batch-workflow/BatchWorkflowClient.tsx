@@ -137,6 +137,7 @@ import {
   pruneDeletedSkillIdsFromCache,
   uploadStage3AssetImageToProject,
 } from './stages/_helpers'
+import { supportsRefinement } from '@/lib/batch-workflow/shot-refinement'
 import { Stage4StoryboardView } from './stages/Stage4StoryboardView'
 import type { VoiceLibraryConsent, VoiceLibraryPlan } from '@/lib/batch-workflow/voice-library'
 import type { VoiceClipResult, VoiceClipSelection } from './stages/ShotVoiceClipDialog'
@@ -2045,7 +2046,7 @@ export function BatchWorkflowClient({
         const min = choices.stagedReview ? 6 : choices.planBoard ? 2 : 1
         if (!Number.isInteger(choices.limit) || choices.limit < min || choices.limit > 48) throw Error(`请在执行设置中将请求上限调至 ${min}–48 次。`)
         const charge = executionCharge(choices)
-        if (charge && !await confirmAction({title:`${STAGE_VERB[stage]} · 确认执行设置`,message:`${charge}合计上限 ${choices.limit} 次请求，按实际用量收费，失败也可能计费。`,cancelLabel:'返回调整',confirmLabel:'确认按量生成',focusCancel:true})) {
+        if (charge && !await confirmAction({title:`${STAGE_VERB[stage]} · 确认执行设置`,message:`${charge}合计上限 ${choices.limit + (choices.autoRefine ? 12 : 0)} 次请求，按实际用量收费，失败也可能计费。`,cancelLabel:'返回调整',confirmLabel:'确认按量生成',focusCancel:true})) {
           if (opts?.approvedItem) { setActiveStage(stage); notify('已保存审核，可调整生成设置后继续。','info') }
           opts?.onCancelled?.()
           return
@@ -4685,7 +4686,7 @@ export function BatchWorkflowClient({
                 control={executionControl}
                 onRun={async (stageParamsOverride) => {
                   await handleRunStage(activeStage, {
-                    skillIdOverride: activeStageSkill.id,
+                    skillIdOverride: (stageParamsOverride as {packageAgentV2?:{autoRefine?:boolean}}).packageAgentV2?.autoRefine ? undefined : activeStageSkill.id,
                     forceRerun: Boolean(activeItem.stageOutputs[activeStage]),
                     stageParamsOverride,
                   })
@@ -5385,6 +5386,29 @@ export function BatchWorkflowClient({
                       <WithElapsedSeconds active={isStageLlmRunning('storyboard')}>
                         {(elapsed) => (
                           <Stage4StoryboardView
+                            pacingControl={async body => {
+                              if (activeRevisionItemRef.current?.revision !== activeItem.revision || activeItemIdRef.current !== activeItem.id || activeStageDirtyRef.current) throw Error('请先保存当前分镜，再分析或合并。')
+                              const response=await apiFetch(`/api/batch-workflow/runs/${encodeURIComponent(activeRun.id)}/items/${encodeURIComponent(activeItem.id)}/pacing`,{
+                                method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(withExpectedRevision(body,activeItem)),
+                              })
+                              if(!response.ok) throw await readWorkflowMutationError(response,'时长分析或合并失败','generic')
+                              const result=await response.json()
+                              if(result.run) syncRunState(result.run,activeItem.id,{preserveDirtyDraft:true})
+                              return result
+                            }}
+                            refinement={activeStageSkill && nextEngine === 'package_agent' && supportsRefinement(activeStageSkill) ? {
+                              skill:activeStageSkill,
+                              submit:async override => {
+                                if (activeRevisionItemRef.current?.revision !== activeItem.revision || activeItemIdRef.current !== activeItem.id || activeStageDirtyRef.current) throw Error('请先核对并保存当前分镜。')
+                                const response = await apiFetch(`/api/batch-workflow/runs/${encodeURIComponent(activeRun.id)}/items/${encodeURIComponent(activeItem.id)}/step`, {
+                                  method:'POST',headers:{'Content-Type':'application/json'},
+                                  body:JSON.stringify(withExpectedRevision({stage:'storyboard',stageParamsOverride:override,...(override.packageAgentV2 ? {forceRerun:true} : {})},activeItem)),
+                                })
+                                if (!response.ok) throw await readWorkflowMutationError(response,'精细化操作失败','generic')
+                                const result = await response.json()
+                                if (result.run) syncRunState(result.run,activeItem.id,{preserveDirtyDraft:true})
+                              },
+                            } : undefined}
                             item={activeItem}
                             assetsArtifact={activeItem.stageOutputs.asset_extraction || null}
                             hasUpstreamScript={Boolean(

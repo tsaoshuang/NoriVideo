@@ -637,6 +637,8 @@ export interface WorkflowSkillDTO {
   qcRules: WorkflowSkillQcRules | null
   skillPackage?: WorkflowSkillPackage | null
   supportsStagedReview?: boolean
+  requiresPacingReview?: boolean
+  supportsRefinement?: boolean
   persistedPackage?: boolean
   packageOrigin?: 'stored' | 'builtin' | 'generated'
   executionSource?: SkillSourceMode
@@ -1032,6 +1034,7 @@ export interface AssetsArtifact {
 
 // Stage 4: storyboard -> StoryboardArtifact (shots[] + referencedAssetIds[] + @mention prompts)
 export interface StoryboardShotItem {
+  sourceShotIds?: string[]
   shotId: string
   shotIndex: number
   sceneIndex: number
@@ -1129,6 +1132,7 @@ export interface WorkflowExportRecord {
 }
 
 export interface VideoGenArtifact {
+  archivedShots?: VideoGenShotEntry[]
   modelKey: string
   aspectRatio: VideoAspectRatio
   resolution: string
@@ -1234,6 +1238,9 @@ export type BatchItemStageState = BatchStageState
 
 export interface BatchItemStageOutputs {
   assetScriptKey?: string
+  pacingReviewedKey?: string
+  boardMerges?: import('./board-merge').BoardMerge[]
+  refinements?: import('./shot-refinement').Refinement[]
   boardReview?: import('./board-direction').BoardReview
   boardReviewHistory?: import('./board-direction').BoardReview[]
   storyboardAssetKey?: string

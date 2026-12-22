@@ -9,12 +9,17 @@ export async function checkWorkflowSafety({ open, run, fullItem, snapshot, asset
   list.splice(4, 1, asset('blank', 'prop', '空资产', '', '', 'pending'))
   list.push(asset('ref', 'location', '场景反打', '', '', 'pending', { referenceImageUrl: 'ref' }))
   const skill = { ...skills.find(s => s.stage === 'storyboard'), stage: 'storyboard', id: 'stored', slug: 'stored', version: 2,
-    persistedPackage: true, packageOrigin: 'stored', skillPackage: undefined }
+    persistedPackage: true, packageOrigin: 'stored', supportsRefinement: true, skillPackage: undefined }
+  item.stageStates.storyboard.status = 'waiting_review'
   const templateSnapshot = { ...snapshot, stages: snapshot.stages.map(s => s.stage === 'storyboard'
     ? { ...s, skillId: skill.id, skillSlug: skill.slug, gateMode: 'manual_review' } : s) }
   const model = run({ items: [item], templateSnapshot })
+  templateSnapshot.stageParams = {storyboard:{maxShotDurationSec:45,boardMode:'director'}}
+  model.modelConfig = {...model.modelConfig,videoInputMode:'text',videoModelKey:'nori::seedance-pro'}
+  out.storyboard.shots.forEach(shot=>{shot.inputMode='text'})
   const posts = []
   const page = await open({ posts, handler: ({ p, method, body }) => {
+    if (p === '/api/frameos/generation-config') return {videoModels:[{modelKey:'nori::seedance-pro',name:'Seedance Pro',available:true,configured:true,options:{durationOptions:[4,5,6,8,10,12,45]}}]}
     if (p.endsWith('/skills')) return { skills: [skill, ...skills] }
     if (p.endsWith('/runs')) return { runs: [model] }
     if (p.endsWith('/run-1') || p.endsWith('/sync')) return { run: model }
@@ -63,14 +68,51 @@ export async function checkWorkflowSafety({ open, run, fullItem, snapshot, asset
   console.log('cleanup cancel/confirm and manual reverse passed')
   await stage('storyboard')
   const requests = []
+  const secondPass = []
   await page.route('**/items/item-1/step', route => {
-    requests.push(route.request().postDataJSON())
+    const payload = route.request().postDataJSON()
+    const opts = payload.stageParamsOverride
+    if (opts.packageAgentV2?.refine || opts.refinementChange) {
+      secondPass.push(payload)
+      if (opts.packageAgentV2) {
+        const shot = out.storyboard.shots[0]
+        out.refinements = [{ id:'test-batch', source:structuredClone(out.storyboard), createdAt:new Date().toISOString(), finished:true,
+          entries:[{id:shot.shotId,status:'ready',prompt:'测试候选'}] }]
+      } else out.storyboard.shots[0].videoPrompt = '测试候选'
+      item.revision++
+      return route.fulfill({status:200,json:{run:model,item}})
+    }
+    requests.push(payload)
     return route.fulfill({ status: 403, json: { error: { message: '执行设置被拒绝', code: 'FORBIDDEN' } } })
   })
+  const auto = page.getByLabel(/生成后精细化/).first()
+  assert.equal(await auto.isChecked(), false)
+  await page.locator('summary').filter({hasText:'视频提示词精细化'}).click()
+  await page.getByLabel('精细化补充要求').fill('保留机位')
+  await page.getByText('单镜精细化',{exact:true}).first().click()
+  await dialog.getByText('确认',{exact:true}).click()
+  await page.locator('summary').filter({hasText:'已就绪'}).first().click()
+  await page.getByText('应用候选',{exact:true}).click()
+  await dialog.getByText('确认',{exact:true}).click()
+  await page.getByText('恢复原稿',{exact:true}).waitFor()
+  const panel = page.locator('details').filter({has:page.getByLabel('精细化补充要求')}).last()
+  for (const i of [0,1]) await panel.locator('input[type=checkbox]').nth(i).check()
+  await page.getByText(/精细化所选/).click()
+  const batchResponse = page.waitForResponse(r=>r.url().endsWith('/step'))
+  await dialog.getByText('确认',{exact:true}).click()
+  await batchResponse
+  assert.deepEqual(secondPass.map(p=>p.stageParamsOverride.packageAgentV2?.limit ?? p.stageParamsOverride.refinementChange.action),[1,'apply',2])
+  assert.ok(secondPass.every(p=>!p.skillIdOverride && Number.isInteger(p.expectedRevision)))
+  assert.equal(secondPass[0].stageParamsOverride.packageAgentV2.refine.note,'保留机位')
+  await auto.check()
   await page.getByTestId('wf-s4-regenerate').click()
   await dialog.getByText('确认按量生成').click()
   await page.getByText(/执行失败：/).first().waitFor()
   assert.equal(requests.length, 1)
+  assert.equal(requests[0].stageParamsOverride.maxShotDurationSec,45)
+  assert.equal(requests[0].stageParamsOverride.packageAgentV2.autoRefine, true)
+  assert.equal(requests[0].stageParamsOverride.packageAgentV2.smart, true)
+  assert.equal(requests[0].stageParamsOverride.packageAgentV2.planBoard, true)
   assert.equal(requests[0].stageParamsOverride.packageAgentV2.parallelScenes, true)
   assert.equal(await page.getByText('重试保存').count(), 0)
   console.log('member S4 and execution error passed')

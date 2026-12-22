@@ -125,6 +125,40 @@ describe('POST step async contract', () => {
       auth.requireUserAuth.mockResolvedValue({ session: { user: { id: 'u-1', role: 'storyboard', permissions: [] } } })
     })
 
+    it('preserves bound member settings at 45s across planning and second-pass requests', async () => {
+      const post = (stageParamsOverride:Record<string,unknown>) => stepPOST(request('/api/batch-workflow/runs/run-1/items/item-1/step', {
+        stage:'storyboard', expectedRevision:3, stageParamsOverride,
+      }),stepContext)
+      const capable = {...skill,skillPackage:undefined,supportsRefinement:true}
+      for (const saved of [{planBoard:false}, {planBoard:true,smart:false,parallelScenes:false}, {smart:true,planBoard:true,parallelScenes:true}, {autoRefine:true}]) {
+        const choices = executionChoices(capable,item,saved)
+        const options = {...base,...choices}
+        expect('parallelScenes' in options).toBe(saved.planBoard !== false)
+        expect(!!choices.autoRefine).toBe('autoRefine' in saved)
+        const payload = {maxShotDurationSec:45,packageAgentV2:options}
+        expect((await post(payload)).status).toBe(200)
+        expect(executor.runBatchItemStage).toHaveBeenLastCalledWith(expect.objectContaining({stageParamsOverride:payload,expectedRevision:3}))
+        const expanded = serverMaterials(skill,'storyboard','skill_package',true,item,options)
+        expect(!!expanded.planBoard).toBe(choices.planBoard)
+        expect(!!expanded.parallelScenes).toBe(!!choices.parallelScenes)
+        expect(!!expanded.autoRefine).toBe(!!choices.autoRefine)
+      }
+      for (const ids of [['a'],['a','b']]) {
+        const options = {serverMaterials:true,id:skill.id,version:skill.version,instruction:'',limit:ids.length,refine:{ids,note:'保持低机位'}}
+        expect((await post({packageAgentV2:options})).status).toBe(200)
+        expect(serverMaterials(skill,'storyboard','skill_package',true,item,options).refine).toEqual(options.refine)
+        for (const patch of [{modelKey:'other'},{paths:[]},{resume:true},{autoRefine:true},{parallelScenes:true}]) {
+          expect((await post({packageAgentV2:{...options,...patch}})).status).toBe(403)
+        }
+      }
+      const change = {refinementChange:{batch:'b',ids:['a'],action:'apply'}}
+      expect((await post(change)).status).toBe(200)
+      for (const patch of [{modelKey:'other'},{skillId:'other'},{systemPrompt:'x'}]) {
+        expect((await post({...change,...patch})).status).toBe(403)
+        expect((await post({packageAgentV2:base,...patch})).status).toBe(403)
+      }
+    })
+
     it.each(['storyboard', 'personal', 'writer', 'owner'])('forwards default, serial and legacy settings for %s', async role => {
       auth.requireUserAuth.mockResolvedValue({ session: { user: { id: 'u-1', role, permissions: role === 'owner' ? ['admin'] : [] } } })
       for (const options of [
@@ -253,6 +287,15 @@ describe('POST sync write-only status reconciliation', () => {
 })
 
 describe('POST review revision forwarding', () => {
+  it('saves an ordinary storyboard member draft without submitting a paid step',async()=>{
+    auth.requireUserAuth.mockResolvedValue({session:{user:{id:'u-1',role:'storyboard',permissions:[]}}})
+    executor.reviewBatchItemStage.mockResolvedValue({run:runResult,item:itemResult})
+    const draft={stage:'storyboard',action:'save_draft',expectedRevision:3,editedOutput:{shots:[{shotId:'a',durationSec:6,inputMode:'text',videoPrompt:'人工编辑'}]}}
+    const response=await reviewPOST(request('/api/batch-workflow/runs/run-1/items/item-1/review',draft),stepContext)
+    expect(response.status).toBe(200)
+    expect(executor.reviewBatchItemStage).toHaveBeenCalledWith(expect.objectContaining({...draft,workspaceOwnerId:'ws-1'}))
+    expect(executor.runBatchItemStage).not.toHaveBeenCalled()
+  })
   it('passes expectedRevision to the executor', async () => {
     executor.reviewBatchItemStage.mockResolvedValue({ run: runResult, item: itemResult })
     const res = await reviewPOST(request('/api/batch-workflow/runs/run-1/items/item-1/review', {

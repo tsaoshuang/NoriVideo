@@ -40,7 +40,7 @@ import { boardHistory, boardKey, currentBoardWarnings, checkBoardRequest, checkR
 import { verifyPackageShots } from './board-speech'
 import { PackageFormatError } from './skill-output'
 import { boardContract } from './skill-guide'
-import { distributeTarget, pacingError, pacingInstruction } from './board-pacing'
+import { clipPlan, distributeTarget, pacingError, pacingInstruction } from './board-pacing'
 import { StrictBoardError, groupedConflict, boardSource, fitTime, modeFor, modeInstruction, modes, promptCamera, verifyStrictShots } from './board-source'
 import { activeRewrite, assetIdentities, resolveReuse, scriptIdentity } from './stage-integrity'
 import { runSteps } from './skill-steps'
@@ -48,6 +48,9 @@ import { stageEngine, requiredReferences } from './stage-engine'
 import { shotVersion, takeMatch, usableMatch, currentVideoCounts, reviewableHistory, type HistorySelection } from './video-version'
 import { serverMaterials } from './server-materials'
 import { isReverseLocation, needsBatchImage, removableImageLessIds } from './asset-safety'
+import { requiresPacingReview, checkedPrompt, checkRefinement, refinementKey, type RefineRequest, type RefinementChange } from './shot-refinement'
+import { editRefinement, refinementStore } from './refinement-store'
+import { fullRefinementPrompt, refineShots, startRefinement } from './refine-shots'
 import { keepReviewedOutput, restoreReviewedOutput } from './package-attempt'
 import { outlineText, parseArtifact } from './skill-artifact'
 import { originalProducts, hasCommerceSignal, preservationPrompt, verifyProducts, ProductProtectionError } from './product-protection'
@@ -3963,6 +3966,8 @@ export function partitionUpstreamUnitsForParallelStoryboard(params: {
   units: readonly Stage4UpstreamUnit[]
   maxShotDuration: number
   requestedTotalShots?: number
+  preferredDurations?: number[]
+  preserveInputGroups?: boolean
 }): Stage4StoryboardChunk[] {
   const units = params.units
   if (units.length === 0) return []
@@ -3988,7 +3993,7 @@ export function partitionUpstreamUnitsForParallelStoryboard(params: {
   }
 
   // Step 2: Determine balanced chunk count (cap at 8 for <900s dramas -> 1 single parallel wave!).
-  const grouped=units.every(u=>'cuts' in u.payload && u.payload.cuts?.length)
+  const grouped=params.preserveInputGroups !== false && units.every(u=>'cuts' in u.payload && u.payload.cuts?.length)
   const targetChunkCount = grouped ? units.length : Math.min(
     14,
     Math.max(2, Math.min(units.length, Math.ceil(totalDurationSec / 110))),
@@ -4068,9 +4073,11 @@ export function partitionUpstreamUnitsForParallelStoryboard(params: {
       recommendedMinShots = Math.min(maxBudgetPerChunk, Math.max(1, Math.floor(proportional * 0.85)))
       recommendedMaxShots = Math.min(maxBudgetPerChunk, Math.max(recommendedMinShots + 1, Math.ceil(proportional * 1.15)))
     } else {
+      const preferred=params.preferredDurations?.filter(d=>d>0&&d<=effectiveMaxDur)??[]
+      const plan={min:Math.min(...preferred),max:Math.max(...preferred)}
       const budget = computeSceneClipBudget(sliceDuration, effectiveMaxDur, maxBudgetPerChunk)
-      recommendedMinShots = budget.recommendedMinShots
-      recommendedMaxShots = budget.recommendedMaxShots
+      recommendedMinShots = preferred.length ? Math.min(maxBudgetPerChunk,Math.max(1,Math.ceil(sliceDuration/plan.max))) : budget.recommendedMinShots
+      recommendedMaxShots = preferred.length ? Math.min(maxBudgetPerChunk,Math.max(recommendedMinShots,Math.floor(sliceDuration/plan.min))) : budget.recommendedMaxShots
     }
     const locSummary = summarizeChunkLocations(slice)
     return {
@@ -4157,15 +4164,15 @@ export function remapChunkStoryboardShots(
 }
 
 /**
- * Flattens parallel chunk shots in order, caps at WORKFLOW_MAX_SHOTS,
+ * Flattens parallel chunk shots in order, rejects overflow without truncation,
  * and assigns strictly monotonic shotIndex & unique shotId values.
  */
 export function stitchParallelStoryboardShots(
   chunkShotLists: ReadonlyArray<readonly Record<string, unknown>[]>,
 ): Array<Record<string, unknown>> {
-  return chunkShotLists
-    .flat()
-    .slice(0, WORKFLOW_MAX_SHOTS)
+  const flat=chunkShotLists.flat()
+  if(flat.length>WORKFLOW_MAX_SHOTS) throw new Error('合并分镜超过镜头上限，已保留各段，未截断交付。')
+  return flat
     .map((entry, idx) => {
       const shotIndex = idx + 1
       return {
@@ -4376,7 +4383,7 @@ export function buildStage4ParallelChunkPrompts(params: {
     params.stageParams.pacingStyle ? `期望剪辑节奏：${params.stageParams.pacingStyle}` : '',
     params.stageParams.customInstruction ? `导演分镜特别指示：${params.stageParams.customInstruction}` : '',
     `S3 资产清单（仅可用以下精确 @name 并在 referencedAssetIds 填对应 id，无引用填 []）：\n${params.assetContextJson}`,
-    params.chunk.units.some(u=>'cuts' in u.payload && u.payload.cuts?.length) ? '每个 cuts 数组对应一个大镜头内部的剪辑时间线。以组内 start/end 秒为准，按序在 videoPrompt 写出每个小镜的时间段、画面动作、景别和运镜，保留全部 line 中的原声和口音；carry 仅续音，不重复起句。禁止为片名、目录、说明、分组标题、备注增加镜头。多出的尾帧时间用作收尾。' : '',
+    params.chunk.units.some(u=>'cuts' in u.payload && u.payload.cuts?.length) ? '每个 cuts 数组是原稿镜组内的剪辑时间线。严格还原时逐组一对一；导演优化时先按连续剧情安排生成片段，允许相邻镜组合并或按合法时长拆分，不能把原稿分组当作独立请求数。以组内 start/end 秒为来源，合并后重排为片段内从零开始的连续时间轴。按序在 videoPrompt 写出每个小镜的时间段、画面动作、景别和运镜，保留全部 line 中的原声和口音；carry 仅续音，不重复起句。禁止为片名、目录、说明、分组标题、备注增加镜头。多出的尾帧时间用作收尾。' : '',
     params.prevUnitSummary ? `上一段结尾衔接（仅供参考，勿重复拆分）：${params.prevUnitSummary}` : '',
     params.nextUnitSummary ? `下一段开头走向（仅供参考，勿提前拆分）：${params.nextUnitSummary}` : '',
     `本段必须完整拆分的上游${unitNoun}（共 ${params.chunk.units.length} 条，每条 shot 的 sceneIndex/sceneEndIndex 必须直接取下方对象的 \`sceneIndex\` 值 ${params.chunk.startUnitIndex}–${params.chunk.endUnitIndex}）：\n${JSON.stringify(
@@ -4870,7 +4877,7 @@ async function executeStage4StoryboardCore(params: {
   const maxShotDuration = resolveSkillAwareStage4MaxShotDuration(videoCaps, params.stageParams, params.skill)
 
   const grouped = !s2 && !!s1?.beats.some(b=>b.cuts?.length)
-  const conflict = !s2 && groupedConflict(s1,maxShotDuration)
+  const conflict = boardMode === 'strict' && !s2 && groupedConflict(s1,maxShotDuration)
   if(conflict) throw new ApiError('INVALID_PARAMS',{message:conflict})
   const source = buildStage4UpstreamUnits({s2,s1})
   const { upstreamSourceKind, upstreamUnits } = source
@@ -4935,18 +4942,20 @@ async function executeStage4StoryboardCore(params: {
 
   const pacing = pacingInstruction(stageParams, allowedClips, upstreamDurationSec)
   if (pacing) session?.audit.events.push(`生成片段 · ${pacing}`)
-  const split = grouped || upstreamUnits.length >= 10 || (upstreamUnits.length >= 8 && (stageParams.boardTargetSec ? source.upstreamDurationSec : upstreamDurationSec) >= 100)
-  const chunks = split ? distributeTarget(partitionUpstreamUnitsForParallelStoryboard({
-    sourceKind: upstreamSourceKind, units: upstreamUnits, maxShotDuration,
-    requestedTotalShots: effectiveRequestedShotCount || undefined,
-  }), stageParams.boardTargetSec) : []
-  if (stageParams.boardTargetSec && chunks.some(c => c.targetSec < Math.min(...allowedClips))) {
-    throw new ApiError('INVALID_PARAMS', { message: '按剧本比例分配后，部分分段低于模型最短时长。请提高目标总时长或跟随剧本。' })
+  const split = (grouped && boardMode==='strict') || upstreamUnits.length >= 10 || (upstreamUnits.length >= 8 && (stageParams.boardTargetSec ? source.upstreamDurationSec : upstreamDurationSec) >= 100)
+  const preferredClips=clipPlan(stageParams,allowedClips,upstreamDurationSec).preferred
+  // Plan physical scenes over the complete source before choosing execution chunks.
+  // A grouped import is a source timeline, not an instruction to bill one call per group in director mode.
+  const globalScenes:Stage4UpstreamUnit[][]=[]
+  for(const unit of upstreamUnits) {
+    const previous=globalScenes.at(-1)
+    if(!previous || separateBoardScenes(previous.at(-1)!,unit)) globalScenes.push([unit])
+    else previous.push(unit)
   }
   if (session?.audit.planBoard) {
-    const segments = split ? chunks.map(c=>c.units) : [upstreamUnits]
-    if (!upstreamUnits.length || (!session.audit.resumedFrom && !session.audit.answers && session.audit.requests+segments.length+1>session.audit.limit)) throw Error(`请确认分场完整，并为预规划与 ${segments.length} 段生成留足请求次数。`)
-    const ranges=segments.map((units,i)=>({start:units[0].unitIndex,end:units[units.length-1].unitIndex,units:units.map(compactStage4UnitPayload),...(stageParams.boardTargetSec ? {targetSec: chunks[i]?.targetSec ?? upstreamDurationSec} : {})}))
+    const segments = globalScenes
+    if (!upstreamUnits.length || (!session.audit.resumedFrom && !session.audit.answers && session.audit.requests+segments.length+1>session.audit.limit)) throw Error(`请确认分场完整，并为全剧预规划与后续生成留足请求次数。`)
+    const ranges=distributeTarget(segments.map(units=>({start:units[0].unitIndex,end:units[units.length-1].unitIndex,units:units.map(compactStage4UnitPayload),targetSec:units.reduce((n,u)=>n+u.durationSec,0)})),stageParams.boardTargetSec)
     const priority = resolveStageLlmModelPriority({stageModelOverride:params.stageModelOverride,userSelectedTextModelKey:params.modelConfig.textModelKey,
       platformDefaultLlmModelKey:resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(),'llm',{userId:params.actorId,actorId:params.actorId,workspaceOwnerId:params.workspaceOwnerId}),skillLlmModelKey:params.skill.modelPreferences?.llmModelKey})
     const action='batch-workflow.storyboard.direction_plan'
@@ -4966,6 +4975,14 @@ async function executeStage4StoryboardCore(params: {
     session.prompt+=`\n全剧分段设计，按场号取相应项，实际末镜优先于计划：${JSON.stringify(plan)}`
   }
 
+  // Execution partitioning follows the global direction plan; preferred clips share the same capability set.
+  const executionGroups=session?.audit.planBoard ? globalScenes : [upstreamUnits]
+  const chunks = split ? distributeTarget(executionGroups.flatMap(units=>partitionUpstreamUnitsForParallelStoryboard({
+    sourceKind:upstreamSourceKind,units,maxShotDuration,
+    requestedTotalShots:effectiveRequestedShotCount ? Math.max(1,Math.round(effectiveRequestedShotCount*units.length/upstreamUnits.length)) : undefined,
+    ...(boardMode!=='strict'?{preferredDurations:preferredClips,preserveInputGroups:false}:{}),
+  })).map((chunk,chunkIndex)=>({...chunk,chunkIndex})),stageParams.boardTargetSec):[]
+  if(stageParams.boardTargetSec && chunks.some(c=>c.targetSec<Math.min(...allowedClips))) throw new ApiError('INVALID_PARAMS',{message:'部分分段低于模型最短时长，请提高目标总时长或跟随剧本。'})
   // Parallel chunked storyboard generation for mid/long-form scripts (>= 10 scenes/beats or >= 8 units & >= 100s)
   // Runs up to STAGE4_PARALLEL_CHUNK_CONCURRENCY chunks concurrently for fast full-story coverage.
   if (split) {
@@ -5535,9 +5552,9 @@ export function buildStage5ShotSubmissionPlan<
     finalAudioEntries,
     finalVideoEntries,
     mentionReferences,
-    compiledPrompt: !compiled.prompt.trim() || compiled.prompt.includes(cleanVideoRule)
+    compiledPrompt: checkedPrompt(!compiled.prompt.trim() || compiled.prompt.includes(cleanVideoRule)
       ? compiled.prompt
-      : `${compiled.prompt}\n${cleanVideoRule}`,
+      : `${compiled.prompt}\n${cleanVideoRule}`),
     unresolvedMentions: compiled.unresolved,
     shotDuration,
     shotGenerateAudio,
@@ -6326,6 +6343,7 @@ async function executeStage5VideoGenCore(params: {
     pendingCount: 0,
     failedCount: 0,
     ...(existingS5?.exports ? { exports: existingS5.exports } : {}),
+    ...(existingS5?.archivedShots ? { archivedShots: existingS5.archivedShots } : {}),
   })
 
   return {
@@ -6662,6 +6680,7 @@ async function runTargetedStage5VideoGen(params: {
       pendingCount: 0,
       failedCount: 0,
       ...(currentVideo?.exports ? { exports: currentVideo.exports } : {}),
+      ...(currentVideo?.archivedShots ? { archivedShots: currentVideo.archivedShots } : {}),
     })
 
     const existingTaskIds = current.stageStates.video_gen.taskIds || []
@@ -7801,6 +7820,7 @@ export type RunBatchItemStageParams = {
   sourceVideoFileName?: string | null
   sourceVideoDurationSec?: number | null
   locale?: 'zh' | 'en'
+  refinementSource?: string
   expectedRevision?: number
   executionKey?: string
   taskId?: string
@@ -7982,6 +8002,28 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
     : null
   skill = selectSkillSource(skill, selectedSource)
   const manual = run.runMode === 'gated' && stageConfig.gateMode === 'manual_review'
+  const change = asRecord(params.stageParamsOverride).refinementChange as RefinementChange | undefined
+  const refine = asRecord(packageRequest).refine as RefineRequest | undefined
+  const autoRefine = asRecord(packageRequest).autoRefine === true
+  if(autoRefine && requiresPacingReview(skill)) throw new ApiError('INVALID_PARAMS',{message:'请先生成并确认片段编排，再选择已保存镜头进行精细化。'})
+  if (change !== undefined || refine !== undefined || autoRefine) {
+    if (params.stage !== 'storyboard' || !manual || !skill || selectedSource === 'system_prompt' || params.skillSlugOverride || params.skillIdOverride ||
+        (!isWorkerExecution && expectedRev !== (item.revision ?? 0))) {
+      throw new ApiError('INVALID_PARAMS', {message:'仅可操作当前已保存的分镜版本和绑定安装包。'})
+    }
+    if (change !== undefined) {
+      if (isWorkerExecution || packageRequest !== undefined) throw new ApiError('INVALID_PARAMS')
+      const updated = await editRefinement(item,skill,change,params.workspaceOwnerId)
+      return { item:updated, run:{...run,items:run.items?.map(i => i.id === updated.id ? updated : i)}, stage:params.stage, outcome:change.action === 'cancel' ? 'running' : 'waiting_review' }
+    }
+    try {
+      fullRefinementPrompt(skill)
+      if (refine !== undefined) {
+        checkRefinement(item,skill,refine,isWorkerExecution)
+        if (autoRefine || asRecord(packageRequest).limit !== refine.ids.length) throw Error('精细化预算与选择不符。')
+      }
+    } catch (error) { throw new ApiError('INVALID_PARAMS',{message:String(error)}) }
+  }
   // Resolve once at submission. A worker must not silently upgrade a previously queued task.
   if (!isWorkerExecution && packageRequest === undefined && skill?.skillPackage &&
     stageEngine(skill, params.stage, selectedSource, manual) === 'package_agent') {
@@ -7998,7 +8040,7 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
   const revisionInput = asRecord(params.stageParamsOverride).reviseSavedRewrite
   const revise = revisionInput !== undefined
   const boardInput = asRecord(packageRequest).boardCheck
-  const reviewOnly = reviewInput !== undefined || boardInput !== undefined
+  const reviewOnly = reviewInput !== undefined || boardInput !== undefined || refine !== undefined
   const resume = asRecord(packageRequest).resume === true
   const previousPackage = resume
     ? item.stageOutputs.packageFailures?.[params.stage] ?? (item.stageOutputs.packageFallback?.[params.stage] && !item.stageOutputs.packageReports?.[params.stage]?.failure ? undefined : (isWorkerExecution || item.stageStates[params.stage].status === 'failed') ? item.stageOutputs.packageReports?.[params.stage] : undefined)
@@ -8068,7 +8110,7 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
       const caps=resolveVideoCapabilitiesSummary(resolveEffectiveRuntimeVideoModelKey(resolved,viewer))
       const ceiling=resolveSkillAwareStage4MaxShotDuration(caps,mergedStageParams as StoryboardStageParams,skill)
       const available=caps.durationRange.allowed.filter(d=>d<=ceiling)
-      const conflict=pacingError({...pacingParams,boardMode:modeFor(item,pacingParams.boardMode)},available) || groupedConflict(src,Math.max(0,...available))
+      const conflict=pacingError({...pacingParams,boardMode:modeFor(item,pacingParams.boardMode)},available) || (modeFor(item,pacingParams.boardMode)==='strict' && groupedConflict(src,Math.max(0,...available)))
       if(conflict) throw new ApiError('INVALID_PARAMS',{message:conflict})
     }
   }
@@ -8238,6 +8280,7 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
               stageParamsOverride: packageRequest !== undefined
                 ? { ...asRecord(params.stageParamsOverride), packageAgentV2: packageRequest }
                 : params.stageParamsOverride || null,
+              ...(refine || autoRefine ? {refinementSource:refinementKey(item)} : {}),
               targetStage: params.targetStage || null,
               personalOwnerId: params.actorId,
             },
@@ -8330,6 +8373,46 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
       }
       if (params.stage==='storyboard' && executionKey && !reviewOnly) session.audit.checkpointExecution=executionKey
       if (session.audit.reuse) resolveReuse(item,session.audit.reuse)
+    }
+    const runRefinement = async (source: StoryboardArtifact) => {
+      if (!session || !skill || !executionKey || !item || refinementKey(item) !== params.refinementSource) throw Error('分镜输入发生变化，未发起精细化。')
+      const batch = startRefinement(executionKey, item, source, skill, refine)
+      const store = refinementStore(item,batch,params.workspaceOwnerId)
+      if (!await store.begin()) return false
+      try {
+        const priority = resolveStageLlmModelPriority({stageModelOverride:stageConfig.modelKey,userSelectedTextModelKey:run.modelConfig.textModelKey,
+          platformDefaultLlmModelKey:resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(),'llm',{userId:params.actorId,actorId:params.actorId,workspaceOwnerId:params.workspaceOwnerId}),skillLlmModelKey:skill.modelPreferences?.llmModelKey})
+        await refineShots({ batch, item, skill, script:activeRewrite(item) ?? boardSource(item) ?? sourceText(item),
+          model:run.modelConfig, reuse: refine ? item.stageOutputs.packageReports?.storyboard?.reuse : session.audit.reuse,
+          claim:store.claim, save:store.save,
+          call:async (systemPrompt,userPrompt,index) => {
+            const action = 'batch-workflow.storyboard.refine_shot'
+            await session.onRequest?.(action,index,batch.entries.length)
+            try {
+              const response = await callWorkflowLlmJson({workspaceOwnerId:params.workspaceOwnerId,actorId:params.actorId,projectId:run.projectId,action,
+                modelKey:priority.requestedModelKey,explicitModel:priority.explicitRequested,temperature:0.2,packageTextOnly:true,enableSkillTools:false,
+                boardRequest:{stopped:false},systemPrompt,userPrompt,maxTokens:8000})
+              if (response.usage) executionMeta.usage=addUsage(executionMeta.usage,response.usage)
+              addChargedCost(executionMeta,response.chargedCostCny)
+              return {text:String(response.json.text),model:response.modelKey,cost:response.chargedCostCny,truncated:response.truncated}
+            } catch (error) { recordPackageErrorUsage(executionMeta,error); throw error }
+          },
+        })
+      } finally { await store.finish() }
+      return true
+    }
+    if (refine !== undefined) {
+      if (!await runRefinement(item.stageOutputs.storyboard!)) return {item,run,stage:params.stage,outcome:'skipped'}
+      const row = await updateBatchItemWithRetry(item.id,latest => {
+        const current = mapBatchItemRow(latest), state = current.stageStates.storyboard
+        if (state.status !== 'running' || !matchesStageExecutionKey(current,'storyboard',executionKey)) return null
+        return {
+          ...(WORKFLOW_STAGES.some(s=>s!=='storyboard' && current.stageStates[s].status==='running') ? {} : {status:'waiting_review' as const,currentStage:'storyboard' as const}),
+          ...(current.executionKey===executionKey ? {executionKey:null} : {}),
+          stageStates:{...current.stageStates,storyboard:{...state,status:'waiting_review' as const,executionKey:null,finishedAt:new Date().toISOString(),durationMs:Date.now()-startedAtMs,...buildStageCostPatch(state,executionMeta)}},
+        }
+      },{workspaceOwnerId:params.workspaceOwnerId})
+      return {item:mapBatchItemRow(row),run:(await recomputeBatchRunSummary(run.id))||run,stage:params.stage,outcome:'waiting_review'}
     }
     if (boardInput !== undefined && session && skill) {
       const previous=item.stageOutputs.boardReview
@@ -8563,6 +8646,9 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
       asyncPending = result.asyncPending
     }
 
+    if (autoRefine && session && params.stage === 'storyboard' && !session.audit.question && !session.audit.failure) {
+      if (!await runRefinement(stageOutput as StoryboardArtifact)) return {item,run,stage:params.stage,outcome:'skipped'}
+    }
     const packageAudit = session ? auditStage(session, params.stage, stageOutput, item) : undefined
     if (packageAudit && params.stage === 'script_rewrite') {
       const comparison = compareDialogue(sourceText(item), (stageOutput as RewrittenScriptArtifact).scenes)
@@ -9607,7 +9693,7 @@ export function syncVideoGenArtifactWithStoryboard(params: {
   syncPromptMetadataOnReadyShots?: boolean
 }): VideoGenArtifact {
   const prevShotById = new Map((params.previousStoryboard?.shots || []).map((s) => [s.shotId, s]))
-  const existingS5ById = new Map(params.existingVideoGen.shots.map((entry) => [entry.shotId, entry]))
+  const existingS5ById = new Map([...(params.existingVideoGen.archivedShots || []),...params.existingVideoGen.shots].map((entry) => [entry.shotId, entry]))
   const syncedShots: VideoGenShotEntry[] = params.storyboard.shots.map((sbShot, idx) => {
     const existingShot = existingS5ById.get(sbShot.shotId)
     if (!existingShot) {
@@ -9662,6 +9748,7 @@ export function syncVideoGenArtifactWithStoryboard(params: {
   })
   return recomputeVideoGenArtifactCounts({
     ...params.existingVideoGen,
+    archivedShots: [...existingS5ById.values()].filter(s=>!params.storyboard.shots.some(b=>b.shotId===s.shotId)),
     shots: syncedShots,
   })
 }
@@ -10030,7 +10117,7 @@ export async function reviewBatchItemStage(params: {
           ? clientShot.title.trim().slice(0, 200)
           : existingShot.title
         const nextPrompt = typeof clientShot.prompt === 'string' && clientShot.prompt.trim()
-          ? clientShot.prompt.trim().slice(0, 4000)
+          ? checkedPrompt(clientShot.prompt.trim())
           : existingShot.prompt
         const nextDurationSec = typeof clientShot.durationSec === 'number'
           && Number.isFinite(clientShot.durationSec)
