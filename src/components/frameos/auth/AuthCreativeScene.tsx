@@ -283,7 +283,7 @@ export function AuthCreativeScene() {
         let frame = 0
         let lastFrame = 0
         let visible = true
-        let started = performance.now()
+        const started = performance.now()
         const resize = () => {
           const bounds = host.getBoundingClientRect()
           width = Math.max(1, Math.round(bounds.width))
