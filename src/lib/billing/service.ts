@@ -53,7 +53,7 @@ import {
 } from './ledger'
 import type { ApiType, UsageUnit } from './cost'
 import { getBillingMode } from './mode'
-import { BillingOperationError, DailyLimitExceededError, InsufficientBalanceError } from './errors'
+import { BillingOperationError, DailyLimitExceededError, InsufficientBalanceError, insufficientBalanceDetails } from './errors'
 import { roundMoney } from './money'
 import { withTextUsageCollection, type TextUsageEntry } from './runtime-usage'
 import type {
@@ -1365,8 +1365,7 @@ export function handleBillingError(error: unknown): NextResponse | null {
       {
         error: error.message,
         code: 'INSUFFICIENT_BALANCE',
-        required: error.required,
-        available: error.available,
+        ...insufficientBalanceDetails(error.required, error.available),
       },
       { status: 402 },
     )

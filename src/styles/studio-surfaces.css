@@ -120,12 +120,6 @@ html body .nori-auth {
   background: var(--workspace-bg);
   color: var(--workspace-text);
 }
-html body .nori-auth .nori-auth-card {
-  background: var(--workspace-surface);
-  border: 1px solid var(--workspace-border);
-  border-radius: 21px;
-  box-shadow: var(--studio-shadow);
-}
 html body .nori-auth .nori-auth-header-actions {
   gap: 10px;
   flex-wrap: wrap;
@@ -138,35 +132,6 @@ html body .nori-auth .nori-auth-header {
     padding-inline: 22px 6vw;
     gap: 6vw;
     grid-template-columns: minmax(0, 1.25fr) minmax(365px, 0.85fr);
-  }
-  html .nori-auth .nori-auth-story {
-    align-self: stretch;
-    display: flex;
-    flex-direction: column;
-    justify-content: flex-end;
-    padding: clamp(20px, 3.6vw, 63px);
-    border-radius: 24px;
-    isolation: isolate;
-    overflow: hidden;
-    background:
-      linear-gradient(0deg, #08131fe0, transparent 84%),
-      url('/auth/cinematic-landscape.webp') center/cover;
-    color: white;
-    --workspace-text: #fff;
-    --workspace-muted: #e7ecf4;
-    --workspace-accent: #fff;
-    --fos-text-1: #fff;
-    --fos-text-2: #e7ecf4;
-  }
-  html .nori-auth .nori-auth-story::before,
-  html .nori-auth .nori-auth-story-orbit {
-    display: none;
-  }
-  html .nori-auth .nori-auth-story h1 {
-    font-size: clamp(30px, 3.2vw, 58px);
-  }
-  html .nori-auth .nori-auth-creative-scene {
-    opacity: 0.08;
   }
 }
 @media (max-width: 660px) {

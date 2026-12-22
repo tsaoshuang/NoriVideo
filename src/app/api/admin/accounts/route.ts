@@ -1,6 +1,7 @@
 import { parseControls, setControls } from '@/lib/account/member-controls'
 import { readTeamPolicy, teamRemarkOf } from '@/lib/account/team-policy'
-import { cnyToPoints, pointsToCny } from '@/lib/billing/credit-policy'
+import { cnyToPoints } from '@/lib/billing/credit-policy'
+import { grantCreditBucketInTx } from '@/lib/billing/credit-buckets'
 import { Prisma } from '@prisma/client'
 import bcrypt from 'bcryptjs'
 import { NextRequest, NextResponse } from 'next/server'
@@ -477,15 +478,25 @@ export const POST = apiHandler(async (request: NextRequest) => {
       const wallet = await tx.userBalance.create({
         data: {
           userId: created.id,
-          balance: pointsToCny(initial),
+          balance: 0,
           frozenAmount: 0,
           totalSpent: 0,
         },
       })
-      if (initial) await tx.balanceTransaction.create({ data: {
-        userId: created.id, operatorId: actorId, type: 'recharge', amount: pointsToCny(initial), balanceAfter: wallet.balance,
-        idempotencyKey: `initial:${created.id}`, description: '创建管理账号时分配固定积分',
-      } })
+      const initialGrant = initial
+        ? await grantCreditBucketInTx(tx, {
+            userId: created.id,
+            sourceType: 'admin_grant',
+            sourceId: actorId,
+            points: initial,
+            expiresAt: null,
+            refundable: false,
+            reclaimable: false,
+            operatorId: actorId,
+            idempotencyKey: `initial:${created.id}`,
+            description: '创建管理账号时分配固定积分',
+          })
+        : null
       if (accountType === 'manager') {
         await tx.workspaceTeamProfile.create({
           data: {
@@ -497,7 +508,9 @@ export const POST = apiHandler(async (request: NextRequest) => {
           },
         })
       }
-      return initial ? { ...created, balance: { balance: wallet.balance } } : created
+      return initial
+        ? { ...created, balance: { balance: new Prisma.Decimal((initialGrant?.balanceAfter ?? toMoneyNumber(wallet.balance)).toFixed(6)) } }
+        : created
     })
 
     logInfo('[AccountAdmin] 账号已创建', {

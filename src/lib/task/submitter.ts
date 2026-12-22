@@ -17,6 +17,7 @@ import {
   DailyLimitExceededError,
   getBillingMode,
   InsufficientBalanceError,
+  insufficientBalanceDetails,
   prepareTaskBilling,
   requireGenerationCredit,
   requiresTaskBilling,
@@ -331,8 +332,7 @@ export async function submitTask(params: {
         await markTaskFailed(task.id, 'INSUFFICIENT_BALANCE', error.message)
         throw new ApiError('INSUFFICIENT_BALANCE', {
           message: error.message,
-          required: error.required,
-          available: error.available,
+          ...insufficientBalanceDetails(error.required, error.available),
         })
       }
       if (error instanceof DailyLimitExceededError) {

@@ -25,11 +25,13 @@ export const GET = apiHandler(async () => {
       projectLeader: true,
       permissions: true,
       workspaceOwnerId: true,
+      parentAccountId: true,
       balance: { select: { balance: true, frozenAmount: true } },
     },
   })
 
-  const ownerId = leader?.workspaceOwnerId?.trim() || ''
+  // Legacy subaccounts may only carry parentAccountId; member lookup below accepts both.
+  const ownerId = leader?.workspaceOwnerId?.trim() || leader?.parentAccountId?.trim() || ''
   if (
     !leader
     || leader.status !== 'active'

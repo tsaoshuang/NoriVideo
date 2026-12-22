@@ -24,6 +24,17 @@ export class InsufficientBalanceError extends Error {
   }
 }
 
+/**
+ * `INSUFFICIENT_BALANCE` details are always exposed in points (100 points = ¥1),
+ * the same unit used by the admin / leader credit routes and the daily-limit payload.
+ */
+export function insufficientBalanceDetails(requiredCny: number, availableCny: number) {
+  return {
+    required: cnyToPoints(requiredCny),
+    available: cnyToPoints(availableCny),
+  }
+}
+
 function formatLimitPoints(value: number) {
   return Number.isInteger(value) ? value.toLocaleString('zh-CN') : value.toFixed(2)
 }

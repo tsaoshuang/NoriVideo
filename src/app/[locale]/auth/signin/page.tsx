@@ -200,26 +200,27 @@ export default function SignIn() {
         </span>
       )}
     >
-      <div className="mb-4 grid grid-cols-2 gap-1 rounded-[10px] border border-[var(--workspace-border)] bg-[var(--workspace-inset)] p-1">
+      <div className="nori-auth-tabs" data-active={loginTab} role="tablist" aria-label={english ? 'Sign-in method' : '登录方式'}>
+        <span className="nori-auth-tabs-thumb" aria-hidden="true" />
         <button
           type="button"
+          role="tab"
+          aria-selected={loginTab === 'password'}
           onClick={() => { setLoginTab('password'); setError('') }}
-          className={`rounded-[8px] py-1.5 text-[12px] font-semibold transition-colors ${
-            loginTab === 'password' ? 'bg-[var(--workspace-selected)] text-[var(--workspace-text)]' : 'text-[var(--workspace-muted)] hover:text-[var(--workspace-text)]'
-          }`}
+          className={`nori-auth-tab${loginTab === 'password' ? ' is-active' : ''}`}
         >
           {english ? 'Password Sign-In' : '密码登录'}
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={loginTab === 'phone_sms'}
           onClick={() => {
             setLoginTab('phone_sms')
             setError('')
             window.setTimeout(() => phoneInput.current?.focus(), 0)
           }}
-          className={`rounded-[8px] py-1.5 text-[12px] font-semibold transition-colors ${
-            loginTab === 'phone_sms' ? 'bg-[var(--workspace-selected)] text-[var(--workspace-text)]' : 'text-[var(--workspace-muted)] hover:text-[var(--workspace-text)]'
-          }`}
+          className={`nori-auth-tab${loginTab === 'phone_sms' ? ' is-active' : ''}`}
         >
           {english ? 'SMS Code' : '手机验证码登录'}
         </button>

@@ -7,6 +7,8 @@
   --auth-text: var(--fos-text-1);
   --auth-muted: var(--fos-text-2);
   --auth-accent: var(--workspace-focus);
+  --auth-px: 0;
+  --auth-py: 0;
   position: relative;
   isolation: isolate;
   display: flex;
@@ -18,7 +20,7 @@
   background: var(--auth-bg);
   color: var(--auth-text);
   font: 14px/1.62 var(--font-geist-sans);
-  -webkit-font-smoothing:antialiased;
+  -webkit-font-smoothing: antialiased;
 }
 .nori-auth *, .nori-auth *::before, .nori-auth *::after,
 .nori-auth-help-dialog *, .nori-auth-help-dialog *::before { box-sizing: border-box; }
@@ -26,98 +28,289 @@
 .nori-auth a { color: inherit; text-decoration: none; }
 .nori-auth button { cursor: pointer; }
 .nori-auth :focus-visible, .nori-auth-help-dialog :focus-visible { outline: 2px solid var(--auth-accent); outline-offset: 4px; }
-.nori-auth-ambient { position: absolute; z-index: -1; inset: 0; pointer-events: none; background: transparent; }
-.nori-auth-creative-scene { position: absolute; z-index: -1; inset: 0; overflow: hidden; pointer-events: none; }
+
+/* ── Stage: ambient layer, WebGL scene, film frame ─────────────────────── */
+.nori-auth-ambient { position: absolute; z-index: -3; inset: 0; pointer-events: none; background: transparent; }
+.nori-auth-creative-scene { position: absolute; z-index: -2; inset: 0; overflow: hidden; pointer-events: none; }
 .nori-auth-scene-renderer, .nori-auth-scene-fallback { position: absolute; inset: 0; }
-.nori-auth-scene-renderer { opacity: 0; transition: opacity 1.2s ease; }
-.nori-auth-creative-scene.is-ready .nori-auth-scene-renderer { opacity: .92; }
+.nori-auth-scene-renderer { opacity: 0; transition: opacity 1.4s ease; }
+.nori-auth-creative-scene.is-ready .nori-auth-scene-renderer { opacity: 1; }
 .nori-auth-scene-renderer canvas { display: block; width: 100%; height: 100%; }
 .nori-auth-scene-fallback { background: var(--fos-bg-2); }
-html[data-nori-theme="light"] .nori-auth-creative-scene .nori-auth-scene-renderer { opacity: .17; }
 .nori-auth-creative-scene.is-ready .nori-auth-scene-fallback { opacity: .35; }
+html[data-nori-theme="light"] .nori-auth-creative-scene .nori-auth-scene-renderer { opacity: .32; }
+.nori-auth-frame {
+  position: absolute;
+  z-index: -1;
+  inset: 12px;
+  border: 1px solid rgb(var(--nori-ink) / calc(.07 * var(--nori-a)));
+  border-radius: 24px;
+  pointer-events: none;
+}
+
+/* ── Header ─────────────────────────────────────────────────────────────── */
 .nori-auth-header, .nori-auth-layout, .nori-auth-footer { width: 100%; max-width: 1536px; margin: 0 auto; padding-right: 64px; padding-left: 64px; }
-.nori-auth-header { display: flex; min-height: 100px; flex: none; align-items: center; gap: 24px; }
+.nori-auth-header { position: relative; z-index: 2; display: flex; min-height: 92px; flex: none; align-items: center; gap: 24px; }
 .nori-auth-brand { display: inline-flex; flex: none; align-items: center; gap: 12px; font-size: 23px; font-weight: 720; letter-spacing: -.8px; }
 .nori-auth-brand > span:last-child { display: inline-flex; align-items: baseline; }
-.nori-auth-brand-name { color: var(--workspace-accent); }
-.nori-auth-brand-light { color: var(--fos-text-1); font-weight: 700; }
-.nori-auth-brand sup { align-self: center; margin: 1px 0 0 12px; border-left: 1px solid var(--workspace-border); padding-left: 12px; color: var(--fos-text-2); font-family: var(--font-geist-mono), monospace; font-size: 9px; font-weight: 450; letter-spacing: 1.8px; }
 .nori-auth-brand-cat { align-self: center; }
-.nori-auth-header-label { margin-left: 24px; padding-left: 28px; border-left: 1px solid var(--workspace-border); color: var(--fos-text-4); font-size: 11px; letter-spacing: 1px; }
-.nori-auth-header-actions { display: flex; align-items: center; gap: 30px; margin-left: auto; }
-.nori-auth-help-trigger { display: inline-flex; align-items: center; gap: 6px; border: 0; padding: 6px 0; color: var(--fos-text-2); background: transparent; font-size: 12px !important; }
+.nori-auth-header-label { margin-left: 24px; padding-left: 28px; border-left: 1px solid var(--workspace-border); color: var(--fos-text-4); font-family: var(--font-geist-mono), monospace; font-size: 10px; letter-spacing: 1.6px; }
+.nori-auth-header-actions { display: flex; align-items: center; gap: 26px; margin-left: auto; }
+.nori-auth-help-trigger { display: inline-flex; align-items: center; gap: 6px; border: 0; padding: 6px 0; color: var(--fos-text-2); background: transparent; font-size: 12px !important; transition: color .18s; }
 .nori-auth-help-trigger:hover { color: var(--fos-text-1); }
-.nori-auth-header-enter { display: inline-flex; min-height: 35px; align-items: center; gap: 13px; border: 1px solid var(--fos-border-strong); border-radius: 6px; padding: 0 13px; color: var(--fos-text-1) !important; font-size: 11px; transition: background .18s, border-color .18s; }
+.nori-auth-header-enter { display: inline-flex; min-height: 35px; align-items: center; gap: 10px; border: 1px solid var(--fos-border-strong); border-radius: 999px; padding: 0 14px; color: var(--fos-text-1) !important; font-size: 11px; transition: background .18s, border-color .18s, transform .18s; }
+.nori-auth-header-enter svg { transition: transform .2s cubic-bezier(.16,1,.3,1); }
 .nori-auth-header-enter:hover { border-color: var(--fos-primary-border); background: var(--fos-primary-soft); }
-.nori-auth-layout { display: grid; flex: 1 0 auto; grid-template-columns: minmax(0, 1.5fr) minmax(350px, .88fr); align-items: center; gap: clamp(56px, 7.1vw, 116px); padding-top: 32px; padding-bottom: 54px; }
-.nori-auth-story { position: relative; min-width: 0; padding: 26px 0 32px; }
-.nori-auth-story::before { position: absolute; z-index: -1; inset: -50px -80px; background: color-mix(in srgb, var(--workspace-bg) 78%, transparent); content: ""; pointer-events: none; }
-.nori-auth-eyebrow { display: flex; align-items: center; gap: 10px; margin: 0 0 23px; color: var(--workspace-accent); font-family: var(--font-geist-mono), monospace; font-size: 10px; font-weight: 450; letter-spacing: 2.1px; }
-.nori-auth-eyebrow-line { width: 52px; height: 1px; margin-left: 5px; background: var(--fos-primary-border); }
-.nori-auth-story h1 { margin: 0; font-size: clamp(52px, 5.15vw, 82px); font-weight: 540; line-height: 1.13; letter-spacing: -.055em; }
-.nori-auth-story h1.fos-display { font-family: var(--fos-font-display); font-weight: 600; letter-spacing: -.01em; line-height: 1.24; }
-.nori-auth-story h1 > span { color: var(--workspace-text); }
-.nori-auth-story-description { max-width: 440px; margin: 25px 0 32px; color: var(--workspace-muted); font-size: 13px; line-height: 1.95; letter-spacing: .25px; }
-.nori-auth-story-orbit { position: relative; display: flex; height: 134px; align-items: center; justify-content: space-between; gap: 24px; margin: 8px 0 30px; overflow: hidden; }
-.nori-auth-orbit-track { position: relative; display: block; width: min(260px, 48%); aspect-ratio: 2; border: 1px solid #9ca9ff25; border-radius: 50%; transform: rotate(-14deg); }
-.nori-auth-orbit-track::before, .nori-auth-orbit-track::after { position: absolute; border: 1px solid #7ad7ff25; border-radius: 50%; content: ""; }
-.nori-auth-orbit-track::before { inset: 13px -28px; }
-.nori-auth-orbit-track::after { inset: 27px -57px; border-color: #bc8fff1a; }
-.nori-auth-orbit-track i { position: absolute; width: 7px; height: 7px; border: 1px solid #baf4ff; border-radius: 50%; background: #61d5ff; box-shadow: 0 0 16px #4cd7ffb3; }
-.nori-auth-orbit-track i:first-child { top: 8px; left: 39%; }
-.nori-auth-orbit-track i:nth-child(2) { right: -5px; bottom: 33%; width: 5px; height: 5px; background: #b794ff; box-shadow: 0 0 14px #a66bff; }
-.nori-auth-orbit-track i:nth-child(3) { bottom: 4px; left: 16%; width: 3px; height: 3px; }
-.nori-auth-orbit-caption { display: flex; flex-direction: column; gap: 6px; padding-right: 20px; color: var(--workspace-muted); font-family: var(--font-geist-mono), monospace; font-size: 9px; letter-spacing: 3px; line-height: 1.6; text-align: right; }
-.nori-auth-orbit-caption > span:last-child { color: var(--workspace-muted); }
-.nori-auth-workflow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 24px; }
-.nori-auth-workflow-item { position: relative; display: flex; min-width: 0; align-items: center; gap: 11px; }
-.nori-auth-workflow-icon { display: grid; width: 34px; height: 34px; flex: none; place-items: center; border: 1px solid var(--fos-primary-border); border-radius: 8px; color: var(--workspace-accent); background: var(--fos-primary-soft); }
+.nori-auth-header-enter:hover svg { transform: translate(2px, -2px); }
+
+/* ── Layout ─────────────────────────────────────────────────────────────── */
+.nori-auth-layout {
+  display: grid;
+  flex: 1 0 auto;
+  grid-template-columns: minmax(0, 1.25fr) minmax(370px, .85fr);
+  align-items: center;
+  gap: clamp(48px, 6.4vw, 112px);
+  padding-top: 18px;
+  padding-bottom: 46px;
+}
+
+/* ── Story column ───────────────────────────────────────────────────────── */
+.nori-auth-story {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 26px;
+  padding: 20px 0 24px;
+}
+.nori-auth-story-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; }
+.nori-auth-eyebrow { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--auth-accent); font-family: var(--font-geist-mono), monospace; font-size: 10px; font-weight: 500; letter-spacing: 2.2px; animation: nori-auth-rise .85s cubic-bezier(.16,1,.3,1) both; }
+.nori-auth-rec { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--fos-danger); box-shadow: 0 0 0 4px color-mix(in srgb, var(--fos-danger) 18%, transparent); animation: nori-auth-rec 1.9s ease-in-out infinite; }
+.nori-auth-eyebrow-line { width: 46px; height: 1px; margin-left: 4px; background: currentColor; opacity: .45; transform-origin: left; animation: nori-auth-draw-line 1.1s cubic-bezier(.16,1,.3,1) .3s both; }
+.nori-auth-slate {
+  display: inline-flex;
+  align-items: stretch;
+  overflow: hidden;
+  border: 1px solid var(--fos-border-mid);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--fos-bg-2) 66%, transparent);
+  color: var(--fos-text-3);
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 9.5px;
+  letter-spacing: 1.4px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  animation: nori-auth-rise .85s cubic-bezier(.16,1,.3,1) .12s both;
+}
+.nori-auth-slate-cell { padding: 6px 10px; border-left: 1px solid var(--fos-border-soft); white-space: nowrap; }
+.nori-auth-slate-cell:first-child { border-left: 0; }
+.nori-auth-slate-cell-time { color: var(--fos-text-1); font-variant-numeric: tabular-nums; letter-spacing: 1px; }
+.nori-auth-slate-cell-fps { color: var(--fos-text-4); }
+
+.nori-auth-story h1 {
+  margin: 0;
+  font-size: clamp(44px, 5.2vw, 84px);
+  font-weight: 600;
+  line-height: 1.12;
+  letter-spacing: -.03em;
+}
+.nori-auth-story h1.fos-display { font-family: var(--fos-font-display); font-weight: 600; letter-spacing: -.01em; line-height: 1.2; }
+.nori-auth-headline-line { display: block; }
+.nori-auth-headline-line.is-accent { position: relative; width: fit-content; color: var(--fos-brand-solid); }
+.nori-auth-token { display: inline-block; animation: nori-auth-token-in .95s cubic-bezier(.16,1,.3,1) both; animation-delay: calc(120ms + var(--i) * 46ms); }
+.nori-auth-token-space { display: inline-block; width: .28em; }
+.nori-auth-stroke { position: absolute; bottom: -.2em; left: 0; width: 100%; height: .22em; overflow: visible; pointer-events: none; }
+.nori-auth-stroke path { fill: none; stroke: var(--fos-brand-solid); stroke-linecap: round; stroke-width: 3.2; stroke-dasharray: 380; stroke-dashoffset: 380; opacity: .55; animation: nori-auth-draw 1.5s cubic-bezier(.16,1,.3,1) .8s forwards; }
+.nori-auth-story-description { max-width: 470px; margin: 0; color: var(--auth-muted); font-size: 13.5px; line-height: 1.95; letter-spacing: .25px; animation: nori-auth-rise .85s cubic-bezier(.16,1,.3,1) .45s both; }
+
+/* Filmstrip reel: one seamless marquee of solid feature-hue cards. */
+.nori-auth-reel {
+  position: relative;
+  height: 70px;
+  overflow: hidden;
+  border: 1px solid var(--fos-border-soft);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--fos-bg-2) 55%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  animation: nori-auth-rise .85s cubic-bezier(.16,1,.3,1) .55s both;
+}
+.nori-auth-reel-track { display: flex; width: max-content; height: 100%; align-items: center; animation: nori-auth-reel-scroll 40s linear infinite; will-change: transform; }
+.nori-auth-reel:hover .nori-auth-reel-track { animation-play-state: paused; }
+.nori-auth-reel-half { display: flex; align-items: center; gap: 10px; padding: 0 5px; }
+.nori-auth-reel-frame {
+  display: flex;
+  width: 128px;
+  height: 46px;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--frame-hue) 42%, transparent);
+  border-radius: 8px;
+  padding: 0 12px;
+  background: color-mix(in srgb, var(--frame-hue) 15%, var(--fos-bg-2));
+  color: var(--fos-text-1);
+}
+.nori-auth-reel-frame i { color: var(--frame-hue); font-family: var(--font-geist-mono), monospace; font-size: 9px; font-style: normal; letter-spacing: 1px; }
+.nori-auth-reel-frame b { font-size: 13px; font-weight: 650; letter-spacing: .06em; }
+
+.nori-auth-workflow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.nori-auth-workflow-item { position: relative; display: flex; min-width: 0; align-items: center; gap: 11px; animation: nori-auth-rise .8s cubic-bezier(.16,1,.3,1) calc(.66s + var(--i) * 90ms) both; }
+.nori-auth-workflow-icon { display: grid; width: 36px; height: 36px; flex: none; place-items: center; border: 1px solid color-mix(in srgb, var(--auth-accent) 34%, transparent); border-radius: 10px; color: var(--auth-accent); background: color-mix(in srgb, var(--auth-accent) 12%, transparent); transition: transform .25s cubic-bezier(.16,1,.3,1), background .25s; }
+.nori-auth-workflow-item:hover .nori-auth-workflow-icon { transform: translateY(-2px); background: color-mix(in srgb, var(--auth-accent) 20%, transparent); }
 .nori-auth-workflow-item > div { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
-.nori-auth-workflow-item strong { color: var(--fos-text-1); font-size: 11px; font-weight: 500; }
+.nori-auth-workflow-item strong { color: var(--fos-text-1); font-size: 11.5px; font-weight: 600; }
 .nori-auth-workflow-item > div > span { color: var(--fos-text-4); font-size: 10px; }
-.nori-auth-workflow-connector { margin-left: auto; padding-right: 12px; color: var(--workspace-muted); font-size: 12px; }
+.nori-auth-workflow-connector { margin-left: auto; padding-right: 10px; color: var(--fos-text-4); font-size: 12px; }
+
+/* ── Access card ────────────────────────────────────────────────────────── */
 .nori-auth-access { min-width: 0; scroll-margin-top: 24px; outline: none; }
-.nori-auth-card { position: relative; width: 100%; max-width: 416px; margin: 0 auto; border: 1px solid var(--workspace-border); border-radius: 10px; padding: 37px 33px 25px; background: var(--auth-panel); box-shadow: none; backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px); }
-.nori-auth-card::before { position: absolute; top: -1px; right: 32px; left: 32px; height: 1px; background: var(--workspace-border); content: ""; }
-.nori-auth-card-kicker { display: flex; align-items: center; gap: 7px; margin-bottom: 27px; color: var(--fos-text-4); font-family: var(--font-geist-mono), monospace; font-size: 8px; font-weight: 450; letter-spacing: 1.6px; }
-.nori-auth-card-kicker > span:first-child { width: 5px; height: 5px; border-radius: 50%; background: #77cfff; box-shadow: 0 0 0 3px #77cfff12, 0 0 12px #77cfff55; }
-.nori-auth-card h2 { margin: 0; color: var(--fos-text-1); font-size: 28px; font-weight: 550; letter-spacing: -.7px; line-height: 1.35; }
-.nori-auth-card-description { margin: 10px 0 0; color: var(--fos-text-2); font-size: 13px; line-height: 1.8; }
-.nori-auth-card-content { margin-top: 29px; }
-.nori-auth-card-footer { margin-top: 23px; border-top: 1px solid var(--workspace-border); padding-top: 20px; color: var(--fos-text-4); font-size: 11px; line-height: 1.9; }
-.nori-auth-access-note { display: flex; align-items: center; justify-content: center; gap: 7px; margin: 18px 0 0; color: var(--fos-text-4); font-size: 10px; }
+.nori-auth-card {
+  position: relative;
+  width: 100%;
+  max-width: 424px;
+  margin: 0 auto;
+  overflow: hidden;
+  border: 1px solid var(--fos-border-mid);
+  border-radius: 18px;
+  padding: 34px 32px 26px;
+  background: color-mix(in srgb, var(--auth-panel) 82%, transparent);
+  box-shadow: var(--fos-shadow-card, 0 24px 60px -30px rgb(0 0 0 / .55));
+  backdrop-filter: blur(22px) saturate(1.2);
+  -webkit-backdrop-filter: blur(22px) saturate(1.2);
+  animation: nori-auth-card-in .95s cubic-bezier(.16,1,.3,1) .1s both;
+}
+.nori-auth-card::before {
+  position: absolute;
+  top: 0;
+  right: 28px;
+  left: 28px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--fos-brand-solid);
+  content: "";
+  opacity: .6;
+  transform-origin: left;
+  animation: nori-auth-hairline 1.6s cubic-bezier(.16,1,.3,1) .55s both;
+}
+.nori-auth-card-kicker { display: flex; align-items: center; gap: 7px; margin-bottom: 22px; color: var(--fos-text-4); font-family: var(--font-geist-mono), monospace; font-size: 8px; font-weight: 500; letter-spacing: 1.7px; }
+.nori-auth-card-kicker > span:first-child { width: 6px; height: 6px; border-radius: 50%; background: var(--fos-brand-solid); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fos-brand-solid) 18%, transparent); animation: nori-auth-rec 2.4s ease-in-out infinite; }
+.nori-auth-card h2 { margin: 0; color: var(--fos-text-1); font-size: 28px; font-weight: 600; letter-spacing: -.7px; line-height: 1.35; }
+.nori-auth-card-description { margin: 9px 0 0; color: var(--fos-text-2); font-size: 13px; line-height: 1.8; }
+.nori-auth-card-content { margin-top: 26px; }
+.nori-auth-card-footer { margin-top: 22px; border-top: 1px solid var(--workspace-border); padding-top: 18px; color: var(--fos-text-4); font-size: 11px; line-height: 1.9; }
+.nori-auth-access-note { display: flex; align-items: center; justify-content: center; gap: 7px; margin: 16px 0 0; color: var(--fos-text-4); font-size: 10px; }
 .nori-auth-access-note > span:first-child { width: 3px; height: 3px; border-radius: 50%; background: var(--fos-text-4); }
-.nori-auth-form { display: flex; min-width: 0; flex-direction: column; gap: 21px; }
-.nori-auth-field { display: flex; min-width: 0; flex-direction: column; gap: 9px; }
+
+/* ── Form ───────────────────────────────────────────────────────────────── */
+.nori-auth-form { display: flex; min-width: 0; flex-direction: column; gap: 18px; }
+.nori-auth-field { display: flex; min-width: 0; flex-direction: column; gap: 8px; }
 .nori-auth-field > label { color: var(--workspace-text); font-size: 12px; font-weight: 500; }
 .nori-auth-input-wrap { position: relative; display: flex; min-width: 0; align-items: center; }
-.nori-auth-input-icon { position: absolute; left: 14px; width: 16px; height: 16px; color: var(--fos-text-4); pointer-events: none; }
-.nori-auth-input-wrap input { width: 100%; min-width: 0; height: 49px; border: 1px solid var(--fos-border-strong); border-radius: 7px; outline: none; padding: 0 42px; color: var(--fos-text-1); background: var(--workspace-inset); font-size: 14px; transition: border-color .18s, box-shadow .18s; }
+.nori-auth-input-icon { position: absolute; left: 14px; width: 16px; height: 16px; color: var(--fos-text-4); pointer-events: none; transition: color .18s; }
+.nori-auth-input-wrap input { width: 100%; min-width: 0; height: 49px; border: 1px solid var(--fos-border-strong); border-radius: 9px; outline: none; padding: 0 42px; color: var(--fos-text-1); background: var(--workspace-inset); font-size: 14px; transition: border-color .18s, box-shadow .18s; }
 .nori-auth-input-wrap input::placeholder { color: var(--fos-text-4); }
 .nori-auth-input-wrap input:hover { border-color: var(--workspace-focus); }
 .nori-auth-input-wrap input:focus { border-color: var(--workspace-focus); box-shadow: 0 0 0 3px var(--fos-primary-soft); }
+.nori-auth-input-wrap:focus-within .nori-auth-input-icon { color: var(--auth-accent); }
 .nori-auth-input-wrap input:disabled { cursor: wait; opacity: .65; }
-.nori-auth-input-wrap input:-webkit-autofill { -webkit-text-fill-color:var(--fos-text-1); box-shadow: 0 0 0 1000px var(--workspace-inset) inset; }
-.nori-auth-password-toggle { position: absolute; right: 7px; display: grid; width: 34px; height: 34px; place-items: center; border: 0; border-radius: 5px; color: var(--fos-text-4); background: transparent; }
+.nori-auth-input-wrap input:-webkit-autofill { -webkit-text-fill-color: var(--fos-text-1); box-shadow: 0 0 0 1000px var(--workspace-inset) inset; }
+.nori-auth-password-toggle { position: absolute; right: 7px; display: grid; width: 34px; height: 34px; place-items: center; border: 0; border-radius: 6px; color: var(--fos-text-4); background: transparent; transition: color .18s, background .18s; }
 .nori-auth-password-toggle:hover { color: var(--fos-text-1); background: var(--fos-fill-mid); }
 .nori-auth-caps-lock { margin: -2px 0 0; color: var(--workspace-warning); font-size: 10px; }
-.nori-auth-form-info { display: flex; align-items: center; gap: 6px; margin-top: -8px; color: var(--fos-text-4); font-size: 10px; }
+.nori-auth-form-info { display: flex; align-items: center; gap: 6px; margin-top: -4px; color: var(--fos-text-4); font-size: 10px; }
 .nori-auth-form-info svg { flex: none; }
 .nori-auth-form-info .nori-auth-help-trigger { margin-left: auto; font-size: 10px !important; }
-.nori-auth-error { display: flex; align-items: flex-start; gap: 8px; border: 1px solid #ef444436; border-radius: 7px; padding: 11px 12px; color: var(--workspace-danger); background: #ef44440d; font-size: 11px; line-height: 1.8; overflow-wrap: anywhere; }
+.nori-auth-error { display: flex; align-items: flex-start; gap: 8px; border: 1px solid #ef444436; border-radius: 8px; padding: 11px 12px; color: var(--workspace-danger); background: #ef44440d; font-size: 11px; line-height: 1.8; overflow-wrap: anywhere; }
 .nori-auth-error svg { flex: none; margin-top: 3px; }
-.nori-auth-submit { display: flex; min-height: 48px; width: 100%; align-items: center; justify-content: center; gap: 10px; border: 1px solid #a2c7ff2b; border-radius: 10px; padding: 10px 18px; color: var(--fos-on-cta); background: var(--fos-brand-solid, var(--fos-primary)); font-size: 12px !important; font-weight: 650 !important; box-shadow: 0 8px 28px #515ad02e, inset 0 1px 0 #ffffff21; transition: background .18s, transform .18s, box-shadow .18s; }
-.nori-auth-submit > svg:last-child:not(.nori-auth-spinner) { margin-left: auto; }
-.nori-auth-submit > span { margin-left: auto; }
-.nori-auth-submit:hover:not(:disabled) { background: var(--fos-brand-solid-hover, var(--fos-primary-hover)); box-shadow: 0 5px 24px rgba(0,0,0,.35); transform: translateY(-1px); color: var(--fos-on-cta); }
+
+/* Segmented login tabs with a sliding thumb. */
+.nori-auth-tabs {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin-bottom: 18px;
+  padding: 4px;
+  border: 1px solid var(--fos-border-soft);
+  border-radius: 12px;
+  background: var(--workspace-inset);
+}
+.nori-auth-tabs-thumb {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 6px);
+  border-radius: 9px;
+  background: var(--fos-bg-3);
+  box-shadow: inset 0 0 0 1px var(--fos-border-mid), 0 2px 8px -4px rgb(0 0 0 / .45);
+  transition: transform .34s cubic-bezier(.16,1,.3,1);
+}
+.nori-auth-tabs[data-active="phone_sms"] .nori-auth-tabs-thumb { transform: translateX(calc(100% + 4px)); }
+.nori-auth-tab {
+  position: relative;
+  z-index: 1;
+  border: 0;
+  border-radius: 9px;
+  padding: 8px 0;
+  color: var(--fos-text-3);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 600;
+  transition: color .2s;
+}
+.nori-auth-tab:hover { color: var(--fos-text-1); }
+.nori-auth-tab.is-active { color: var(--fos-text-1); }
+
+.nori-auth-submit {
+  position: relative;
+  display: flex;
+  min-height: 48px;
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--fos-on-cta) 18%, transparent);
+  border-radius: 11px;
+  padding: 10px 18px;
+  color: var(--fos-on-cta);
+  background: var(--fos-brand-solid, var(--fos-primary));
+  font-size: 12px !important;
+  font-weight: 650 !important;
+  box-shadow: 0 12px 30px -14px var(--fos-brand-solid, var(--fos-primary)), inset 0 1px 0 rgb(255 255 255 / .18);
+  transition: background .18s, transform .18s, box-shadow .18s;
+}
+.nori-auth-submit::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 42%;
+  background: var(--fos-on-cta);
+  content: "";
+  opacity: .14;
+  pointer-events: none;
+  transform: translateX(-140%) skewX(-18deg);
+}
+.nori-auth-submit:hover:not(:disabled)::after { animation: nori-auth-shimmer .85s cubic-bezier(.3,0,.2,1); }
+.nori-auth-submit > svg:last-child:not(.nori-auth-spinner) { transition: transform .22s cubic-bezier(.16,1,.3,1); }
+.nori-auth-submit:hover:not(:disabled) { background: var(--fos-brand-solid-hover, var(--fos-primary-hover)); box-shadow: 0 14px 34px -12px var(--fos-brand-solid, var(--fos-primary)), inset 0 1px 0 rgb(255 255 255 / .2); transform: translateY(-1px); color: var(--fos-on-cta); }
+.nori-auth-submit:hover:not(:disabled) > svg:last-child:not(.nori-auth-spinner) { transform: translateX(3px); }
 .nori-auth-submit:active:not(:disabled) { transform: translateY(0); }
 .nori-auth-submit:disabled { cursor: wait; opacity: .65; }
 .nori-auth-spinner { animation: nori-auth-spin .8s linear infinite; }
 .nori-auth-admin-link { display: inline-flex; align-items: center; justify-content: center; gap: 5px; align-self: center; margin-top: -5px; color: var(--fos-text-4) !important; font-size: 10px; transition: color .18s; }
 .nori-auth-admin-link:hover { color: var(--workspace-accent) !important; }
-.nori-auth-footer { position: relative; display: flex; min-height: 66px; flex: none; align-items: center; justify-content: space-between; gap: 16px; color: var(--fos-text-4); font-family: var(--font-geist-mono), monospace; font-size: 9px; letter-spacing: .6px; }
+
+/* ── Footer ─────────────────────────────────────────────────────────────── */
+.nori-auth-footer { position: relative; display: flex; min-height: 62px; flex: none; align-items: center; justify-content: space-between; gap: 16px; color: var(--fos-text-4); font-family: var(--font-geist-mono), monospace; font-size: 9px; letter-spacing: .6px; }
 .nori-auth-footer::before { position: absolute; top: 0; right: 64px; left: 64px; height: 1px; background: var(--workspace-border); pointer-events: none; content: ""; }
 .nori-auth-footer-center { color: var(--fos-text-3); font-size: 10px; letter-spacing: 3px; }
+
+/* ── Managed / helper surfaces ──────────────────────────────────────────── */
 .nori-auth-managed-note { border: 1px solid var(--fos-border-mid); border-radius: 8px; padding: 17px; color: var(--fos-text-2); background: var(--fos-fill-soft); font-size: 12px; line-height: 1.9; }
 .nori-auth-managed-actions { display: grid; gap: 22px; }
 .nori-auth-help-dialog { width: min(460px, calc(100% - 32px)); max-width: none; max-height: calc(100vh - 40px); margin: auto; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--fos-border-strong); border-radius: 15px; padding: 0; color: var(--fos-text-1); background: var(--fos-bg-3); box-shadow: 0 30px 100px #00000077; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
@@ -135,59 +328,71 @@ html[data-nori-theme="light"] .nori-auth-creative-scene .nori-auth-scene-rendere
 .nori-auth-help-panel li h3 { margin: 0 0 6px; font-size: 13px; font-weight: 550; }
 .nori-auth-help-panel li p { margin: 0; color: var(--fos-text-2); font-size: 12px; line-height: 1.9; overflow-wrap: anywhere; }
 .nori-auth-help-done { display: block; min-height: 43px; width: 100%; border: 1px solid var(--fos-primary-border); border-radius: 8px; color: var(--workspace-text); background: var(--workspace-control); font-size: 12px; cursor: pointer; }
+
+/* ── Motion ─────────────────────────────────────────────────────────────── */
 @keyframes nori-auth-spin { to { transform: rotate(360deg); } }
-@media (min-width: 1700px) { .nori-auth-layout { padding-top: 48px; padding-bottom: 72px; } .nori-auth-story-orbit { height: 170px; } }
+@keyframes nori-auth-rise { from { opacity: 0; transform: translate3d(0, 18px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
+@keyframes nori-auth-token-in { from { opacity: 0; transform: translate3d(0, .5em, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
+@keyframes nori-auth-draw { to { stroke-dashoffset: 0; } }
+@keyframes nori-auth-draw-line { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes nori-auth-rec { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.78); } }
+@keyframes nori-auth-card-in { from { opacity: 0; transform: translate3d(0, 26px, 0) scale(.985); } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } }
+@keyframes nori-auth-hairline { from { transform: scaleX(0); opacity: .2; } to { transform: scaleX(1); opacity: .6; } }
+@keyframes nori-auth-reel-scroll { to { transform: translate3d(-50%, 0, 0); } }
+@keyframes nori-auth-shimmer { from { transform: translateX(-140%) skewX(-18deg); } to { transform: translateX(360%) skewX(-18deg); } }
+
+/* ── Responsive ─────────────────────────────────────────────────────────── */
+@media (min-width: 1700px) { .nori-auth-layout { padding-top: 34px; padding-bottom: 60px; } }
 @media (max-width: 1180px) {
   .nori-auth-header, .nori-auth-layout, .nori-auth-footer { padding-right: 36px; padding-left: 36px; }
-  .nori-auth-layout { grid-template-columns: minmax(0, 1fr) minmax(320px, .88fr); gap: 48px; }
+  .nori-auth-layout { grid-template-columns: minmax(0, 1fr) minmax(340px, .9fr); gap: 44px; }
   .nori-auth-header-label { display: none; }
-  .nori-auth-card { padding: 32px 25px 24px; }
-  .nori-auth-workflow-connector { padding-right: 0; }
+  .nori-auth-card { padding: 30px 25px 24px; }
+  .nori-auth-slate-cell-fps { display: none; }
+  .nori-auth-story h1 { font-size: clamp(40px, 4.7vw, 64px); }
   .nori-auth-footer::before { right: 36px; left: 36px; }
-  .nori-auth-story-orbit { height: 105px; margin-bottom: 22px; }
 }
-@media (max-width: 900px) {
-  .nori-auth-header { min-height: 84px; }
-  .nori-auth-layout { max-width: 600px; grid-template-columns: minmax(0, 1fr); gap: 36px; padding-top: 24px; padding-bottom: 35px; }
-  .nori-auth-story h1 { font-size: 46px; }
-  .nori-auth-story-description { max-width: 100%; font-size: 12px; }
-  .nori-auth-story-orbit { height: 130px; margin-top: 0; }
-  .nori-auth-workflow { margin-top: 20px; }
-  .nori-auth-card { max-width: none; padding: 32px; }
+@media (max-width: 980px) {
+  .nori-auth-header { min-height: 80px; }
+  .nori-auth-layout { max-width: 620px; grid-template-columns: minmax(0, 1fr); gap: 30px; padding-top: 16px; padding-bottom: 34px; }
+  .nori-auth-story { gap: 20px; padding: 0; }
+  .nori-auth-story h1 { font-size: 44px; }
+  .nori-auth-story-description { max-width: 100%; }
+  .nori-auth-card { max-width: none; }
   .nori-auth-footer-center { display: none; }
+  .nori-auth-frame { display: none; }
 }
-@media (max-width: 540px) {
-  .nori-auth-header, .nori-auth-layout, .nori-auth-footer { padding-right: 24px; padding-left: 24px; }
-  .nori-auth-header { min-height: 76px; gap: 16px; }
+@media (max-width: 560px) {
+  .nori-auth-header, .nori-auth-layout, .nori-auth-footer { padding-right: 22px; padding-left: 22px; }
+  .nori-auth-header { min-height: 72px; gap: 14px; }
   .nori-auth-brand { gap: 8px; font-size: 20px; }
-  .nori-auth-brand sup { display: none; }
-  .nori-auth-header-actions { gap: 0; }
+  .nori-auth-header-actions { gap: 8px; }
   .nori-auth-header-enter { display: none; }
-  .nori-auth-header-actions .nori-auth-help-trigger { font-size: 11px !important; }
-  .nori-auth-layout { gap: 27px; padding-top: 13px; padding-bottom: 26px; }
-  .nori-auth-eyebrow { margin-bottom: 14px; gap: 7px; font-size: 8px; letter-spacing: 1.4px; }
-  .nori-auth-eyebrow-line { width: 24px; }
-  .nori-auth-story h1 { font-size: 37px; line-height: 1.16; }
-  .nori-auth-story-description { margin: 14px 0 0; font-size: 11px; line-height: 1.9; }
-  .nori-auth-story-orbit, .nori-auth-workflow { display: none; }
-  .nori-auth-story { padding: 0; }
-  .nori-auth-story::before { inset: -30px -24px; }
-  .nori-auth-card { border-radius: 13px; padding: 27px 23px 22px; }
-  .nori-auth-card-kicker { margin-bottom: 19px; font-size: 7px; letter-spacing: 1.1px; }
-  .nori-auth-card h2 { font-size: 25px; }
-  .nori-auth-card-content { margin-top: 23px; }
-  .nori-auth-form { gap: 20px; }
-  .nori-auth-input-wrap input { height: 49px; font-size: 16px; }
+  .nori-auth-layout { gap: 22px; padding-top: 8px; padding-bottom: 26px; }
+  .nori-auth-story { gap: 15px; }
+  .nori-auth-eyebrow { gap: 7px; font-size: 8px; letter-spacing: 1.5px; }
+  .nori-auth-eyebrow-line, .nori-auth-slate { display: none; }
+  .nori-auth-story h1 { font-size: 34px; line-height: 1.18; }
+  .nori-auth-story-description { font-size: 11.5px; line-height: 1.9; }
+  .nori-auth-reel { height: 56px; }
+  .nori-auth-reel-frame { width: 108px; height: 38px; }
+  .nori-auth-workflow { display: none; }
+  .nori-auth-card { border-radius: 15px; padding: 26px 21px 22px; }
+  .nori-auth-card-kicker { margin-bottom: 18px; font-size: 7px; letter-spacing: 1.1px; }
+  .nori-auth-card h2 { font-size: 24px; }
+  .nori-auth-card-content { margin-top: 22px; }
+  .nori-auth-input-wrap input { font-size: 16px; }
   .nori-auth-form-info { flex-wrap: wrap; row-gap: 4px; }
   .nori-auth-form-info .nori-auth-help-trigger { margin-left: 0; }
-  .nori-auth-card-footer { margin-top: 19px; padding-top: 17px; font-size: 10px; }
+  .nori-auth-card-footer { margin-top: 18px; padding-top: 16px; font-size: 10px; }
   .nori-auth-access-note { font-size: 9px; }
-  .nori-auth-footer { min-height: 59px; font-size: 8px; letter-spacing: 0; }
+  .nori-auth-footer { min-height: 56px; font-size: 8px; letter-spacing: 0; }
   .nori-auth-footer > span:last-child { max-width: 145px; text-align: right; font-size: 7px; letter-spacing: .6px; }
-  .nori-auth-footer::before { right: 24px; left: 24px; }
+  .nori-auth-footer::before { right: 22px; left: 22px; }
   .nori-auth-help-panel { padding: 24px 20px; }
   .nori-auth-help-panel h2 { font-size: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .nori-auth *, .nori-auth *::before { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  .nori-auth *, .nori-auth *::before, .nori-auth *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  .nori-auth-stroke path { stroke-dashoffset: 0; }
 }

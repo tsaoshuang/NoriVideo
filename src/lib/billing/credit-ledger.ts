@@ -9,6 +9,7 @@ import {
   allocateBucketsForFreezeInTx,
   settleBucketAllocationsInTx,
   expireUserDueBucketsInTx,
+  grantCreditBucketInTx,
   hasBucketDelegate,
   syncBucketsForTransferInTx,
 } from './credit-buckets'
@@ -179,6 +180,38 @@ export async function rechargeAccountPoints(
             source: null,
             target: snapshot(targetUserId, current.balance),
             idempotent: true,
+          }
+        }
+
+        // A manual platform recharge is permanent balance: back it with a bucket
+        // so the bucket summary stays equal to the wallet (legacy stores without
+        // the bucket delegate keep the plain wallet increment below).
+        if (hasBucketDelegate(tx)) {
+          const granted = await grantCreditBucketInTx(tx, {
+            userId: targetUserId,
+            sourceType: 'admin_grant',
+            sourceId: options.operatorId,
+            points,
+            expiresAt: null,
+            refundable: false,
+            reclaimable: false,
+            operatorId: options.operatorId,
+            idempotencyKey: options.idempotencyKey,
+            description: auditDescription({
+              operation: 'recharge',
+              points,
+              amountCny,
+              operatorId: options.operatorId,
+              note: options.note,
+            }),
+          })
+          return {
+            operation: 'recharge' as const,
+            points,
+            amountCny,
+            source: null,
+            target: snapshot(targetUserId, granted.balanceAfter),
+            idempotent: granted.idempotent,
           }
         }
 
@@ -573,9 +606,11 @@ export async function allocateLeaderPointsBulk(input: {
         await lockAccounts(tx, [input.leaderUserId, ...targetUserIds])
         const leader = await tx.user.findUnique({
           where: { id: input.leaderUserId },
-          select: { id: true, status: true, role: true, projectLeader: true, permissions: true, workspaceOwnerId: true },
+          select: { id: true, status: true, role: true, projectLeader: true, permissions: true, workspaceOwnerId: true, parentAccountId: true },
         })
-        const ownerId = leader?.workspaceOwnerId?.trim() || ''
+        // Legacy subaccounts may only carry parentAccountId; membership queries
+        // below accept both links, so the leader lookup must resolve the same owner.
+        const ownerId = leader?.workspaceOwnerId?.trim() || leader?.parentAccountId?.trim() || ''
         if (
           !leader
           || leader.status !== 'active'

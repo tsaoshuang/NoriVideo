@@ -43,37 +43,60 @@ const fragmentShader = `
   void main() {
     vec2 p = vUv - 0.5;
     p.x *= uAspect;
-    float t = uTime * 0.16;
-    vec2 drift = uPointer * 0.075 + vec2(sin(t * 0.7), cos(t * 0.6)) * 0.055;
-    float cloud = fbm(p * 1.65 + drift + vec2(t * 0.07, -t * 0.04));
-    float warp = fbm(p * 2.1 + cloud * 1.3 - drift);
+    float t = uTime * 0.2;
+    vec2 par = uPointer * 0.045;
 
-    vec3 color = mix(vec3(0.025, 0.035, 0.095), vec3(0.065, 0.04, 0.13), vUv.y + cloud * 0.3);
-    float cyanGlow = exp(-3.2 * length(p - vec2(-0.46 * uAspect + sin(t) * 0.09, 0.13)));
-    float violetGlow = exp(-3.4 * length(p - vec2(0.43 * uAspect, -0.08 + cos(t * 0.8) * 0.08)));
-    color += vec3(0.015, 0.38, 0.62) * cyanGlow * 0.85;
-    color += vec3(0.34, 0.075, 0.58) * violetGlow * 0.9;
+    // Deep ink field with a slow bloom from the lower right.
+    vec3 color = mix(vec3(0.020, 0.024, 0.062), vec3(0.050, 0.028, 0.112), smoothstep(1.0, 0.0, vUv.y + vUv.x * 0.18));
 
-    float wave = 0.16 * sin(p.x * 2.25 + t) + 0.07 * sin(p.x * 4.4 - t * 0.7);
-    float ribbon = exp(-abs(p.y - wave - (cloud - 0.5) * 0.26) * 9.0);
-    float filament = exp(-abs(p.y - wave - (warp - 0.5) * 0.16) * 65.0);
-    vec3 ribbonColor = mix(vec3(0.03, 0.65, 0.86), vec3(0.59, 0.25, 0.94), smoothstep(-0.65, 0.65, p.x));
-    color += ribbonColor * ribbon * 0.23 + ribbonColor * filament * 0.32;
+    // Volumetric nebula that drifts behind the whole stage.
+    float cloud = fbm((p + par * 0.55) * 1.55 + vec2(t * 0.06, -t * 0.04));
+    float warp = fbm((p + par * 0.3) * 2.3 + cloud * 1.25 - vec2(t * 0.05, t * 0.03));
+    color += mix(vec3(0.020, 0.130, 0.320), vec3(0.210, 0.070, 0.330), cloud) * cloud * 0.9;
 
-    vec2 orbit = p - vec2(0.12, 0.015);
-    float angle = atan(orbit.y * 1.75, orbit.x);
-    float ring = abs(length(orbit * vec2(1.0, 1.75)) - 0.29);
-    float arc = smoothstep(-0.3, 0.5, sin(angle * 2.0 - t * 0.5));
-    color += vec3(0.32, 0.62, 1.0) * exp(-ring * 150.0) * arc * 0.38;
+    // Two key lights: cold cyan on the left, violet on the right.
+    float keyLight = exp(-3.0 * length(p - vec2(-0.46 * uAspect, 0.16) - par * 1.6 - vec2(sin(t * 0.7) * 0.06, cos(t * 0.6) * 0.04)));
+    float rimLight = exp(-3.3 * length(p - vec2(0.42 * uAspect, -0.10) - par * 1.2 - vec2(cos(t * 0.8) * 0.07, sin(t * 0.9) * 0.05)));
+    color += vec3(0.080, 0.420, 0.820) * keyLight * 0.80;
+    color += vec3(0.400, 0.140, 0.720) * rimLight * 0.85;
 
-    vec2 starGrid = p * 31.0;
+    // Aurora ribbons across the stage.
+    float wave = 0.16 * sin(p.x * 2.25 + t) + 0.06 * sin(p.x * 4.4 - t * 0.7);
+    float ribbon = exp(-abs(p.y - wave - (cloud - 0.5) * 0.28) * 8.5);
+    float filament = exp(-abs(p.y - wave - (warp - 0.5) * 0.16) * 58.0);
+    vec3 ribbonColor = mix(vec3(0.05, 0.64, 0.92), vec3(0.62, 0.28, 0.95), smoothstep(-0.62, 0.62, p.x + par.x));
+    color += ribbonColor * (ribbon * 0.20 + filament * 0.28);
+
+    // The reel: a rotating aperture ring with ticks and one orbiting spark.
+    vec2 ringCenter = vec2(0.10 * uAspect, -0.02) + par * 0.9;
+    vec2 rp = p - ringCenter;
+    float angle = atan(rp.y, rp.x);
+    float radius = length(rp);
+    float ringRadius = 0.30;
+    float ring = abs(radius - ringRadius);
+    color += vec3(0.34, 0.64, 1.0) * exp(-ring * 150.0) * (0.34 + 0.16 * sin(angle * 3.0 + uTime * 0.5));
+    float tick = abs(fract(angle / 6.2831853 * 24.0 + uTime * 0.015) - 0.5);
+    color += vec3(0.56, 0.78, 1.0) * smoothstep(0.09, 0.0, tick) * exp(-abs(radius - ringRadius - 0.036) * 240.0) * 0.5;
+    float inner = abs(radius - ringRadius * 0.72);
+    color += vec3(0.48, 0.34, 0.92) * exp(-inner * 190.0) * 0.22;
+    float sparkAngle = uTime * 0.35;
+    vec2 sparkPos = ringCenter + vec2(cos(sparkAngle), sin(sparkAngle)) * ringRadius;
+    color += vec3(0.78, 0.92, 1.0) * exp(-length(p - sparkPos) * 64.0) * 0.95;
+
+    // Star dust with slow twinkle.
+    vec2 starGrid = (p + par * 0.4) * 42.0;
     vec2 starCell = floor(starGrid);
     vec2 starPoint = fract(starGrid) - 0.5;
-    float star = (1.0 - smoothstep(0.015, 0.075, length(starPoint))) * step(0.965, hash(starCell));
-    color += vec3(0.65, 0.86, 1.0) * star * (0.25 + 0.3 * sin(t * 2.0 + hash(starCell) * 8.0));
+    float starHash = hash(starCell);
+    float star = (1.0 - smoothstep(0.0, 0.085, length(starPoint))) * step(0.972, starHash);
+    color += vec3(0.76, 0.88, 1.0) * star * (0.38 + 0.34 * sin(uTime * 1.5 + starHash * 38.0));
 
-    float vignette = 1.0 - smoothstep(0.25, 1.1, length(p * vec2(0.75, 1.25)));
-    color *= 0.65 + vignette * 0.45;
+    // Fine film grain + vignette to frame the stage.
+    float grain = hash(vUv * vec2(1281.0, 721.0) + fract(uTime) * 11.0);
+    color += (grain - 0.5) * 0.016;
+    float vignette = 1.0 - smoothstep(0.34, 1.25, length(p * vec2(0.8, 1.16)));
+    color *= 0.72 + vignette * 0.38;
+
     gl_FragColor = vec4(color, 1.0);
   }
 `

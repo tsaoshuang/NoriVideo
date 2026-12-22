@@ -1,4 +1,4 @@
-import { DailyLimitExceededError, InsufficientBalanceError } from '@/lib/billing/errors'
+import { DailyLimitExceededError, InsufficientBalanceError, insufficientBalanceDetails } from '@/lib/billing/errors'
 import { getPrismaErrorCode, isLikelyPrismaDisconnectError, isPrismaRetryableCode } from '@/lib/prisma-error'
 import { DEFAULT_ERROR_CODE, getErrorSpec, isKnownErrorCode, resolveUnifiedErrorCode, type UnifiedErrorCode } from './codes'
 import type { ErrorContext, NormalizedError, NormalizedErrorDetails } from './types'
@@ -265,8 +265,7 @@ export function normalizeAnyError(input: unknown, options: NormalizeOptions = {}
 
   if (input instanceof InsufficientBalanceError) {
     return buildNormalizedError('INSUFFICIENT_BALANCE', message || input.message, {
-      required: input.required,
-      available: input.available,
+      ...insufficientBalanceDetails(input.required, input.available),
       ...(options.details || {}),
     })
   }

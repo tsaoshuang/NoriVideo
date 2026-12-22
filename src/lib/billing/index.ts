@@ -11,7 +11,7 @@ export {
   pointsToCny,
 } from './credit-policy'
 export { requireGenerationCredit } from './generation-gate'
-export { DailyLimitExceededError, InsufficientBalanceError } from './errors'
+export { DailyLimitExceededError, InsufficientBalanceError, insufficientBalanceDetails } from './errors'
 export {
   DAILY_LIMIT_TIME_ZONE,
   MAX_DAILY_POINT_LIMIT,
