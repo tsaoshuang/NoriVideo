@@ -22,7 +22,12 @@ function rulesFor(gate: Gate, instructions: string, scenes: RewrittenScriptScene
     case 'G1': return commerceMode ? ['源事件与人物关系', '核心事实与授权边界', '商品与承诺'] : ['源事件与人物关系', '核心事实与授权边界']
     case 'G2': return commerceMode ? ['主线与反转', '人物动机与知情状态', '道具与空间交接', '商品规划与导演预演'] : ['主线与反转', '人物动机与知情状态', '道具与空间交接', '导演预演']
     case 'G3': return scenes.map(s => `场${s.sceneIndex}`)
-    case 'G4': return reviewRules(instructions).filter(r => !/^G[1-4]$/.test(r)).flatMap(r => r === '五视角' ? perspectives : [r])
+    case 'G4': {
+      const activePerspectives = commerceMode ? perspectives : perspectives.filter(p => p !== '商品融合')
+      return reviewRules(instructions, commerceMode)
+        .filter(r => !/^G[1-4]$/.test(r))
+        .flatMap(r => r === '五视角' ? activePerspectives : [r])
+    }
   }
 }
 
@@ -46,8 +51,12 @@ function evidenceTextForCheck(
   const scene = scenes.find(s => s.sceneIndex === rawScene)
   if (gate === 'G1') return { scene, text: evidenceText(sourceLines) }
   if (gate === 'G2') return { scene, text: evidenceText(outline) }
-  if (gate === 'G4' && rawScene === undefined) {
-    return { text: scenes.map(sceneEvidenceText).join('\n') }
+  if (gate === 'G4') {
+    const sharedEvidence = [evidenceText(outline), evidenceText(sourceLines)]
+    if (rawScene === undefined || rawScene === null) {
+      return { text: [scenes.map(sceneEvidenceText).join('\n'), ...sharedEvidence].filter(Boolean).join('\n') }
+    }
+    return { scene, text: scene ? [sceneEvidenceText(scene), ...sharedEvidence].filter(Boolean).join('\n') : '' }
   }
   return { scene, text: scene ? sceneEvidenceText(scene) : '' }
 }
@@ -130,7 +139,9 @@ export function stagedChecks(
       G1: commerceMode ? '写总纲前冻结源事实、人物、商品和授权范围。' : '写总纲前冻结源事实、人物和授权范围（当前为纯剧情改编，无带货商品）。',
       G2: commerceMode ? '动笔前对照源事实审核总纲、每段交接、人物知情范围和导演预演计划。' : '动笔前对照源事实审核总纲、每段交接、人物知情范围和导演预演计划（当前为纯剧情改编，无带货商品）。',
       G3: '按场号逐场审核实际场次的戏剧功能、价值变化、四节拍、对白、道具与跨场连续性。每场一条。',
-      G4: '独立从最终正文抽取事实，按包逐项执行双向差异和终审。分别核对五视角、知情线、时空、总纲兑现及所有适用硬性要求。',
+      G4: commerceMode
+        ? '独立从最终正文抽取事实，按包逐项执行双向差异和终审。分别核对五视角、知情线、时空、总纲兑现及所有适用硬性要求。'
+        : '独立从最终正文抽取事实，对照源稿与总纲按包逐项执行双向差异和终审。分别核对四视角（原片事实、编剧因果、导演执行、普通观众理解）、知情线、时空、总纲兑现及授权边界要求（当前为纯剧情改编，无带货商品）。',
     }[gate]
     const gateBoundary = gate === 'G1'
       ? 'G1 判定边界：仅核查源稿自身是否存在事实矛盾、关键人物/事件缺失或缺失必要授权/商品信息（带货场景）。只要源稿事实清楚自洽，写给后续 S2 改编遵守的护栏/禁忌/注意事项（如「改编须保留…」「不得提前让角色…」）以及纯剧情/科普无第三方反派的说明，均属于合规基线总结，必须标为 result: "pass", severity: "none"，不得标为 issue 或 P0/P1。'
@@ -148,7 +159,7 @@ export function stagedChecks(
         ? '从总纲摘录'
         : isG3
           ? '从指定场次的对白、画面、节拍或导演提示摘录，scene 填真实场号'
-          : '从最终正文的对白、画面、节拍或导演提示摘录'
+          : '从最终正文的对白、画面、节拍、导演提示，或对照的总纲/源稿中原文摘录'
     const oneToOneHint = isG3
       ? ''
       : `checks 数组必须与 rules 一一对应（共 ${rules.length} 项，每条 rule 仅输出 1 个对象，不要按场次拆分同一条 rule）。`

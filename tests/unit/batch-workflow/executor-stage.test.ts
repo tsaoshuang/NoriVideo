@@ -720,7 +720,7 @@ describe('workflow execution queue and recovery', () => {
         expect(done.outcome).toBe('waiting_review')
         expect(report?.requests).toBe(mode === 'pass' ? 9 : 12)
         expect(report?.gates?.map(g => g.gate)).toEqual(mode === 'pass' ? ['G1','G2','G3','G4'] : ['G1','G2','G3','G4','G3','G4'])
-        expect(report?.gates?.at(-1)?.results).toHaveLength(21)
+        expect(report?.gates?.at(-1)?.results).toHaveLength(20)
         expect(report?.events.join(' ')).toContain('read_skill_file tests/fixtures/s2-batch.json')
         expect(llmMock.runModelGatewayTextCompletion.mock.calls.some(([call]) => call.messages[1].content.includes('场次示例'))).toBe(true)
         const saved = done.item.stageOutputs.script_rewrite!

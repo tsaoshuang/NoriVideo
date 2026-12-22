@@ -94,8 +94,8 @@ export function continuityPlan(raw: unknown, parts: number) {
   return { missing, boundaries }
 }
 
-export function reviewRules(instructions: string) {
-  const rules = ['源事实与商品承诺', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复']
+export function reviewRules(instructions: string, commerceMode = true) {
+  const rules = [commerceMode ? '源事实与商品承诺' : '源事实与授权边界', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复']
   if (/G1/.test(instructions) && /G4/.test(instructions)) rules.push('G1', 'G2', 'G3', 'G4')
   if (/FD01/.test(instructions) && /FD12/.test(instructions)) {
     for (let i = 1; i <= 12; i++) rules.push(`FD${String(i).padStart(2, '0')}`)

@@ -31,6 +31,9 @@ describe('review saved S2', () => {
     expect(reviewKey('a', script)).not.toBe(reviewKey('a', { ...script, scenes: [scene('别动！')] }))
     const rules = 'G1 到 G4、FD01—FD12、五视角'
     expect(reviewRules(rules)).toHaveLength(21)
+    expect(reviewRules(rules)[0]).toBe('源事实与商品承诺')
+    expect(reviewRules(rules, false)).toHaveLength(21)
+    expect(reviewRules(rules, false)[0]).toBe('源事实与授权边界')
     for (const bad of [{ ...check, scenes: [0] }, { ...check, evidence: '通过' }, { ...check, result: 'ok' }]) {
       const result = parseReview(JSON.stringify({ checks: [bad], edits: [edit] }), '', script, rules)
       expect(result.checks).toHaveLength(0)

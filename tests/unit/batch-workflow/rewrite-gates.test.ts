@@ -255,7 +255,7 @@ describe('staged evidence and bounded repairs', () => {
         }
       }
       return {
-        checks: ['源事实与商品承诺', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复', '原片事实', '编剧因果', '导演执行', '商品融合', '普通观众理解'].map(rule => ({
+        checks: ['源事实与授权边界', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复', '原片事实', '编剧因果', '导演执行', '普通观众理解'].map(rule => ({
           rule,
           quote: '她起身端起盘子',
           result: 'pass',
@@ -520,7 +520,7 @@ describe('staged evidence and bounded repairs', () => {
       }
       if (action.startsWith('g4_')) {
         return {
-          checks: ['源事实与商品承诺', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复'].map(rule => ({
+          checks: ['源事实与授权边界', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复'].map(rule => ({
             rule,
             quote: '陆野盯着手机账单',
             result: 'pass',
@@ -767,5 +767,106 @@ describe('staged evidence and bounded repairs', () => {
       'G2 有阻断问题（道具与空间交接（P1）：跨段手机归属矛盾），请核对源稿或总纲后再运行。',
     )
     expect(tightActions).toEqual(['g2_1'])
+  })
+
+  it('filters commerce rules in G4 when commerceMode is false and allows G4 quotes from source/outline/scenes while blocking fabricated quotes (158.2 G4 scenario)', async () => {
+    const instructions = 'G1 到 G4、FD01—FD12、五视角'
+    const dramaSource = JSON.stringify([
+      [1, '路口', '大壮站在两个储备罐前', '大壮（不假思索）：那肯定是右边啊。'],
+      [2, '控制室', '屏幕显示储备变化', '系统：一个月后，左侧储备罐见底。'],
+    ])
+    const dramaOutline = {
+      rewriteSummary: '把这些抽象理财规则转成可操作的虚拟城市闯关戏',
+      conflictArc: { payoff: '一个月后，左侧储备罐见底，右侧储备罐仍有金色能源' },
+    }
+    const dramaScenes = [
+      {
+        sceneIndex: 1,
+        durationSec: 12,
+        location: '路口',
+        visualAction: '程野站在左右两个储备罐前',
+        dialogue: '程野：我先看清两边储备再选右边。',
+        beat: '抉择起点',
+      },
+    ]
+
+    // 1. Non-commerce G4: excludes 商品融合 & 源事实与商品承诺, includes 源事实与授权边界 & 4 perspectives,
+    //    and locates quotes from source, outline, and scenes (with or without scene).
+    const dramaAudit = audit()
+    let dramaPrompt = ''
+    const dramaGates = stagedChecks(dramaAudit, instructions, dramaSource, async (_action, prompt) => {
+      dramaPrompt = prompt
+      const expectedRules = [
+        '源事实与授权边界', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复',
+        'FD01', 'FD02', 'FD03', 'FD04', 'FD05', 'FD06', 'FD07', 'FD08', 'FD09', 'FD10', 'FD11', 'FD12',
+        '原片事实', '编剧因果', '导演执行', '普通观众理解',
+      ]
+      return {
+        checks: expectedRules.map(rule => ({
+          rule,
+          ...(rule === '源事实与授权边界' ? { scene: 1 } : {}),
+          quote: rule === 'FD03'
+            ? '大壮（不假思索）：那肯定是右边啊。'
+            : rule === 'FD08'
+              ? '一个月后，左侧储备罐见底，右侧储备罐仍有金色能源'
+              : rule === 'FD12'
+                ? '把这些抽象理财规则转成可操作的虚拟城市闯关戏'
+                : '程野站在左右两个储备罐前',
+          result: 'pass',
+          severity: 'none',
+          finding: `终审${rule}已核对源稿、总纲与正文`,
+        })),
+      }
+    }, [], { commerceMode: false })
+
+    await expect(dramaGates.check('G4', dramaOutline, dramaScenes)).resolves.toEqual([])
+    expect(dramaPrompt).not.toContain('商品融合')
+    expect(dramaPrompt).not.toContain('源事实与商品承诺')
+    expect(dramaPrompt).toContain('源事实与授权边界')
+    expect(dramaPrompt).toContain('四视角')
+    expect(dramaAudit.gates?.[0].passed).toBe(true)
+    expect(dramaAudit.gates?.[0].missing).toEqual([])
+    expect(dramaAudit.gates?.[0].results).toHaveLength(20)
+
+    // 2. Commerce mode G4: retains 源事实与商品承诺 & 商品融合
+    const commerceAudit = audit()
+    let commercePrompt = ''
+    const commerceGates = stagedChecks(commerceAudit, instructions, dramaSource, async (_action, prompt) => {
+      commercePrompt = prompt
+      const expectedRules = [
+        '源事实与商品承诺', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复',
+        'FD01', 'FD02', 'FD03', 'FD04', 'FD05', 'FD06', 'FD07', 'FD08', 'FD09', 'FD10', 'FD11', 'FD12',
+        '原片事实', '编剧因果', '导演执行', '商品融合', '普通观众理解',
+      ]
+      return {
+        checks: expectedRules.map(rule => ({
+          rule,
+          quote: '程野站在左右两个储备罐前',
+          result: 'pass',
+          severity: 'none',
+          finding: `带货终审${rule}已核对`,
+        })),
+      }
+    }, ['金色能源卡'], { commerceMode: true })
+
+    await expect(commerceGates.check('G4', dramaOutline, dramaScenes)).resolves.toEqual([])
+    expect(commercePrompt).toContain('源事实与商品承诺')
+    expect(commercePrompt).toContain('商品融合')
+    expect(commerceAudit.gates?.[0].results).toHaveLength(21)
+
+    // 3. Fabricated quote absent from scenes, outline, and source still blocks in missing
+    const fabricatedAudit = audit()
+    const fabricatedGates = stagedChecks(fabricatedAudit, 'G1 G4', dramaSource, async () => ({
+      checks: [
+        { rule: '源事实与授权边界', quote: '这段台词在正文总纲源稿里都不存在', result: 'pass', severity: 'none', finding: '伪造证据不应通过' },
+        { rule: '总纲兑现与人物动机', quote: '把这些抽象理财规则转成可操作的虚拟城市闯关戏', result: 'pass', severity: 'none', finding: '总纲兑现已核对' },
+        { rule: '跨场道具与动作', quote: '程野站在左右两个储备罐前', result: 'pass', severity: 'none', finding: '道具动作连贯' },
+        { rule: '对白重合与结尾重复', quote: '程野：我先看清两边储备再选右边。', result: 'pass', severity: 'none', finding: '对白无重合且结尾无重复' },
+      ],
+    }), [], { commerceMode: false })
+
+    await expect(fabricatedGates.check('G4', dramaOutline, dramaScenes)).rejects.toThrow('缺证项：源事实与授权边界')
+    expect(fabricatedAudit.gates?.[0].passed).toBe(false)
+    expect(fabricatedAudit.gates?.[0].missing).toEqual(['源事实与授权边界'])
   })
 })
