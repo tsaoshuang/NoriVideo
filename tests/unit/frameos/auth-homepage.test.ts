@@ -38,12 +38,13 @@ describe('public creator login homepage contracts', () => {
     expect(css).toContain('prefers-reduced-motion')
     expect(css).not.toContain('position: fixed')
   })
-  it('uses the local Three.js creative scene without adding tracking or mock customer metrics', () => {
+  it('uses the local showcase film stage without adding tracking or mock customer metrics', () => {
     const shell = source('src/components/frameos/FosAuthShell.tsx')
-    expect(shell).toContain('<AuthCreativeScene />')
+    expect(shell).toContain('<AuthShowcaseFilm english={english} />')
     expect(shell).not.toMatch(/src="https?:\/\//)
-    const scene = source('src/components/frameos/auth/AuthCreativeScene.tsx')
-    expect(scene).toContain("await import('three')")
+    const film = source('src/components/frameos/auth/AuthShowcaseFilm.tsx')
+    expect(film).toContain('/auth/lanmiao-showcase.mp4')
+    expect(film).toContain('/auth/lanmiao-showcase-poster.webp')
   })
   it('keeps the Opening Leader stage: cinema screen, quiet caption, opaque sign-in panel', () => {
     const shell = source('src/components/frameos/FosAuthShell.tsx')
@@ -59,10 +60,10 @@ describe('public creator login homepage contracts', () => {
     const cardRule = css.match(/\.nori-auth-card\s*\{[^}]*\}/)?.[0] ?? ''
     expect(cardRule).toContain('background: var(--auth-panel)')
     expect(cardRule).not.toContain('backdrop-filter')
-    const scene = source('src/components/frameos/auth/AuthCreativeScene.tsx')
-    expect(scene).toContain('phaseAt')
-    expect(scene).toContain('STATIC_TIME')
-    expect(scene).toContain('开拍')
+    const film = source('src/components/frameos/auth/AuthShowcaseFilm.tsx')
+    expect(film).toContain('nori-auth-film')
+    expect(film).toContain('prefers-reduced-motion: reduce')
+    expect(film).toContain('IntersectionObserver')
   })
   it('renders a single registration link on the sign-in form', () => {
     const page = source('src/app/[locale]/auth/signin/page.tsx')

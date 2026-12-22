@@ -5,13 +5,14 @@ import { useLocale } from 'next-intl'
 import { Link } from '@/i18n/navigation'
 import { NoriThemeToggle } from '@/components/theme/NoriThemeToggle'
 import { AuthHelpButton } from './auth/AuthHelpButton'
-import { AuthCreativeScene } from './auth/AuthCreativeScene'
+import { AuthShowcaseFilm } from './auth/AuthShowcaseFilm'
 import { NoriBrandMark } from '@/components/brand/NoriBrandMark'
 
 /**
  * 「开场 · Opening Leader」 — the public auth stage.
- * A cinema-dark screening panel on the left (the animated film-leader scene),
- * a quiet solid sign-in panel on the right. No gradients, no glass, no ornaments.
+ * A cinema-dark screening panel on the left (the LanMiaoTV showcase film with
+ * its playbill caption), a quiet solid sign-in panel on the right.
+ * No gradients, no glass, no ornaments.
  */
 export function FosAuthShell({
   title,
@@ -42,12 +43,11 @@ export function FosAuthShell({
 
       <div className="nori-auth-stage">
         <section className="nori-auth-screen" aria-labelledby="nori-auth-story-title">
-          <AuthCreativeScene />
-          <span className="nori-auth-screen-mark" aria-hidden="true">REEL 01 · 24 FPS</span>
+          <AuthShowcaseFilm english={english} />
           <div className="nori-auth-caption">
             <p className="nori-auth-caption-eyebrow">
               <span className="nori-auth-caption-dot" aria-hidden="true" />
-              <span>{english ? 'NOW SHOWING' : '正在放映'}</span>
+              <span>{english ? 'NOW SHOWING · LANMIAOTV ORIGINAL' : '正在放映 · 蓝猫互动影游'}</span>
             </p>
             <h1 id="nori-auth-story-title" className="fos-display">
               {english ? 'Your next scene starts here.' : '下一幕，由你开场。'}
