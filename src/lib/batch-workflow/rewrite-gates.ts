@@ -74,6 +74,20 @@ function isG1FalsePositiveGuardrailIssue(
   return G1_GUARDRAIL_SUMMARY_RE.test(finding) && !G1_SOURCE_DEFECT_RE.test(finding)
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function matchesBeforeWithReplacementTolerance(actual: unknown, before: string): boolean {
+  if (typeof actual !== 'string') return false
+  if (actual === before) return true
+  if (!actual.includes('\ufffd')) return false
+  const parts = actual.split(/\ufffd+/)
+  if (parts.length > 21) return false
+  const pattern = parts.map(escapeRegExp).join('[\\s\\S]{0,8}?')
+  return new RegExp(`^${pattern}$`).test(before)
+}
+
 function summarizeBlockingResults(results: GateRecord['results']): string {
   return results
     .map((r) => {
@@ -243,18 +257,34 @@ export function stagedChecks(
       if (!edits.length || edits.length > targets.size * editFields.length) stop('未获得可应用的定向修订。')
       const changed = new Set<string>()
       const next = scenes.map(s => ({ ...s }))
+      const shouldCheckProductProtection = commerceMode || products.length > 0
       for (const edit of edits) {
         const scene = next.find(s => s.sceneIndex === edit?.scene)
         const field = edit?.field as Editable
-        const key = `${edit?.scene}/${field}`
-        if (!scene || !targets.has(scene.sceneIndex) || !editFields.includes(field) || changed.has(key) ||
-          typeof edit.before !== 'string' || scene[field] !== edit.before || typeof edit.after !== 'string' || !edit.after.trim() ||
-          edit.after.length > 4000 || edit.after.trim() === edit.before.trim() ||
+        const sceneLabel = `场${scene?.sceneIndex ?? edit?.scene ?? '?'} · ${String(edit?.field ?? '?')}`
+        if (!scene) return stop(`定向修订失败（${sceneLabel}）：场次不存在，请人工处理。`)
+        if (!targets.has(scene.sceneIndex)) return stop(`定向修订失败（${sceneLabel}）：非目标问题场次，请人工处理。`)
+        if (!editFields.includes(field)) return stop(`定向修订失败（${sceneLabel}）：不支持修订该字段，请人工处理。`)
+        const key = `${scene.sceneIndex}/${field}`
+        if (changed.has(key)) return stop(`定向修订失败（${sceneLabel}）：同一字段重复修订，请人工处理。`)
+        if (typeof edit.before !== 'string' || typeof edit.after !== 'string' || !edit.after.trim() || edit.after.length > 4000) {
+          return stop(`定向修订失败（${sceneLabel}）：修订内容为空或长度超限，请人工处理。`)
+        }
+        if (edit.after.trim() === edit.before.trim()) continue
+        if (typeof scene[field] !== 'string') return stop(`定向修订失败（${sceneLabel}）：字段不存在或为空，请人工处理。`)
+        if (!matchesBeforeWithReplacementTolerance(scene[field], edit.before)) {
+          return stop(`定向修订失败（${sceneLabel}）：原文不匹配，请人工处理。`)
+        }
+        if (shouldCheckProductProtection && (
           products.some(name => edit.before.includes(name) || edit.after.includes(name)) ||
-          !safeRewriteChange(field, edit.before, edit.after, products)) return stop('定向修订涉及受保护信息、无关场次或原文不匹配，请人工处理。')
+          !safeRewriteChange(field, edit.before, edit.after, products)
+        )) {
+          return stop(`定向修订失败（${sceneLabel}）：涉及受保护商品、价格或承诺篡改，请人工处理。`)
+        }
         scene[field] = field === 'dialogue' ? cleanDialogueTags(edit.after) : edit.after
         changed.add(key)
       }
+      if (!changed.size) return stop('定向修订未产生有效修订（所有修改均与原文一致），请人工处理。')
       scenes = next
       audit.events.push(`定向修订 ${round + 1} · ${[...changed].join('、')}，重新审核全稿。`)
     }

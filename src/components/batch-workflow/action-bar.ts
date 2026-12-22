@@ -115,6 +115,10 @@ export function humanizeStageError(raw: string | null | undefined): string {
   if (gateDetailMatch?.[1]) {
     return `剧本核验未通过：${gateDetailMatch[1]}`
   }
+  const repairDetailMatch = text.match(/^(定向修订(?:失败（[^）]+）|未产生有效修订)[^，。]*)/)
+  if (repairDetailMatch?.[1]) {
+    return repairDetailMatch[1]
+  }
   for (const [pattern, copy] of ERROR_RULES) {
     if (pattern.test(text)) return copy
   }

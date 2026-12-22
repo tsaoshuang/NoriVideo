@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { cleanDialogueTags, continuityWarnings } from '@/lib/batch-workflow/rewrite-continuity'
+import { safeRewriteChange } from '@/lib/batch-workflow/product-protection'
 import { stagedChecks } from '@/lib/batch-workflow/rewrite-gates'
 import type { PackageAudit } from '@/lib/batch-workflow/package-agent'
 
@@ -469,5 +470,162 @@ describe('staged evidence and bounded repairs', () => {
 
     await expect(extraRuleGates.check('G1', null)).rejects.toThrow('G1 缺少可核验的证据或检查范围不完整')
     expect(extraRuleAudit.gates?.[0].passed).toBe(false)
+  })
+
+  it('reproduces 158.2 pure-drama repair: allows 1200元/九千块/保证, skips no-op edits, and tolerates \\ufffd replacement chars', async () => {
+    const dramaSource = JSON.stringify([
+      [1, '出租屋', '陆野看着房租账单发愁', '陆野：这个月工资又延后了'],
+      [5, '模拟空间', '屏幕显示紧急维修 1200元', '陆野：九千块存款撑不了多久'],
+      [6, '出租屋', '零柒站在身旁安慰', '陆野：没有人能保证未来永远顺利，但提前了解自己的财务状况很重要'],
+    ])
+    const draft = [
+      { sceneIndex: 1, durationSec: 12, location: '出租屋', visualAction: '陆野盯着手机账单', dialogue: '陆野：这个月工资又延后了', beat: '开篇困境' },
+      {
+        sceneIndex: 5,
+        durationSec: 15,
+        location: '模拟空间',
+        visualAction: '画面\ufffd\ufffd\ufffd侧大壮过肩构图，弹窗显示紧急维修 1200元，指向故障的设备',
+        dialogue: '陆野：这九千块存款到底能撑多久？',
+        highlightNote: '故障标签出现时同步弹出 1200元 提示',
+        beat: '突发支出',
+      },
+      {
+        sceneIndex: 6,
+        durationSec: 14,
+        location: '出租屋',
+        visualAction: '零柒在大壮身旁轻声开口',
+        dialogue: '陆野：没有人能保证未来永远顺利，但提前了解自己的财务状况很重要',
+        beat: '收束',
+      },
+    ]
+    let g3Round = 0
+    const report = audit()
+    const gates = stagedChecks(report, 'G1 G4', dramaSource, async (action) => {
+      if (action.startsWith('g3_')) {
+        g3Round++
+        return {
+          checks: draft.map(s => ({
+            rule: `场${s.sceneIndex}`,
+            scene: s.sceneIndex,
+            quote: s.sceneIndex === 5 ? '紧急维修 1200元' : s.sceneIndex === 6 ? '零柒在大壮身旁' : '陆野盯着手机账单',
+            result: g3Round === 1 && (s.sceneIndex === 5 || s.sceneIndex === 6) ? 'issue' : 'pass',
+            severity: g3Round === 1 && (s.sceneIndex === 5 || s.sceneIndex === 6) ? 'P1' : 'none',
+            finding: g3Round === 1 && s.sceneIndex === 5
+              ? '视觉描述残留源角色名大壮且设备口径不统一'
+              : g3Round === 1 && s.sceneIndex === 6
+                ? '视觉描述残留大壮且收束台词略啰嗦'
+                : `第${s.sceneIndex}场剧本衔接与人物设定完整`,
+          })),
+        }
+      }
+      if (action.startsWith('g4_')) {
+        return {
+          checks: ['源事实与商品承诺', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复'].map(rule => ({
+            rule,
+            quote: '陆野盯着手机账单',
+            result: 'pass',
+            severity: 'none',
+            finding: `终审${rule}已核对无误`,
+          })),
+        }
+      }
+      return {
+        edits: [
+          {
+            scene: 5,
+            field: 'visualAction',
+            before: '画面右侧大壮过肩构图，弹窗显示紧急维修 1200元，指向故障的设备',
+            after: '画面右侧陆野过肩构图，弹窗显示紧急维修 1200元，指向故障的电池设备',
+          },
+          {
+            scene: 5,
+            field: 'dialogue',
+            before: '陆野：这九千块存款到底能撑多久？',
+            after: '  陆野：这九千块存款到底能撑多久？  ',
+          },
+          {
+            scene: 6,
+            field: 'dialogue',
+            before: '没有人能保证未来永远顺利，但提前了解自己的财务状况很重要'.replace(/^/, '陆野：'),
+            after: '陆野：没有人能保证未来永远顺利，但心里有数很重要',
+          },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    const finalScenes = await gates.finish({}, draft)
+    expect(finalScenes[1].visualAction).toBe('画面右侧陆野过肩构图，弹窗显示紧急维修 1200元，指向故障的电池设备')
+    expect(finalScenes[1].dialogue).toBe('陆野：这九千块存款到底能撑多久？')
+    expect(finalScenes[2].dialogue).toBe('陆野：没有人能保证未来永远顺利，但心里有数很重要')
+  })
+
+  it('uses incremental diff protection in commerceMode: allows non-price edits while blocking price/product/claim tampering', async () => {
+    expect(safeRewriteChange('dialogue', '现在只要99元，错字改掉', '现在只要99元，错别字已改', ['胶原蛋白肽'])).toBe(true)
+    expect(safeRewriteChange('dialogue', '现在只要99元，错字改掉', '现在只要19元，错字改掉', ['胶原蛋白肽'])).toBe(false)
+    expect(safeRewriteChange('dialogue', '这盒胶原蛋白肽只要99元', '这盒普通饮品只要99元', ['胶原蛋白肽'])).toBe(false)
+    expect(safeRewriteChange('dialogue', '这句台词很自然', '这句台词很自然，下单包邮', ['胶原蛋白肽'])).toBe(false)
+
+    const commerceSource = JSON.stringify([[1, '直播间', '她举起胶原蛋白肽', '主播：现在只要99元，错字改掉']])
+    const baseScene = { sceneIndex: 1, durationSec: 12, location: '直播间', visualAction: '她举起胶原蛋白肽', dialogue: '主播：现在只要99元，错字改掉', beat: '卖点' }
+
+    // 1. Editing non-price typo in a field containing 99元 passes
+    let round = 0
+    const passGates = stagedChecks(audit(), 'G1 G4', commerceSource, async (action) => {
+      if (action.startsWith('g3_')) {
+        round++
+        return { checks: [{ rule: '场1', scene: 1, quote: '现在只要99元', result: round === 1 ? 'issue' : 'pass', severity: round === 1 ? 'P1' : 'none', finding: round === 1 ? '台词存在错别字需要修正' : '台词错别字已修正完毕' }] }
+      }
+      if (action.startsWith('g4_')) {
+        return { checks: ['源事实与商品承诺', '总纲兑现与人物动机', '跨场道具与动作', '对白重合与结尾重复'].map(rule => ({ rule, quote: '她举起胶原蛋白肽', result: 'pass', severity: 'none', finding: `终审${rule}通过` })) }
+      }
+      return { edits: [{ scene: 1, field: 'dialogue', before: '主播：现在只要99元，错字改掉', after: '主播：现在只要99元，错别字已改' }] }
+    }, ['胶原蛋白肽'], { commerceMode: true })
+    const fixed = await passGates.finish({}, [baseScene])
+    expect(fixed[0].dialogue).toBe('主播：现在只要99元，错别字已改')
+
+    // 2. Tampering price 99元 -> 19元 is blocked with granular error
+    const priceGates = stagedChecks(audit(), 'G1 G4', commerceSource, async (action) => {
+      if (action.startsWith('g3_')) {
+        return { checks: [{ rule: '场1', scene: 1, quote: '现在只要99元', result: 'issue', severity: 'P1', finding: '台词需要调整表述' }] }
+      }
+      return { edits: [{ scene: 1, field: 'dialogue', before: '主播：现在只要99元，错字改掉', after: '主播：现在只要19元，错字改掉' }] }
+    }, ['胶原蛋白肽'], { commerceMode: true })
+    await expect(priceGates.finish({}, [baseScene])).rejects.toThrow('定向修订失败（场1 · dialogue）：涉及受保护商品、价格或承诺篡改，请人工处理。')
+
+    // 3. Removing/altering product name in visualAction is blocked
+    const productGates = stagedChecks(audit(), 'G1 G4', commerceSource, async (action) => {
+      if (action.startsWith('g3_')) {
+        return { checks: [{ rule: '场1', scene: 1, quote: '她举起胶原蛋白肽', result: 'issue', severity: 'P1', finding: '动作需要调整' }] }
+      }
+      return { edits: [{ scene: 1, field: 'visualAction', before: '她举起胶原蛋白肽', after: '她举起普通水杯' }] }
+    }, ['胶原蛋白肽'], { commerceMode: true })
+    await expect(productGates.finish({}, [baseScene])).rejects.toThrow('定向修订失败（场1 · visualAction）：涉及受保护商品、价格或承诺篡改，请人工处理。')
+  })
+
+  it('reports granular errors for non-target scene, deviated before, and all-noop repairs', async () => {
+    const scenes = [
+      { sceneIndex: 1, durationSec: 10, location: '客厅', visualAction: '画面\ufffd\ufffd侧他放下杯子', dialogue: '甲：没事', beat: '起' },
+      { sceneIndex: 2, durationSec: 10, location: '厨房', visualAction: '她站在水池边洗碗', dialogue: '乙：好', beat: '承' },
+    ]
+    const makeGates = (edit: Record<string, unknown>) => stagedChecks(audit(), 'G1 G4', source, async (action) => {
+      if (action.startsWith('g3_')) {
+        return {
+          checks: [
+            { rule: '场1', scene: 1, quote: '他放下杯子', result: 'issue', severity: 'P1', finding: '第1场动作不够清晰' },
+            { rule: '场2', scene: 2, quote: '她站在水池边洗碗', result: 'pass', severity: 'none', finding: '第2场动作与台词正常' },
+          ],
+        }
+      }
+      return { edits: [edit] }
+    }, [], { commerceMode: false })
+
+    await expect(makeGates({ scene: 2, field: 'visualAction', before: '她站在水池边洗碗', after: '她擦桌子' }).finish({}, scenes))
+      .rejects.toThrow('定向修订失败（场2 · visualAction）：非目标问题场次，请人工处理。')
+
+    await expect(makeGates({ scene: 1, field: 'visualAction', before: '完全无关的原文', after: '改后' }).finish({}, scenes))
+      .rejects.toThrow('定向修订失败（场1 · visualAction）：原文不匹配，请人工处理。')
+
+    await expect(makeGates({ scene: 1, field: 'dialogue', before: '甲：没事', after: '  甲：没事  ' }).finish({}, scenes))
+      .rejects.toThrow('定向修订未产生有效修订（所有修改均与原文一致），请人工处理。')
   })
 })

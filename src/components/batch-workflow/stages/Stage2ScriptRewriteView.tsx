@@ -1049,7 +1049,7 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
                 : []),
             ]
           : []
-        const isGateError = Boolean(failedGate || /G[1-4]\s*(?:缺少可核验的证据|有阻断问题)/.test(stageState.error))
+        const isGateError = Boolean(failedGate || /G[1-4]\s*(?:缺少可核验的证据|有阻断问题)|定向修订/.test(stageState.error))
         return (
           <div className="wf-stale-banner" data-expert-only={isGateError ? undefined : true} role="alert">
             <div className="wf-stale-banner-main flex-col items-start gap-1">

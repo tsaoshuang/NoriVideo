@@ -29,12 +29,42 @@ export function originalProducts(source: string) {
 }
 
 
+const CLAIM_WORDS_RE = /下单|包邮|运费|购物车|小黄车|库存|功效|优惠|特价|限量|零失败|保证|赠送|买一送|免费|直播间|价格|[售价标]价|净含量|规格|保质期|配料|无添加|治疗|治愈|疗效|降价|原价|买赠|翻倍/gi
+const PRICE_AND_UNIT_RE = /[¥￥$%]|[0-9零一二三四五六七八九十百千万两]+(?:\.[0-9]+)?(?:元|块钱|折|斤|公斤|克|毫升|升|g\b|kg\b|ml\b)|[0-9零一二三四五六七八九十百千万两]+(?:\.[0-9]+)?块/gi
+const NON_VISUAL_MEASURE_RE = /[0-9零一二三四五六七八九十百千万两]+(?:\.[0-9]+)?(?:块|袋|包|盒|瓶|罐|件|份|箱|支)/gu
+
+function tokenCounts(text: string, re: RegExp): Map<string, number> {
+  const counts = new Map<string, number>()
+  const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`
+  const matches = text.match(new RegExp(re.source, flags)) || []
+  for (const m of matches) {
+    const key = m.toLowerCase()
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return counts
+}
+
+function sameMultiset(before: string, after: string, re: RegExp): boolean {
+  const b = tokenCounts(before, re)
+  const a = tokenCounts(after, re)
+  if (b.size !== a.size) return false
+  for (const [k, count] of b) {
+    if (a.get(k) !== count) return false
+  }
+  return true
+}
+
 // Only blocking can touch a product. Preserve the product label and quantity shown
 // with it. A separate handoff (e.g. "又递过一袋") may be removed to fix continuity.
 export function safeRewriteChange(field: string, before: string, after: string, products: string[]) {
-  const text = `${before}\n${after}`.normalize('NFKC')
-  if (/下单|包邮|运费|购物车|小黄车|库存|功效|优惠|特价|限量|零失败|保证|赠送|买一送|免费|直播间|价格|[售价标]价|净含量|规格|保质期|配料|无添加|治疗|治愈|疗效|降价|原价|买赠|翻倍|[¥￥$%]|[0-9零一二三四五六七八九十百千万两]+(?:元|块钱|折|斤|公斤|克|毫升|升|g\b|kg\b|ml\b)|\d+块/i.test(text)) return false
-  if (field !== 'visualAction') return !/[0-9零一二三四五六七八九十百千万两]+(?:块|袋|包|盒|件|份)/.test(text) && !products.some(name => text.includes(name))
+  const beforeNorm = before.normalize('NFKC')
+  const afterNorm = after.normalize('NFKC')
+  if (!sameMultiset(beforeNorm, afterNorm, CLAIM_WORDS_RE)) return false
+  if (!sameMultiset(beforeNorm, afterNorm, PRICE_AND_UNIT_RE)) return false
+  if (field !== 'visualAction') {
+    if (!sameMultiset(beforeNorm, afterNorm, NON_VISUAL_MEASURE_RE)) return false
+    return products.every(name => !!name && before.split(name).length === after.split(name).length)
+  }
   const measures = (v: string): string[] => (v.normalize('NFKC').match(/\d+(?:\.\d+)?[\p{L}]?|[零一二三四五六七八九十百千万两]+(?:袋|包|盒|瓶|罐|件|份|箱|支)/gu) || [])
   const original = measures(before)
   for (const q of measures(after)) {
