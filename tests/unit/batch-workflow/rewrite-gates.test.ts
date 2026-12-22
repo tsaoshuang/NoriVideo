@@ -89,4 +89,125 @@ describe('staged evidence and bounded repairs', () => {
     await expect(commerceGates.check('G1', null)).rejects.toThrow('G1 缺少可核验的证据')
     expect(commerceAudit.gates?.[0].passed).toBe(false)
   })
+
+  it('normalizes pass with non-none severity and pure-drama guardrail false-positive P1 while keeping real P0/P1/unknown blocks with detail', async () => {
+    const sciDramaSource = JSON.stringify([
+      [1, '出租屋', '工资会停，账单不会，大壮看着房租提醒发愁', '大壮：这个月工资又延后了'],
+      [2, '模拟空间', '模拟每月必要支出：3000元，咕噜挥手展开账单面板', '咕噜：先算清不靠工资你能撑几天'],
+    ])
+
+    // 1. Prompt defines G1 pass/issue boundary + normalizes result:"pass" with severity:"P1" -> "none"
+    const passSeverityAudit = audit()
+    const passSeverityGates = stagedChecks(passSeverityAudit, 'G1 G4', sciDramaSource, async (_action, prompt) => {
+      expect(prompt).toContain('G1 判定边界')
+      expect(prompt).toContain('result: "pass", severity: "none"')
+      return {
+        checks: [
+          {
+            rule: '源事件与人物关系',
+            quote: '工资会停，账单不会',
+            result: 'pass',
+            severity: 'P1',
+            finding: '源事实清楚，无第三方反派，改编须保留大壮初次意识到生存时长问题的起点',
+          },
+          {
+            rule: '核心事实与授权边界',
+            quote: '模拟每月必要支出：3000元',
+            result: 'pass',
+            severity: 'none',
+            finding: '纯剧情科普改编，受保护核心事实完整自洽',
+          },
+        ],
+      }
+    }, [], { commerceMode: false })
+    await expect(passSeverityGates.check('G1', null)).resolves.toEqual([])
+    expect(passSeverityAudit.gates?.[0].passed).toBe(true)
+    expect(passSeverityAudit.gates?.[0].results[0].severity).toBe('none')
+
+    // 2. Pure-drama guardrail summary mislabeled as issue/P1 without source defects is normalized to pass/none
+    const guardrailAudit = audit()
+    const guardrailGates = stagedChecks(guardrailAudit, 'G1 G4', sciDramaSource, async () => ({
+      checks: [
+        {
+          rule: '源事件与人物关系',
+          quote: '工资会停，账单不会',
+          result: 'issue',
+          severity: 'P1',
+          finding: '源事实为夜晚出租屋中，大壮因收入延后、房租提醒而焦虑；咕噜为非人引导者，以大壮本人财务状况为唯一主线，无第三方反派或支线。故改编须保留“初次意识到生存时长问题”的认知起点；不得提前让大壮懂预算或让咕噜变成现实债权人。',
+        },
+        {
+          rule: '核心事实与授权边界',
+          quote: '模拟每月必要支出：3000元',
+          result: 'pass',
+          severity: 'none',
+          finding: '纯剧情改编，无带货商品，受保护核心事实清晰',
+        },
+      ],
+    }), [], { commerceMode: false })
+    await expect(guardrailGates.check('G1', null)).resolves.toEqual([])
+    expect(guardrailAudit.gates?.[0].passed).toBe(true)
+    expect(guardrailAudit.gates?.[0].results[0]).toMatchObject({ result: 'pass', severity: 'none' })
+
+    // 3. Real source defect (missing/contradiction) as P1 in pure drama MUST still block and surface rule + finding
+    const realDefectAudit = audit()
+    const realDefectGates = stagedChecks(realDefectAudit, 'G1 G4', sciDramaSource, async () => ({
+      checks: [
+        {
+          rule: '源事件与人物关系',
+          quote: '工资会停，账单不会',
+          result: 'issue',
+          severity: 'P1',
+          finding: '源稿缺少关键人物关系交代，且第2节拍金额与第1节拍存在事实矛盾，无法核实主线',
+        },
+        {
+          rule: '核心事实与授权边界',
+          quote: '模拟每月必要支出：3000元',
+          result: 'pass',
+          severity: 'none',
+          finding: '其余受保护金额与台词清晰',
+        },
+      ],
+    }), [], { commerceMode: false })
+    await expect(realDefectGates.check('G1', null)).rejects.toThrow(
+      'G1 有阻断问题（源事件与人物关系（P1）：源稿缺少关键人物关系交代，且第2节拍金额与第1节拍存在事实矛盾，无法核实主线），请核对源稿或总纲后再运行。',
+    )
+    expect(realDefectAudit.gates?.[0].passed).toBe(false)
+
+    // 4. P0 issue even with guardrail wording MUST still block
+    const p0Audit = audit()
+    const p0Gates = stagedChecks(p0Audit, 'G1 G4', sciDramaSource, async () => ({
+      checks: [
+        {
+          rule: '源事件与人物关系',
+          quote: '工资会停，账单不会',
+          result: 'issue',
+          severity: 'P0',
+          finding: '源事实为大壮焦虑，改编须保留核心设定但存在重大未授权风险',
+        },
+        {
+          rule: '核心事实与授权边界',
+          quote: '模拟每月必要支出：3000元',
+          result: 'pass',
+          severity: 'none',
+          finding: '核心数字已确认',
+        },
+      ],
+    }), [], { commerceMode: false })
+    await expect(p0Gates.check('G1', null)).rejects.toThrow('G1 有阻断问题（源事件与人物关系（P0）：')
+
+    // 5. G2 blocking error also surfaces rule + finding
+    const g2Audit = audit()
+    const g2Gates = stagedChecks(g2Audit, 'G1 G4', sciDramaSource, async () => ({
+      checks: ['主线与反转', '人物动机与知情状态', '道具与空间交接', '导演预演'].map(rule => ({
+        rule,
+        quote: '总纲第1段大壮已经提前掌握预算表',
+        result: rule === '人物动机与知情状态' ? 'issue' : 'pass',
+        severity: rule === '人物动机与知情状态' ? 'P1' : 'none',
+        finding: rule === '人物动机与知情状态' ? '总纲提前泄露人物认知，违背起点设定' : `已核对${rule}并确认无误`,
+      })),
+    }), [], { commerceMode: false })
+    await expect(g2Gates.check('G2', { summary: '总纲第1段大壮已经提前掌握预算表' })).rejects.toThrow(
+      'G2 有阻断问题（人物动机与知情状态（P1）：总纲提前泄露人物认知，违背起点设定）',
+    )
+  })
 })

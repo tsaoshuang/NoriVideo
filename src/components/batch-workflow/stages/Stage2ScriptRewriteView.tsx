@@ -1032,14 +1032,44 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
         </div>
       ) : null}
 
-      {stageState.error ? (
-        <div className="wf-stale-banner" data-expert-only>
-          <div className="wf-stale-banner-main">
-            <AppIcon name="alert" className="wf-stale-banner-icon h-4 w-4" />
-            <span>洗稿执行失败：{stageState.error}</span>
+      {stageState.error ? (() => {
+        const gates = item.stageOutputs.packageReports?.script_rewrite?.gates
+        const failedGate = gates?.length ? [...gates].reverse().find((g) => !g.passed) ?? null : null
+        const gateReasons = failedGate
+          ? [
+              ...failedGate.results
+                .filter((r) => r.result === 'unknown' || r.severity === 'P0' || r.severity === 'P1')
+                .map((r) => ({
+                  key: `${r.rule}-${r.scene ?? 0}`,
+                  label: `${r.rule}（${r.result === 'unknown' ? '证据不足' : r.severity}）`,
+                  detail: r.finding,
+                })),
+              ...(failedGate.missing.length > 0
+                ? [{ key: 'missing', label: '缺少有效证据', detail: failedGate.missing.join('、') }]
+                : []),
+            ]
+          : []
+        const isGateError = Boolean(failedGate || /G[1-4]\s*(?:缺少可核验的证据|有阻断问题)/.test(stageState.error))
+        return (
+          <div className="wf-stale-banner" data-expert-only={isGateError ? undefined : true} role="alert">
+            <div className="wf-stale-banner-main flex-col items-start gap-1">
+              <div className="flex items-center gap-2">
+                <AppIcon name="alert" className="wf-stale-banner-icon h-4 w-4 shrink-0" />
+                <span>洗稿执行失败：{stageState.error}</span>
+              </div>
+              {gateReasons.length > 0 ? (
+                <ul className="pl-6 text-xs opacity-90 space-y-1 list-disc">
+                  {gateReasons.map((reason) => (
+                    <li key={reason.key} className="break-words">
+                      <strong>{reason.label}</strong>：{reason.detail}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
           </div>
-        </div>
-      ) : null}
+        )
+      })() : null}
 
       {saveError ? (
         <div className="wf-stale-banner wf-save-error" role="alert">

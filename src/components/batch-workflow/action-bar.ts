@@ -111,6 +111,10 @@ const ERROR_RULES: Array<[RegExp, string]> = [
 
 export function humanizeStageError(raw: string | null | undefined): string {
   const text = raw || ''
+  const gateDetailMatch = text.match(/G[1-4]\s*(?:缺少可核验的证据或检查范围不完整|有阻断问题)（(.+)）(?:，|$)/)
+  if (gateDetailMatch?.[1]) {
+    return `剧本核验未通过：${gateDetailMatch[1]}`
+  }
   for (const [pattern, copy] of ERROR_RULES) {
     if (pattern.test(text)) return copy
   }
