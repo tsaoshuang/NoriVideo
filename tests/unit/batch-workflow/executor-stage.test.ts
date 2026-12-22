@@ -666,7 +666,7 @@ describe('workflow execution queue and recovery', () => {
         skillPackage: { files: { 'SKILL.md': instructions, 'references/A.md': '审核资料', 'tests/fixtures/s2-batch.json': '场次示例' }, instructions, frontmatter: {} } })
       const args = { workspaceOwnerId: 'ws-1', actorId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0', stage: 'script_rewrite' as const }
       const option = { id: 'skill-1', version: 3, paths: [], instruction: '', stagedReview: true, limit: mode === 'budget' ? 7 : 16 }
-      await runBatchItemStage({ ...args, stageParamsOverride: { targetDurationSec: 240, packageAgentV2: option } as any })
+      await runBatchItemStage({ ...args, stageParamsOverride: { targetDurationSec: 240, packageAgentV2: option } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'] })
       const { payload, id } = db.tasks[0]
       const handoffs = [{ afterPart: 1, state: '苏晚已把花束交给婆婆。' }, { afterPart: 2, state: '陆沉带着蛋糕回家了。' }]
       let usedTool = false
@@ -733,6 +733,60 @@ describe('workflow execution queue and recovery', () => {
         expect(report?.requests).toBe(mode === 'budget' ? 0 : mode === 'missing' ? 1 : 10)
         await expect(reviewBatchItemStage({ ...args, action: 'approve' })).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
       }
+    } finally { vi.unstubAllEnvs() }
+  })
+
+  it('repairs bible on G2 Round 1 P1 via bible_repair -> G2 Round 2 and passes repaired stagingPlan to chunks', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const beats = Array.from({ length: 20 }, (_, i) => ({ beatIndex: i + 1, visualAction: `源动作第${i + 1}拍`, dialogue: '进屋坐坐吧', durationSec: 12 }))
+      db.items = [itemRow(0, { stageOutputs: { script_analysis: { fullScriptText: '旧稿', beats, estimatedDurationSec: 240 } } })]
+      const instructions = 'G1 G2 G3 G4\n- 洗稿：references/A.md'
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({ ...skill(), persistedPackage: true, packageOrigin: 'stored',
+        skillPackage: { files: { 'SKILL.md': instructions, 'references/A.md': '审核资料' }, instructions, frontmatter: {} } })
+      const args = { workspaceOwnerId: 'ws-1', actorId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0', stage: 'script_rewrite' as const }
+      const option = { id: 'skill-1', version: 3, paths: [], instruction: '', stagedReview: true, limit: 16 }
+      await runBatchItemStage({ ...args, stageParamsOverride: { targetDurationSec: 240, packageAgentV2: option } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'] })
+      const { payload, id } = db.tasks[0]
+      const handoffs = [{ afterPart: 1, state: '苏晚已把花束交给婆婆。' }, { afterPart: 2, state: '陆沉带着蛋糕回家了。' }]
+      const repairedHandoffs = [{ afterPart: 1, state: '苏晚把花束放在玄关柜后进屋。' }, { afterPart: 2, state: '陆沉带着蛋糕回家了。' }]
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const text = messages[1].content as string
+        const result = (json: unknown) => ({ content: JSON.stringify(json), usage: { inputTokens: 10, outputTokens: 20 } })
+        if (text.includes('请根据 G2 审核指出的 P0/P1 问题定向修订总纲')) {
+          return result({ title: '改编', stagingPlan: '花束放在玄关柜交接', handoffs: repairedHandoffs })
+        }
+        const match = text.match(/rule 必须逐字对应 (\[.*?\])。/)
+        const gate = text.match(/(G[1-4]) 第 (\d+) 次审核/)
+        if (match && gate) {
+          const rules = JSON.parse(match[1]) as string[]
+          return result({ checks: rules.map((rule, i) => {
+            const g2Issue = gate[1] === 'G2' && gate[2] === '1' && i === 2
+            return {
+              rule,
+              scene: gate[1] === 'G3' ? i + 1 : 1,
+              result: g2Issue ? 'issue' : 'pass',
+              severity: g2Issue ? 'P1' : 'none',
+              finding: g2Issue ? '花束在玄关交接存在矛盾' : `${rule}核验第${gate[2]}轮通过`,
+              quote: gate[1] === 'G1' ? '源动作第' : gate[1] === 'G2' ? (gate[2] === '1' ? '花束交给' : '玄关柜交接') : '把花递给婆婆',
+            }
+          }) })
+        }
+        if (text.includes('原剧本总览')) return result({ title: '改编', stagingPlan: '交接花束', handoffs })
+        return result({ scenes: [{ ...scene('把花递给婆婆'), dialogue: '苏晚：进屋坐坐吧' }] })
+      })
+      const done = await runBatchItemStage({ ...args, taskId: id, executionKey: payload.executionKey, stageParamsOverride: payload.stageParamsOverride })
+      expect(done.outcome).toBe('waiting_review')
+      const report = done.item.stageOutputs.packageReports?.script_rewrite
+      expect(report?.requests).toBe(10)
+      expect(report?.gates?.map(g => `${g.gate}:${g.round}:${g.passed}`)).toEqual(['G1:1:true', 'G2:1:false', 'G2:2:true', 'G3:1:true', 'G4:1:true'])
+      expect(report?.events.some(e => e.includes('总纲修订 · 第 1 次'))).toBe(true)
+      const chunkPrompt = llmMock.runModelGatewayTextCompletion.mock.calls.find(
+        ([call]) => typeof call.messages[1].content === 'string' && call.messages[1].content.includes('依照总纲预演计划和 G2 审核结论写作'),
+      )?.[0].messages[1].content as string
+      expect(chunkPrompt).toContain('花束放在玄关柜交接')
+      expect(chunkPrompt).toContain('核验第2轮通过')
     } finally { vi.unstubAllEnvs() }
   })
 

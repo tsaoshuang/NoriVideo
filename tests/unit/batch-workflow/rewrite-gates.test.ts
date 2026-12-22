@@ -628,4 +628,144 @@ describe('staged evidence and bounded repairs', () => {
     await expect(makeGates({ scene: 1, field: 'dialogue', before: '甲：没事', after: '  甲：没事  ' }).finish({}, scenes))
       .rejects.toThrow('定向修订未产生有效修订（所有修改均与原文一致），请人工处理。')
   })
+
+  it('defines G2 P0/P1 vs P2 boundary in prompt, passes P2-only suggestions without repair, repairs P1 via bible_repair + g2_2, and blocks persistent P0/P1 or insufficient budget', async () => {
+    const sciDramaSource = JSON.stringify([
+      [1, '出租屋', '大壮看着手机里的房租提醒发愁', '大壮：这个月工资又延后了'],
+      [2, '沙盘空间', '氪氪挥手展开账单面板', '氪氪：先算清不靠工资你能撑几天'],
+    ])
+    const baseBible = {
+      title: '房租倒计时',
+      stagingPlan: {
+        propsLedger: '第1段大壮持手机查看房租提醒',
+        directorPrevis: '第1段平视固定机位接第2段仰拍沙盘',
+      },
+      handoffs: [{ afterPart: 1, state: '大壮持手机进入沙盘空间' }],
+    }
+
+    // 1. G2 prompt contains G2 判定边界 + P0/P1 vs P2 boundary, and P2-only passes directly without bible_repair
+    const p2Audit = audit()
+    const p2Actions: string[] = []
+    const p2Gates = stagedChecks(p2Audit, 'G1 G4', sciDramaSource, async (action, prompt) => {
+      p2Actions.push(action)
+      expect(prompt).toContain('G2 判定边界')
+      expect(prompt).toContain('P0/P1')
+      expect(prompt).toContain('P2')
+      expect(prompt).toContain('directorPrevis')
+      return {
+        checks: [
+          { rule: '主线与反转', quote: '房租倒计时', result: 'pass', severity: 'none', finding: '主线与反转结构清晰' },
+          { rule: '人物动机与知情状态', quote: '大壮持手机进入沙盘空间', result: 'pass', severity: 'none', finding: '人物知情起点符合设定' },
+          { rule: '道具与空间交接', quote: '第1段大壮持手机查看房租提醒', result: 'issue', severity: 'P2', finding: '总纲已声明手机归属，逐拍搁置手部过渡可在正文阶段细化' },
+          { rule: '导演预演', quote: '第1段平视固定机位接第2段仰拍沙盘', result: 'issue', severity: 'P2', finding: '总纲已给出总体机位方向，非屏幕替代音效细节待正文落实' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    const p2Result = await p2Gates.verifyOutline(baseBible)
+    expect(p2Result).toBe(baseBible)
+    expect(p2Actions).toEqual(['g2_1'])
+    expect(p2Audit.gates?.[0].passed).toBe(true)
+
+    // 2. G2 Round 1 P1 triggers bible_repair -> G2 Round 2 (g2_2) and returns repairedBible when Round 2 passes
+    const repairAudit = audit()
+    const repairActions: string[] = []
+    const repairGates = stagedChecks(repairAudit, 'G1 G4', sciDramaSource, async (action, prompt) => {
+      repairActions.push(action)
+      if (action === 'g2_1') {
+        return {
+          checks: [
+            { rule: '主线与反转', quote: '房租倒计时', result: 'pass', severity: 'none', finding: '主线结构完整' },
+            { rule: '人物动机与知情状态', quote: '大壮持手机进入沙盘空间', result: 'pass', severity: 'none', finding: '人物知情状态自洽' },
+            { rule: '道具与空间交接', quote: '第1段大壮持手机查看房租提醒', result: 'issue', severity: 'P1', finding: '第1段手机与第2段沙盘空间交接存在矛盾' },
+            { rule: '导演预演', quote: '第1段平视固定机位接第2段仰拍沙盘', result: 'pass', severity: 'none', finding: '导演预演方向明确' },
+          ],
+        }
+      }
+      if (action === 'bible_repair') {
+        expect(prompt).toContain('第1段手机与第2段沙盘空间交接存在矛盾')
+        return {
+          ...baseBible,
+          stagingPlan: {
+            propsLedger: '第1段末大壮将手机放入裤兜，第2段沙盘空间中不再手持手机',
+            directorPrevis: '第1段平视固定机位接第2段仰拍沙盘',
+          },
+          handoffs: [{ afterPart: 1, state: '大壮将手机放入裤兜后进入沙盘空间' }],
+        }
+      }
+      expect(action).toBe('g2_2')
+      expect(prompt).toContain('G2 第 2 次审核')
+      return {
+        checks: [
+          { rule: '主线与反转', quote: '房租倒计时', result: 'pass', severity: 'none', finding: '修订后主线结构完整' },
+          { rule: '人物动机与知情状态', quote: '大壮将手机放入裤兜后进入沙盘空间', result: 'pass', severity: 'none', finding: '修订后知情线自洽' },
+          { rule: '道具与空间交接', quote: '第1段末大壮将手机放入裤兜', result: 'pass', severity: 'none', finding: '修订后道具交接矛盾已消除' },
+          { rule: '导演预演', quote: '第1段平视固定机位接第2段仰拍沙盘', result: 'pass', severity: 'none', finding: '修订后导演预演方向完整' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    const repaired = await repairGates.verifyOutline(baseBible)
+    expect(repairActions).toEqual(['g2_1', 'bible_repair', 'g2_2'])
+    expect(repaired).not.toBe(baseBible)
+    expect((repaired.stagingPlan as Record<string, string>).propsLedger).toContain('放入裤兜')
+    expect(repairAudit.events.some(e => e.includes('总纲修订 · 第 1 次'))).toBe(true)
+    expect(repairAudit.gates?.map(g => `${g.gate}:${g.round}:${g.passed}`)).toEqual(['G2:1:false', 'G2:2:true'])
+
+    // 3. Persistent P0/P1 on G2 Round 2 strictly blocks with detailed error message
+    const persistentAudit = audit()
+    const persistentActions: string[] = []
+    const persistentGates = stagedChecks(persistentAudit, 'G1 G4', sciDramaSource, async (action) => {
+      persistentActions.push(action)
+      if (action === 'bible_repair') {
+        return {
+          ...baseBible,
+          stagingPlan: {
+            propsLedger: '第1段大壮手机仍未说明去向',
+            directorPrevis: '第1段平视固定机位接第2段仰拍沙盘',
+          },
+        }
+      }
+      return {
+        checks: [
+          { rule: '主线与反转', quote: '房租倒计时', result: 'pass', severity: 'none', finding: '主线结构完整' },
+          { rule: '人物动机与知情状态', quote: '大壮持手机进入沙盘空间', result: 'pass', severity: 'none', finding: '人物知情状态自洽' },
+          {
+            rule: '道具与空间交接',
+            quote: action === 'g2_1' ? '第1段大壮持手机查看房租提醒' : '第1段大壮手机仍未说明去向',
+            result: 'issue',
+            severity: 'P1',
+            finding: action === 'g2_1' ? '跨段手机归属矛盾' : '修订后跨段手机归属仍未解决',
+          },
+          { rule: '导演预演', quote: '第1段平视固定机位接第2段仰拍沙盘', result: 'pass', severity: 'none', finding: '导演预演方向明确' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    await expect(persistentGates.verifyOutline(baseBible)).rejects.toThrow(
+      'G2 有阻断问题（道具与空间交接（P1）：修订后跨段手机归属仍未解决），请核对源稿或总纲后再运行。',
+    )
+    expect(persistentActions).toEqual(['g2_1', 'bible_repair', 'g2_2'])
+    expect(persistentAudit.gates?.map(g => `${g.gate}:${g.round}:${g.passed}`)).toEqual(['G2:1:false', 'G2:2:false'])
+
+    // 4. Insufficient remaining budget blocks immediately without calling bible_repair
+    const tightAudit = { ...audit(), requests: 3, limit: 4 } as PackageAudit
+    const tightActions: string[] = []
+    const tightGates = stagedChecks(tightAudit, 'G1 G4', sciDramaSource, async (action) => {
+      tightActions.push(action)
+      return {
+        checks: [
+          { rule: '主线与反转', quote: '房租倒计时', result: 'pass', severity: 'none', finding: '主线结构完整' },
+          { rule: '人物动机与知情状态', quote: '大壮持手机进入沙盘空间', result: 'pass', severity: 'none', finding: '人物知情状态自洽' },
+          { rule: '道具与空间交接', quote: '第1段大壮持手机查看房租提醒', result: 'issue', severity: 'P1', finding: '跨段手机归属矛盾' },
+          { rule: '导演预演', quote: '第1段平视固定机位接第2段仰拍沙盘', result: 'pass', severity: 'none', finding: '导演预演方向明确' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    await expect(tightGates.verifyOutline(baseBible)).rejects.toThrow(
+      'G2 有阻断问题（道具与空间交接（P1）：跨段手机归属矛盾），请核对源稿或总纲后再运行。',
+    )
+    expect(tightActions).toEqual(['g2_1'])
+  })
 })

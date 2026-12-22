@@ -2931,17 +2931,23 @@ async function executeStage2LongFormParallelCore(params: {
     throw err
   }
   recordUsage(bibleRes)
-  const bibleRaw = bibleRes.json
+  let bibleRaw = bibleRes.json
   if (params.protectedNames) verifyProducts(params.protectedNames, '总纲', bibleRaw, currentPackageSession(params.skill)?.audit)
 
-  const plan = continuityPlan(bibleRaw.handoffs, chunks.length)
+  let plan = continuityPlan(bibleRaw.handoffs, chunks.length)
   if (rewriteSession) {
     rewriteSession.audit.events.push(`总纲${includeStory ? '已附全部选中节拍' : '使用摘要'}，收到 ${plan.boundaries.size}/${chunks.length - 1} 条段落交接说明`)
     if (plan.missing.length) rewriteSession.audit.issues.push(`第 ${plan.missing.join('、')} 段末缺少有效交接说明，需人工核对。`)
   }
   if (gates) {
     if (plan.missing.length || !bibleRaw.stagingPlan) throw Error('缺少总纲预演计划或跨段交接，已在正文生成前停止。')
-    await gates.check('G2', bibleRaw)
+    const verifiedBible = await gates.verifyOutline(bibleRaw)
+    if (verifiedBible !== bibleRaw) {
+      bibleRaw = verifiedBible
+      if (params.protectedNames) verifyProducts(params.protectedNames, '总纲', bibleRaw, rewriteSession?.audit)
+      plan = continuityPlan(bibleRaw.handoffs, chunks.length)
+      if (plan.missing.length || !bibleRaw.stagingPlan) throw Error('修订后总纲缺少预演计划或跨段交接，已在正文生成前停止。')
+    }
   }
   if (rewriteSession && !gates) rewriteSession.audit.issues.push(...outlineWarnings(bibleRaw.handoffs))
   const lockedTitle = cleanText(bibleRaw.title, params.s1.title || params.item.title)
@@ -2988,7 +2994,7 @@ async function executeStage2LongFormParallelCore(params: {
         '本段按剧情场次组织，短动作合并在同一连续场次内，合并来源用范围或逗号列出。不能跨地点硬合并。按本段秒数先分配各场时间，再核对对白、动作、停顿能否演完。',
         '依照总纲的事件顺序和结尾安排。若有商业内容，展示、集中报价、购买引导须服从约定的情绪节点。同一卖点、呼吁、情绪总结避免跨段重复。交代离场与回归、双手占用、物品位置与交接、耗时操作的过渡，动作完成后不要无故重演。',
       ] : []),
-      gates ? `依照总纲预演计划和 G2 审核结论写作，逐场自查。${JSON.stringify([bibleRaw.stagingPlan, rewriteSession?.audit.gates?.[1]?.results])}` : '',
+      gates ? `依照总纲预演计划和 G2 审核结论写作，逐场自查。${JSON.stringify([bibleRaw.stagingPlan, rewriteSession?.audit.gates?.filter(g => g.gate === 'G2').at(-1)?.results])}` : '',
       rewriteSession ? '发声方式 dialogue 不得写入对白，注意留言前后的知情变化、楼层和时间跳转，语速尽量不超过每秒 5.5 字。' : '',
       `正在改编全剧第 ${chunk.chunkIndex + 1}/${chunks.length} 段（${chunk.label}）：`,
       `洗稿强度：${params.intensityLabel}`,

@@ -114,7 +114,13 @@ export function stagedChecks(
     audit.issues.push(message)
     throw Error(message)
   }
-  const check = async (gate: Gate, outline: Record<string, unknown> | null, scenes: RewrittenScriptScene[] = [], round = 0) => {
+  const check = async (
+    gate: Gate,
+    outline: Record<string, unknown> | null,
+    scenes: RewrittenScriptScene[] = [],
+    round = 0,
+    checkOptions?: { blockOnHard?: boolean },
+  ) => {
     const contradictions = outlineWarnings(outline?.handoffs)
     if (gate === 'G2' && contradictions.length) audit.issues.push(...contradictions)
     const rules = rulesFor(gate, instructions, scenes, commerceMode)
@@ -128,7 +134,13 @@ export function stagedChecks(
     }[gate]
     const gateBoundary = gate === 'G1'
       ? 'G1 判定边界：仅核查源稿自身是否存在事实矛盾、关键人物/事件缺失或缺失必要授权/商品信息（带货场景）。只要源稿事实清楚自洽，写给后续 S2 改编遵守的护栏/禁忌/注意事项（如「改编须保留…」「不得提前让角色…」）以及纯剧情/科普无第三方反派的说明，均属于合规基线总结，必须标为 result: "pass", severity: "none"，不得标为 issue 或 P0/P1。'
-      : ''
+      : gate === 'G2'
+        ? [
+            `G2 判定边界：G2 审核对象为总纲（bible）级宏观结构与交接约束，而非逐拍成片细表${commerceMode ? '' : '（当前为纯剧情改编，无带货商品）'}。`,
+            `仅以下结构性硬伤标为 P0/P1：主线/反转顺序错乱、人物知情线提前剧透或人设崩塌、核心道具/空间在跨段交接中发生矛盾或遗失、${commerceMode ? '带货场景违背商品约束、' : ''}或完全缺失 directorPrevis 方向。`,
+            '以下微观执行细节应标为 P2（给出建议并放行进入正文写作，由后续 chunk 与 G3 落实）：总纲已声明道具归属与总体机位/视听方向，但尚未写全逐拍手部搁置/拿取过渡、非屏幕替代音效细节、人物微观步位触发等细化执行项。',
+          ].join('')
+        : ''
     const isG3 = gate === 'G3'
     const quoteHint = gate === 'G1'
       ? '从源节拍摘录'
@@ -148,7 +160,14 @@ export function stagedChecks(
       gateBoundary,
       `逐项返回，不得合并。rule 必须逐字对应 ${JSON.stringify(rules)}。${oneToOneHint}证据 quote 原样摘录至少四个连续字符，${quoteHint}。`,
       `每项分别给出具体结论，不得重复填写相同结论。证据不足标 unknown。issue 必须标 P0/P1/P2/P3，P0/P1 问题及缺证会阻断。${jsonTemplate}`,
-      JSON.stringify({ source, outline, scenes, signals, prior: gate === 'G2' ? records[0]?.results : undefined }),
+      JSON.stringify({
+        source,
+        outline,
+        scenes,
+        signals,
+        prior: gate === 'G2' ? (records.find(r => r.gate === 'G1')?.results ?? records[0]?.results) : undefined,
+        ...(gate === 'G2' && round > 0 ? { priorG2: records.filter(r => r.gate === 'G2').at(-1)?.results } : {}),
+      }),
     ].filter(Boolean).join('\n')
     const raw = await request(`${gate.toLowerCase()}_${round + 1}`, prompt)
     const record: GateRecord = { gate, round: round + 1, passed: false, results: [], missing: [] }
@@ -233,11 +252,45 @@ export function stagedChecks(
       const detail = parts.length ? `（${parts.join('；')}）` : ''
       stop(`${gate} 缺少可核验的证据或检查范围不完整${detail}，已停止交付。`)
     }
-    if (hard.length && (gate === 'G1' || gate === 'G2')) {
+    const blockOnHard = checkOptions?.blockOnHard ?? true
+    if (hard.length && (gate === 'G1' || (gate === 'G2' && blockOnHard))) {
       const detail = summarizeBlockingResults(hard)
       stop(`${gate} 有阻断问题（${detail}），请核对源稿或总纲后再运行。`)
     }
     return hard
+  }
+
+  async function verifyOutline(outline: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const hard = await check('G2', outline, [], 0, { blockOnHard: false })
+    if (!hard.length) return outline
+    const hasBudget = typeof audit.limit !== 'number' || typeof audit.requests !== 'number' || audit.requests + 2 <= audit.limit
+    if (!hasBudget) {
+      const detail = summarizeBlockingResults(hard)
+      stop(`G2 有阻断问题（${detail}），请核对源稿或总纲后再运行。`)
+    }
+    audit.events.push(`总纲修订 · 第 1 次 · ${hard.map(h => h.rule).join('、')}`)
+    const productHint = (commerceMode || products.length > 0)
+      ? '不得篡改任何受保护商品名称、价格、数量、功效或销售承诺，propRenameMap 不得改名受保护商品。'
+      : ''
+    const repaired = await request('bible_repair', [
+      '请根据 G2 审核指出的 P0/P1 问题定向修订总纲（outline），保留原有合法 JSON 结构（如 title、styleTag、rewriteSummary、characters、characterRenameMap、locationRenameMap、propRenameMap、conflictArc、handoffs、stagingPlan 等）及所有受保护源事实与人物设定。',
+      productHint,
+      '只输出修订后的完整总纲 JSON 对象，不要输出解释或剧本正文。',
+      JSON.stringify({
+        source,
+        g1: records.find(r => r.gate === 'G1')?.results,
+        outline,
+        problems: hard,
+        ...(products.length ? { protectedProducts: products } : {}),
+      }),
+    ].filter(Boolean).join('\n'))
+    if (!repaired || typeof repaired !== 'object' || Array.isArray(repaired) || Object.keys(repaired).length === 0) {
+      const detail = summarizeBlockingResults(hard)
+      stop(`G2 有阻断问题（${detail}），且总纲自动修订未返回有效 JSON，请核对源稿或总纲后再运行。`)
+    }
+    const repairedBible: Record<string, unknown> = { ...outline, ...repaired }
+    await check('G2', repairedBible, [], 1)
+    return repairedBible
   }
 
   async function finish(outline: Record<string, unknown>, draft: RewrittenScriptScene[]) {
@@ -290,5 +343,5 @@ export function stagedChecks(
     }
     return stop('审核未完成。')
   }
-  return { check, finish }
+  return { check, verifyOutline, finish }
 }
