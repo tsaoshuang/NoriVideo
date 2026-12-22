@@ -149,6 +149,7 @@ import {
   WORKFLOW_MAX_SHOTS,
 } from './quality'
 import { analyzeStorageVideoForStage1 } from './long-video-understanding'
+import { standardizePastedScriptWithLlm } from './s1-text-script'
 import { resolveEffectiveWorkflowVisualStyle } from './visual-styles'
 import {
   DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC,
@@ -159,7 +160,6 @@ import {
   WORKFLOW_TARGET_DURATION_MAX_SEC,
   WORKFLOW_TARGET_DURATION_MIN_SEC,
   truncateRawAnalysisText,
-  buildOriginalScriptFromPastedText,
   clampImagePrompt,
   formatBeatDialogueForScript,
   formatRewrittenScriptSegments,
@@ -1161,11 +1161,13 @@ export function normalizeStage1OriginalScript(params: {
       voiceover: cleanText(obj.voiceover),
       speaker: cleanText(obj.speaker),
     })
+    const beatLocation = cleanText(obj.location)
     const baseBeat: OriginalScriptBeat = {
       beatIndex: toNumber(obj.beatIndex ?? obj.sceneIndex, idx + 1, 1, 2000),
       ...(startSec !== null ? { startSec } : {}),
       ...(endSec !== null ? { endSec } : {}),
       ...(timecode ? { timecode } : {}),
+      ...(beatLocation ? { location: beatLocation } : {}),
       sceneHeading: cleanText(obj.sceneHeading ?? obj.location, `场景 ${idx + 1}`),
       visualAction: cleanText(obj.visualAction ?? obj.action ?? obj.visual, ''),
       dialogue: cleanText(obj.dialogue, ''),
@@ -2286,20 +2288,53 @@ async function executeStage1ScriptAnalysisCore(params: {
   executionKey?: string | null
   executionMeta?: WorkflowStageExecutionMeta
 }): Promise<OriginalScriptArtifact> {
-  // Option B: Pasted-script skip-in (ZERO video understanding API call required!)
+  // Option B: Text script standardization via S1 text LLM pipeline (or exempt fast-path for strict grouped/JSON imports)
   if (params.item.inputPayload.skipVideoAnalysis || (
     params.item.inputPayload.pastedScript
     && !params.item.inputPayload.sourceVideoStorageKey
     && !params.item.inputPayload.sourceVideoMaterialId
   )) {
-    const pasted = cleanText(params.item.inputPayload.pastedScript)
+    const pasted = cleanText(params.item.inputPayload.pastedScript).slice(0, 200_000)
     if (!pasted) {
       throw new ApiError('INVALID_PARAMS', { message: '已选择跳过视频解析，请粘贴或导入原剧本文本。' })
     }
-    const artifact = buildOriginalScriptFromPastedText({
+    const platformDefaultLlmKey = resolvePlatformDefaultForExecutor(
+      getPlatformServiceConfigResponse(),
+      'llm',
+      { userId: params.actorId, actorId: params.actorId, workspaceOwnerId: params.workspaceOwnerId },
+    )
+    const priority = resolveStageLlmModelPriority({
+      userSelectedTextModelKey: params.modelConfig.textModelKey,
+      platformDefaultLlmModelKey: platformDefaultLlmKey,
+      skillLlmModelKey: params.skill.modelPreferences?.llmModelKey,
+    })
+    const artifact = await standardizePastedScriptWithLlm({
       title: params.item.title,
       pastedScript: pasted,
       durationTargetSec: params.item.inputPayload.durationTargetSec,
+      executionMeta: params.executionMeta,
+      callLlmJson: async ({ action, systemPrompt, userPrompt, maxTokens }) => {
+        const res = await callWorkflowLlmJson({
+          workspaceOwnerId: params.workspaceOwnerId,
+          actorId: params.actorId || params.workspaceOwnerId,
+          projectId: params.projectId,
+          action,
+          modelKey: priority.requestedModelKey,
+          explicitModel: priority.explicitRequested,
+          temperature: 0.2,
+          maxTokens,
+          systemPrompt,
+          userPrompt,
+        })
+        if (params.executionMeta) {
+          params.executionMeta.modelKey = res.modelKey
+          if (res.usage) {
+            params.executionMeta.usage = addUsage(params.executionMeta.usage, res.usage)
+          }
+          addChargedCost(params.executionMeta, res.chargedCostCny)
+        }
+        return res
+      },
     })
     const report = evaluateWorkflowQuality({
       stage: 'script_analysis',
@@ -2816,7 +2851,10 @@ async function executeStage2LongFormParallelCore(params: {
     }, [...(params.protectedNames ?? []), ...(params.targetProductName ? [params.targetProductName] : [])], { commerceMode: isCommerceMode }) : null
   if (gates && rewriteSession) {
     if (!includeStory || !chunks.length) throw Error('分阶段审核需要完整源节拍，请缩小选中章节范围。')
-    if (rewriteSession.audit.limit < chunks.length + 5) throw Error(`分阶段审核至少需要 ${chunks.length + 5} 次请求，请调整上限。`)
+    if (rewriteSession.audit.limit < chunks.length + 5) {
+      const minRequired = chunks.length + 5
+      throw Error(`当前剧本共分 ${chunks.length} 段，开启分阶段审核（含 G1–G4 审核与修订预留）至少需要 ${minRequired} 次请求（当前「阶段请求上限」为 ${rewriteSession.audit.limit} 次）。请点击「执行设置」按钮，在弹窗中将「阶段请求上限」调高至至少 ${Math.min(48, minRequired)}，或取消勾选「分阶段审核与局部修订」后重试。`)
+    }
     await gates.check('G1', null)
   }
   if (rewriteSession && !includeStory) rewriteSession.audit.issues.push('总纲节拍超过 32000 字，使用段落摘要，请重点核对跨段交接。')
@@ -3852,16 +3890,72 @@ function normalizeSceneLocationKey(unit: Stage4UpstreamUnit): string {
   return raw.replace(/[·•\-—\s（）()]/g, '').toLowerCase()
 }
 
+const NON_LOCATION_TOKEN_RE =
+  /^(?:同上(?:场|幕|段)?|接上(?:场|幕|段)?|承接上(?:场|幕|段)?|延续(?:上场)?|续上(?:场)?|未知|未明确|未指定|段落|片段|部分|小节|镜头|节拍|分镜|场次|场景|幕|场|镜|part|section|act|chapter|scene|shot|beat|cut|panel|clip|\d+)(?:\s*[-_.:：#]?\s*[0-9一二三四五六七八九十百千零两a-z]*)?$/i
+
+function extractCanonicalLocationKey(rawText: string): string {
+  const cleaned = cleanText(rawText)
+  if (!cleaned) return ''
+
+  const stripModifiers = (segment: string): string => {
+    let cur = segment
+      .replace(/^#+\s*/, '')
+      .replace(/^[【\[\(（]\s*/, '')
+      .replace(/\s*[】\]\)）]$/, '')
+      .trim()
+    // Strip scene/act/episode/shot prefixes and numeric numbering like "1-1" or "第1场"
+    cur = cur
+      .replace(/^(?:第\s*[0-9一二三四五六七八九十百千零两]+\s*[场幕集镜节段拍]|场景\s*[0-9一二三四五六七八九十百千零两]+|场次\s*[0-9一二三四五六七八九十百千零两]+|场\s*[0-9一二三四五六七八九十百千零两]+|幕\s*[0-9一二三四五六七八九十百千零两]+|镜\s*[0-9一二三四五六七八九十百千零两]+|Scene\s*\d+|Act\s*\d+|Part\s*\d+|Chapter\s*\d+|Shot\s*\d+|S\d+|\d+[-–]\d+|\d+[.、])\s*[:：·•\-—.\s]*/i, '')
+      .replace(/^.*?[（(]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[-–—~至]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[）)]\s*/, '')
+      .replace(/^\d{1,2}:\d{2}(?::\d{2})?\s*[-–—~至]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[·•\-—\s]*/, '')
+      .trim()
+    // Strip INT./EXT., 内景/外景, and time-of-day modifiers repeatedly
+    for (let i = 0; i < 3; i += 1) {
+      const next = cur
+        .replace(/^(?:INT\.?\s*\/\s*EXT\.?|EXT\.?\s*\/\s*INT\.?|INT\.?|EXT\.?|内景|外景|内\/外|外\/内|内|外)\s*[:：·•\-—.\s]*/i, '')
+        .replace(/^(?:夜晚|白天|清晨|黄昏|傍晚|深夜|凌晨|正午|午后|夜里|夜间|日间|日|夜|晨|昏|DAY|NIGHT|MORNING|EVENING|DUSK|DAWN)\s*[:：·•\-—.\s]*/i, '')
+        .replace(/\s*[·•\-—\s]*(?:夜晚|白天|清晨|黄昏|傍晚|深夜|凌晨|正午|午后|日|夜|晨|昏|DAY|NIGHT|MORNING|EVENING|DUSK|DAWN)$/i, '')
+        .trim()
+      if (next === cur) break
+      cur = next
+    }
+    return cur
+  }
+
+  const normalizeKey = (candidate: string): string => {
+    const compact = candidate.replace(/[\s·•\-—:：/\\]+/g, '').toLowerCase()
+    if (!compact || /^[-—]+$/.test(compact) || NON_LOCATION_TOKEN_RE.test(compact)) return ''
+    return compact
+  }
+
+  const pipeParts = cleaned.split(/[｜|]/).map((p) => p.trim()).filter(Boolean)
+  for (const part of pipeParts) {
+    const candidate = stripModifiers(part)
+    const key = normalizeKey(candidate)
+    if (key) return key
+  }
+
+  // Fallback: split by '-' / '—' if whole string had a prefix like "Scene 1 - Kitchen - Day"
+  const dashParts = cleaned.split(/\s*[-—–]+\s*/).map((p) => p.trim()).filter(Boolean)
+  for (const part of dashParts) {
+    const candidate = stripModifiers(part)
+    const key = normalizeKey(candidate)
+    if (key) return key
+  }
+
+  return ''
+}
+
 // Only a clear change of location can replace an actual closing shot with the plan.
 export function separateBoardScenes(left: Stage4UpstreamUnit, right: Stage4UpstreamUnit): boolean {
   const location = (unit: Stage4UpstreamUnit) => {
     const rec = asRecord(unit.payload)
     if (Array.isArray(rec.cuts) && rec.cuts.length) return ''
     if (Array.isArray(rec.dialogueLines) && rec.dialogueLines.some(line => line?.span && line.span !== 'single')) return ''
-    const name = cleanText(rec.location || rec.sceneHeading).split(/[｜|]/)[0]
-      .replace(/^(?:场景|场次|scene|第)\s*[一二三四五六七八九十百\d]+场?\s*[:：.、-]?/i, '')
-      .replace(/\s+/g, '').toLowerCase()
-    return /^(?:同上|接上|延续|续上|未知|未明确|未指定|镜头|节拍|分镜|shot|beat|\d)|^[-—]+$/i.test(name) ? '' : name
+    // Priority 1: structured location field; Priority 2: sceneHeading
+    const structuredLoc = extractCanonicalLocationKey(cleanText(rec.location))
+    if (structuredLoc) return structuredLoc
+    return extractCanonicalLocationKey(cleanText(rec.sceneHeading))
   }
   const a = location(left), b = location(right)
   return Boolean(a && b && !a.includes(b) && !b.includes(a))
@@ -4972,7 +5066,11 @@ async function executeStage4StoryboardCore(params: {
   }
   if (session?.audit.planBoard) {
     const segments = globalScenes
-    if (!upstreamUnits.length || (!session.audit.resumedFrom && !session.audit.answers && session.audit.requests+segments.length+1>session.audit.limit)) throw Error(`请确认分场完整，并为全剧预规划与后续生成留足请求次数。`)
+    if (!upstreamUnits.length || (!session.audit.resumedFrom && !session.audit.answers && session.audit.requests+segments.length+1>session.audit.limit)) {
+      const minNeeded = session.audit.requests + segments.length + 1
+      const suggested = Math.min(48, Math.max(24, minNeeded))
+      throw Error(`当前识别为 ${segments.length} 个场次分段，全剧预规划（1 次）+ 逐段生成至少需要 ${minNeeded} 次请求（已用 ${session.audit.requests} 次，当前「阶段请求上限」为 ${session.audit.limit} 次）。请点击「执行设置」按钮，在弹窗中将「阶段请求上限」调高至至少 ${Math.min(48, minNeeded)}（建议 ${suggested}），或取消勾选「全剧预规划」后重试。`)
+    }
     const ranges=distributeTarget(segments.map(units=>({start:units[0].unitIndex,end:units[units.length-1].unitIndex,units:units.map(compactStage4UnitPayload),targetSec:units.reduce((n,u)=>n+u.durationSec,0)})),stageParams.boardTargetSec)
     const priority = resolveStageLlmModelPriority({stageModelOverride:params.stageModelOverride,userSelectedTextModelKey:params.modelConfig.textModelKey,
       platformDefaultLlmModelKey:resolvePlatformDefaultForExecutor(getPlatformServiceConfigResponse(),'llm',{userId:params.actorId,actorId:params.actorId,workspaceOwnerId:params.workspaceOwnerId}),skillLlmModelKey:params.skill.modelPreferences?.llmModelKey})

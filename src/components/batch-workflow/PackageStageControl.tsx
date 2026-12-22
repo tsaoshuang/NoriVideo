@@ -50,6 +50,44 @@ export function PackageStageControl({
   const [localLimit, setLimit] = useState(16)
   const [localSmart, setSmart] = useState(false)
   const {smart, stagedReview: staged, planBoard, limit} = control?.value ?? {smart:localSmart,stagedReview:localStaged,planBoard:localPlan,limit:localLimit}
+  const [limitInput, setLimitInput] = useState(() => String(limit))
+  useEffect(() => {
+    setLimitInput(String(limit))
+  }, [limit])
+  const applyLimitValue = (next: number) => {
+    const clamped = Math.max(1, Math.min(48, Math.round(next)))
+    setLimitInput(String(clamped))
+    if (control) {
+      control.change({ limit: clamped })
+    } else {
+      setLimit(clamped)
+    }
+    return clamped
+  }
+  const handleLimitInputChange = (rawValue: string) => {
+    const digitsOnly = rawValue.replace(/[^\d]/g, '')
+    setLimitInput(digitsOnly)
+    if (!digitsOnly) return
+    const parsed = Number.parseInt(digitsOnly, 10)
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 48) {
+      if (control) control.change({ limit: parsed })
+      else setLimit(parsed)
+    }
+  }
+  const commitLimitInput = (): number => {
+    const trimmed = limitInput.trim()
+    if (!trimmed) {
+      return applyLimitValue(limit >= 1 && limit <= 48 ? limit : 16)
+    }
+    const parsed = Number.parseInt(trimmed, 10)
+    if (!Number.isFinite(parsed)) {
+      return applyLimitValue(limit >= 1 && limit <= 48 ? limit : 16)
+    }
+    return applyLimitValue(parsed)
+  }
+  const parsedLimitInput = limitInput.trim() ? Number.parseInt(limitInput.trim(), 10) : NaN
+  const effectiveLimitValid = Number.isInteger(parsedLimitInput) && parsedLimitInput >= 1 && parsedLimitInput <= 48
+  const effectiveLimit = effectiveLimitValid ? parsedLimitInput : limit
   const parallelScenes = planBoard && control?.value.parallelScenes === true
   const planDescription = parallelScenes ? '转场按全剧规划衔接，最多并行 3 组，组内依次传入上一段实际末镜。' : '分批时逐段传入上一段实际末镜，耗时更长。'
   const [paths, setPaths] = useState<string[]>(required)
@@ -185,10 +223,23 @@ export function PackageStageControl({
   }
   return (
     <>
-      <button type="button" className={`wf-ctrl-chip is-package-report${question || failure || report?.issues.length ? ' needs-review' : ''}`}
-        aria-haspopup="dialog" aria-expanded={open} title="查看核对提示、选择参考资料或运行安装包" onClick={() => setOpen(true)}>
+      <button
+        type="button"
+        className={`wf-ctrl-chip is-package-report${question || failure || report?.issues.length ? ' needs-review' : ''}`}
+        data-testid="wf-package-stage-trigger"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title="查看核对提示、调整阶段请求上限、选择参考资料或运行安装包"
+        onClick={() => setOpen(true)}
+      >
         <AppIcon name={question || failure || report?.issues.length ? 'alert' : 'folder'} className="h-3.5 w-3.5" />
-        {control && '执行设置 · '}{repair ? '免费修复分镜' : question ? '回答问题' : failure ? '上次执行失败' : report?.issues.length && skill.stage !== 'storyboard' ? `${report.issues.length} 项待核对` : report ? '执行记录' : '资料与执行'}
+        <span>
+          {control && '执行设置 · '}
+          {repair ? '免费修复分镜' : question ? '回答问题' : failure ? '上次执行失败' : report?.issues.length && skill.stage !== 'storyboard' ? `${report.issues.length} 项待核对` : report ? '执行记录' : '资料与执行'}
+        </span>
+        <span className="ml-1 rounded bg-black/10 px-1.5 py-0.5 text-[11px] font-medium">
+          上限 {limit} 次
+        </span>
       </button>
       {open && (
         <ViewportDialogLayer>
@@ -421,17 +472,59 @@ export function PackageStageControl({
                     onChange={(e) => setInstruction(e.target.value)}
                   />
                 </label>
-                <label>
-                  阶段请求上限　
-                  <input
-                    type="number"
-                    className="w-20 rounded border bg-transparent p-1"
-                    min={1}
-                    max={48}
-                    value={limit}
-                    onChange={(e) => control ? control.change({limit:Number(e.target.value)}) : setLimit(Number(e.target.value))}
-                  />
-                </label>
+                <div className="wf-engine-summary space-y-2 rounded border border-[var(--fos-accent-soft,rgba(99,102,241,0.35))] p-3" data-testid="wf-package-limit-section">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="font-medium" htmlFor={`wf-package-limit-input-${skill.stage}`}>
+                      阶段请求上限（1–48 次）
+                    </label>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[16, 24, 32, 48].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          data-testid={`wf-package-limit-preset-${preset}`}
+                          className={`wf-btn wf-btn-xs ${effectiveLimit === preset ? 'wf-btn-stage font-semibold' : 'wf-btn-subtle'}`}
+                          disabled={busy || active}
+                          onClick={() => applyLimitValue(preset)}
+                        >
+                          {preset} 次
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      id={`wf-package-limit-input-${skill.stage}`}
+                      data-testid="wf-package-limit-input"
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="阶段请求上限"
+                      className="w-24 rounded border bg-transparent px-2 py-1 text-sm"
+                      value={limitInput}
+                      disabled={busy || active}
+                      onChange={(e) => handleLimitInputChange(e.target.value)}
+                      onBlur={() => commitLimitInput()}
+                    />
+                    <span className="text-xs opacity-80">
+                      短剧/单场默认 16 次；长视频、多场全剧预规划或分阶段审核建议调至 24–48 次。
+                    </span>
+                  </div>
+                  {!effectiveLimitValid && (
+                    <p role="alert" className="text-xs text-[var(--fos-danger-text,#f59e0b)]">
+                      请输入 1–48 之间的整数请求上限。
+                    </p>
+                  )}
+                  {effectiveLimitValid && stagedReview && effectiveLimit < 6 && (
+                    <p role="alert" className="text-xs text-[var(--fos-danger-text,#f59e0b)]">
+                      开启分阶段审核时，阶段请求上限至少需要 6 次。
+                    </p>
+                  )}
+                  {effectiveLimitValid && !question && steps.length + Number(planBoard) >= effectiveLimit && (
+                    <p role="alert" className="text-xs text-[var(--fos-danger-text,#f59e0b)]">
+                      当前预规划/准备步骤已占 {steps.length + Number(planBoard)} 次，请将上限调高于 {steps.length + Number(planBoard)} 次。
+                    </p>
+                  )}
+                </div>
                 <p>
                   {manual
                     ? '只对本次运行生效。沿用本阶段模型和计费，结果进入原审核页。S3 仅提取资产，确认后手动出图。'
@@ -443,12 +536,10 @@ export function PackageStageControl({
                     !manual ||
                     active ||
                     busy ||
-                    (Boolean(question) && (!instruction.trim() || limit <= (report?.requests ?? 0))) ||
-                    (!question && (preloadSize > 200000 || steps.length + Number(planBoard) >= limit)) ||
-                    (stagedReview && limit < 6) ||
-                    !Number.isInteger(limit) ||
-                    limit < 1 ||
-                    limit > 48
+                    !effectiveLimitValid ||
+                    (Boolean(question) && (!instruction.trim() || effectiveLimit <= (report?.requests ?? 0))) ||
+                    (!question && (preloadSize > 200000 || steps.length + Number(planBoard) >= effectiveLimit)) ||
+                    (stagedReview && effectiveLimit < 6)
                   }
                   className="wf-btn wf-btn-primary"
                   onClick={submit}

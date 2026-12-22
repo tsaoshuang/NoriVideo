@@ -76,8 +76,8 @@ export function ExecutionBar({
       {supportsRefinement(skill) && !requiresPacingReview(skill) && <label><input type="checkbox" className="wf-agent-check" checked={!!value.autoRefine}
         disabled={locked} onChange={e => change({autoRefine:e.target.checked})}/>生成后精细化<small>前 12 镜 · 额外按量计费 · 仅候选</small></label>}
       {requiresPacingReview(skill) && <small>先确认片段编排，再在分镜中选择精细化。</small>}
-      <small>
-        {value.autoRefine ? '首轮' : ''}上限 {value.limit} 次 · {locked ? '正在执行' : '下次生成生效'}
+      <small className="inline-flex items-center gap-1 rounded border border-[var(--fos-border-soft,rgba(255,255,255,0.14))] px-2 py-0.5 font-medium" data-testid="wf-execution-limit-badge">
+        {value.autoRefine ? '首轮' : ''}请求上限 <strong>{value.limit}</strong>/48 次 · {locked ? '正在执行' : '长剧建议 24–48 次（点上方「执行设置」调整）'}
       </small>
       {report && report.skillId === skill.id && report.version === skill.version && (
         <small>

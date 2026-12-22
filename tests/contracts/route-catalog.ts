@@ -108,6 +108,7 @@ const ROUTE_FILES = [
   'src/app/api/auth/[...nextauth]/route.ts',
   'src/app/api/auth/change-password/route.ts',
   'src/app/api/auth/register/route.ts',
+  'src/app/api/batch-workflow/extract-script-text/route.ts',
   'src/app/api/batch-workflow/runs/[runId]/items/[itemId]/pacing/route.ts',
   'src/app/api/billing/redeem-code/route.ts',
   'src/app/api/collaboration/assignments/[assignmentId]/route.ts',

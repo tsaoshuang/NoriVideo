@@ -797,6 +797,7 @@ export interface OriginalScriptBeat {
   startSec?: number | null
   endSec?: number | null
   timecode?: string
+  location?: string
   sceneHeading: string
   visualAction: string
   /** 兼容汇总字段：由 dialogueLines 中对白/画外音/群杂行自动同步聚合 */
@@ -2720,7 +2721,7 @@ export function parseSegmentedRewrittenScript(
   return parsedScenes.length > 0 ? parsedScenes : [...existingScenes]
 }
 
-function formatPastedScriptTimecode(sec: number): string {
+export function formatPastedScriptTimecode(sec: number): string {
   const safe = Math.max(0, Math.round(sec * 1000)) / 1000
   const hours = Math.floor(safe / 3600)
   const mins = Math.floor((safe % 3600) / 60)
@@ -2733,7 +2734,7 @@ function formatPastedScriptTimecode(sec: number): string {
 
 const pastedTimeRange = /(?<![\d:])(\d{1,5}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*(?:-->|[-–—~至])\s*(\d{1,5}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)(?![\d:]|[.,]\d)/
 
-function parseExplicitTimecodeRange(text: string): { startSec: number; endSec: number } | null {
+export function parseExplicitTimecodeRange(text: string): { startSec: number; endSec: number } | null {
   const match = text.match(pastedTimeRange)
   if (!match) return null
   const tokens = match.slice(1).map(t => t.replace(',', '.'))
@@ -2764,6 +2765,29 @@ function estimatePastedBeatDurationSec(
   return 4
 }
 
+function stripScenePrefixAndTime(text: string): string {
+  return text
+    .replace(/^[【[]\s*/, '')
+    .replace(/\s*[】\]]$/, '')
+    .replace(/^(?:第\s*[0-9一二三四五六七八九十百千零两]+\s*[场幕镜集段拍]|场景\s*[0-9一二三四五六七八九十百千零两]+|场次\s*[0-9一二三四五六七八九十百千零两]+|场\s*[0-9一二三四五六七八九十百千零两]+|幕\s*[0-9一二三四五六七八九十百千零两]+|镜\s*[0-9一二三四五六七八九十百千零两]+|Scene\s*\d+|Act\s*\d+|Part\s*\d+|Chapter\s*\d+|Shot\s*\d+|S\d+)\s*[:：·•\-—.\s]*/i, '')
+    .replace(/^\d{1,2}:\d{2}(?::\d{2})?\s*[-–—~至]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[·•\-—\s]*/, '')
+    .trim()
+}
+
+function stripTimeOfDayAndIntExt(text: string): string {
+  let out = text.trim()
+  for (let i = 0; i < 3; i += 1) {
+    const next = out
+      .replace(/^(?:INT\.?\s*\/\s*EXT\.?|EXT\.?\s*\/\s*INT\.?|INT\.?|EXT\.?|内景|外景|内\/外|外\/内|内|外)\s*[:：·•\-—.\s]*/i, '')
+      .replace(/^(?:夜晚|白天|清晨|黄昏|傍晚|深夜|凌晨|正午|午后|夜里|夜间|日间|日|夜|晨|昏|DAY|NIGHT|MORNING|EVENING|DUSK|DAWN)\s*[:：·•\-—.\s]*/i, '')
+      .replace(/\s*[·•\-—\s]*(?:夜晚|白天|清晨|黄昏|傍晚|深夜|凌晨|正午|午后|日|夜|晨|昏|DAY|NIGHT|MORNING|EVENING|DUSK|DAWN)$/i, '')
+      .trim()
+    if (next === out) break
+    out = next
+  }
+  return out
+}
+
 function parseSceneHeadingMeta(rawHeading: string): {
   sceneHeading: string
   locationName: string | null
@@ -2772,20 +2796,28 @@ function parseSceneHeadingMeta(rawHeading: string): {
   const cleanedHeading = rawHeading.replace(/^#+\s*/, '').trim()
   const pipeParts = cleanedHeading.split(/[｜|]/).map((p) => p.trim()).filter(Boolean)
   const leftPart = pipeParts[0] || cleanedHeading
-  const castPart = pipeParts.length > 1 ? pipeParts.slice(1).join('、') : ''
+  let castPart = pipeParts.length > 1 ? pipeParts.slice(1).join('、') : ''
 
-  // Extract location name from patterns like "场景1：海上（小木船与游轮）" or "【场1 · 写字楼茶水间】"
-  let locationCandidate = leftPart
-    .replace(/^[【[]\s*/, '')
-    .replace(/\s*[】\]]$/, '')
-    .replace(/^(?:第\s*\d+\s*[场幕镜集]|场景\s*\d+|场次\s*\d+|场\s*\d+|幕\s*\d+|镜\s*\d+|Scene\s*\d+|Shot\s*\d+|S\d+)\s*[:：·•\-—\s]*/i, '')
-    .trim()
-  // Strip optional leading timecode inside heading
-  locationCandidate = locationCandidate
-    .replace(/^\d{1,2}:\d{2}(?::\d{2})?\s*[-–—~至]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[·•\-—\s]*/, '')
-    .trim()
+  // Extract location name from patterns like "场景1：海上（小木船与游轮）" or "第一场｜没有到账的工资（00:00—00:18）夜晚·出租屋"
+  let locationCandidate = stripScenePrefixAndTime(leftPart)
+  if (!locationCandidate && pipeParts.length > 1) {
+    const rightSegment = pipeParts[1]
+    const afterParenTime = rightSegment.replace(/^.*?[（(]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[-–—~至]\s*\d{1,2}:\d{2}(?::\d{2})?\s*[）)]\s*/, '').trim()
+    const candidateFromRight = stripTimeOfDayAndIntExt(
+      afterParenTime && afterParenTime !== rightSegment ? afterParenTime : stripScenePrefixAndTime(rightSegment),
+    )
+    if (candidateFromRight) {
+      locationCandidate = candidateFromRight
+      castPart = pipeParts.length > 2 ? pipeParts.slice(2).join('、') : ''
+    }
+  } else {
+    const stripped = stripTimeOfDayAndIntExt(locationCandidate)
+    if (stripped) locationCandidate = stripped
+  }
+
+  const isPseudo = /^(?:段落|片段|部分|小节|镜头|节拍|分镜|场次|场景|幕|场|镜|part|section|act|chapter|scene|shot|beat)\s*[0-9一二三四五六七八九十百千零两]*$/i.test(locationCandidate)
   const locationName =
-    locationCandidate.length >= 2 && locationCandidate.length <= 40 && !/^段落\s*\d+$/.test(locationCandidate)
+    locationCandidate.length >= 2 && locationCandidate.length <= 40 && !isPseudo
       ? locationCandidate
       : null
 
@@ -3025,6 +3057,7 @@ export function buildOriginalScriptFromPastedText(params: {
 
   const appendSubBeat = (sub: {
     sceneHeading: string
+    locationName?: string | null
     actionLines: string[]
     structuredLines: ScriptDialogueLine[]
     explicitRange: { startSec: number; endSec: number } | null
@@ -3043,6 +3076,7 @@ export function buildOriginalScriptFromPastedText(params: {
             timecode: `${formatPastedScriptTimecode(sub.explicitRange.startSec)} - ${formatPastedScriptTimecode(sub.explicitRange.endSec)}`,
           }
         : {}),
+      ...(sub.locationName ? { location: sub.locationName } : {}),
       sceneHeading: sub.sceneHeading,
       visualAction,
       dialogue: '',
@@ -3055,6 +3089,9 @@ export function buildOriginalScriptFromPastedText(params: {
     )
   }
 
+  let currentSceneHeading: string | null = null
+  let currentLocationName: string | null = null
+
   for (let blockIdx = 0; blockIdx < effectiveBlocks.length && beats.length < 2000; blockIdx += 1) {
     const block = effectiveBlocks[blockIdx]
     if (dividerOnlyPattern.test(block)) continue
@@ -3063,9 +3100,19 @@ export function buildOriginalScriptFromPastedText(params: {
 
     const firstLine = lines[0] || ''
     const looksLikeHeading = headingPattern.test(firstLine) && !actionMarkerPattern.test(firstLine)
-    const headingMeta = looksLikeHeading
+    const headingMeta: { sceneHeading: string; locationName: string | null; castNames: string[] } = looksLikeHeading
       ? parseSceneHeadingMeta(firstLine)
-      : { sceneHeading: `段落 ${blockIdx + 1}`, locationName: null, castNames: [] }
+      : {
+          sceneHeading: currentSceneHeading || '场景 1',
+          locationName: currentLocationName,
+          castNames: [],
+        }
+    if (looksLikeHeading) {
+      currentSceneHeading = headingMeta.sceneHeading
+      if (headingMeta.locationName) {
+        currentLocationName = headingMeta.locationName
+      }
+    }
     const directions: Record<string,string> = {}
     const bodyLines: string[] = []
     for (const line of looksLikeHeading ? lines.slice(1) : lines) {
@@ -3105,6 +3152,7 @@ export function buildOriginalScriptFromPastedText(params: {
         if (curActionLines.length === 0 && curDialogueLines.length === 0) return
         appendSubBeat({
           sceneHeading: headingMeta.sceneHeading,
+          locationName: headingMeta.locationName,
           actionLines: curActionLines,
           structuredLines: curDialogueLines,
           explicitRange: curTimeRange,
@@ -3176,6 +3224,7 @@ export function buildOriginalScriptFromPastedText(params: {
 
       appendSubBeat({
         sceneHeading: headingMeta.sceneHeading,
+        locationName: headingMeta.locationName,
         actionLines,
         structuredLines,
         explicitRange,
@@ -3202,7 +3251,7 @@ export function buildOriginalScriptFromPastedText(params: {
   if (beats.length === 0) {
     beats.push({
       beatIndex: 1,
-      sceneHeading: '段落 1',
+      sceneHeading: '场景 1',
       visualAction: fullScriptText,
       dialogue: '',
       hookNote: '跳过视频解析，直接导入原剧本开场段落',

@@ -10,6 +10,7 @@ import {
   type VideoMultipartUploadProgress,
 } from '@/lib/frameos/multipart-upload-client'
 import { SOURCE_COPY } from './stage-copy'
+import { readScriptFileInBrowser, SCRIPT_FILE_ACCEPT } from '@/lib/batch-workflow/read-script-file-client'
 
 export type WorkflowSourceMode = 'video' | 'script'
 
@@ -86,6 +87,7 @@ export function WorkflowSourceInput({
 }: WorkflowSourceInputProps) {
   const [dragOver, setDragOver] = useState(false)
   const [scriptFileError, setScriptFileError] = useState<string | null>(null)
+  const [extractingScriptFile, setExtractingScriptFile] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const scriptFileInputRef = useRef<HTMLInputElement>(null)
   const state = resolveWorkflowSourceState({ mode, video, uploading, error, dragOver })
@@ -96,26 +98,19 @@ export function WorkflowSourceInput({
   }
 
   const openScriptFilePicker = () => {
-    if (!disabled) scriptFileInputRef.current?.click()
+    if (!disabled && !extractingScriptFile) scriptFileInputRef.current?.click()
   }
 
   const handleImportScriptFile = async (file: File) => {
-    const ext = file.name.split('.').pop()?.toLowerCase() || ''
-    const isTextLike = ext === 'txt' || ext === 'md' || ext === 'srt' || ext === 'text' || file.type.startsWith('text/')
-    if (!isTextLike || file.size > 2 * 1024 * 1024) {
-      setScriptFileError(SOURCE_COPY.scriptImportError)
-      return
-    }
+    setExtractingScriptFile(true)
     try {
-      const content = (await file.text()).trim()
-      if (!content) {
-        setScriptFileError('所选剧本文件内容为空')
-        return
-      }
+      const content = await readScriptFileInBrowser(file)
       setScriptFileError(null)
       onScriptChange(content)
-    } catch {
-      setScriptFileError('读取剧本文件失败，请直接粘贴文本或重试')
+    } catch (err) {
+      setScriptFileError(err instanceof Error ? err.message : SOURCE_COPY.scriptImportError)
+    } finally {
+      setExtractingScriptFile(false)
     }
   }
 
@@ -151,7 +146,7 @@ export function WorkflowSourceInput({
       <input
         ref={scriptFileInputRef}
         type="file"
-        accept=".txt,.md,.srt,.text,text/plain"
+        accept={SCRIPT_FILE_ACCEPT}
         hidden
         data-testid="wf-source-script-file"
         onChange={(event) => {
@@ -190,10 +185,10 @@ export function WorkflowSourceInput({
                 type="button"
                 className="wf-source-link"
                 data-testid="wf-source-script-upload"
-                disabled={disabled}
+                disabled={disabled || extractingScriptFile}
                 onClick={openScriptFilePicker}
               >
-                {SOURCE_COPY.scriptImportFile}
+                {extractingScriptFile ? '正在读取剧本文件…' : SOURCE_COPY.scriptImportFile}
               </button>
               <span aria-hidden="true">·</span>
               <button

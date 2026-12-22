@@ -374,13 +374,17 @@ export async function runPackageRequest(
       const saved = session.cache.get(inputHash)
       if (saved) session.cache.delete(inputHash)
       if (requestStopped) {
-        throw new PackageQuotaExceededError('安装包已暂停或达到阶段调用上限，未切换到其他 Skill。')
+        throw new PackageQuotaExceededError(
+          `已达到阶段请求上限（已用 ${audit.requests}/${audit.limit} 次），未切换到其他 Skill。请点击「执行设置」按钮，在弹窗中调高「阶段请求上限」（最多 48 次）后从失败处继续或重新生成。`,
+        )
       }
       if (!saved) {
         if (audit.parallelScenes && session.stopped) throw new PackageQuotaExceededError('并行分镜已停止，未继续请求。')
         if (audit.requests >= audit.limit) {
           session.stopped = true
-          throw new PackageQuotaExceededError('安装包已暂停或达到阶段调用上限，未切换到其他 Skill。')
+          throw new PackageQuotaExceededError(
+            `已达到阶段请求上限（已用 ${audit.requests}/${audit.limit} 次），未切换到其他 Skill。请点击「执行设置」按钮，在弹窗中调高「阶段请求上限」（最多 48 次）后从失败处继续或重新生成。`,
+          )
         }
         audit.requests++
         if (session.onRequest) await session.onRequest(action,audit.requests,audit.limit)

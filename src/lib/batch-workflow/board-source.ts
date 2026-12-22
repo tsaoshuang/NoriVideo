@@ -15,6 +15,12 @@ export function boardSource(item: BatchItemDTO) {
   const text = src.editedScriptText?.trim() || src.fullScriptText || item.inputPayload?.pastedScript
   if (!text) return src
   const parsed = buildOriginalScriptFromPastedText({ pastedScript: text, title: src.title })
+  // If S1 already produced LLM-standardized beats with structured locations and the user didn't edit
+  // the raw script text (nor is it a grouped-cut script), keep the rich S1 artifact intact.
+  const hasStandardizedLocations = src.beats.length > 0 && src.beats.some((b) => Boolean(b.location?.trim()))
+  if (hasStandardizedLocations && !src.editedScriptText && !parsed.beats.some((b) => b.cuts) && !parsed.groupIssue) {
+    return src
+  }
   // A declared whole-film duration is an upper bound, never a target for a partial excerpt.
   const declared = Number(
     text.match(

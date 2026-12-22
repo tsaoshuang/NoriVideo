@@ -1,6 +1,4 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { inflateSync } from 'node:zlib'
-import mammoth from 'mammoth'
 import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/prisma'
 import { requireUserAuth, isErrorResponse } from '@/lib/api-auth'
@@ -313,101 +311,7 @@ function readStringField(source: Record<string, unknown>, field: string): string
   return trimmed || null
 }
 
-function decodePdfLiteral(value: string): string {
-  return value
-    .replace(/\\([nrtbf()\\])/g, (_, ch: string) => {
-      if (ch === 'n') return '\n'
-      if (ch === 'r') return '\r'
-      if (ch === 't') return '\t'
-      if (ch === 'b') return '\b'
-      if (ch === 'f') return '\f'
-      return ch
-    })
-    .replace(/\\([0-7]{1,3})/g, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)))
-}
-
-function extractPdfTextFromSource(source: string): string {
-  const chunks: string[] = []
-  for (const match of source.matchAll(/\((?:\\.|[^\\)])*\)\s*Tj/g)) {
-    chunks.push(decodePdfLiteral(match[0].replace(/\)\s*Tj$/, '').slice(1)))
-  }
-  for (const match of source.matchAll(/\[([\s\S]*?)\]\s*TJ/g)) {
-    const segment = match[1]
-    for (const part of segment.matchAll(/\((?:\\.|[^\\)])*\)/g)) {
-      chunks.push(decodePdfLiteral(part[0].slice(1, -1)))
-    }
-  }
-  return chunks.join('\n')
-}
-
-function extractPdfStreams(buffer: Buffer): string[] {
-  const source = buffer.toString('latin1')
-  const streams: string[] = [source]
-  const streamPattern = /(<<[\s\S]{0,2000}?>>)\s*stream\r?\n([\s\S]*?)\r?\nendstream/g
-  for (const match of source.matchAll(streamPattern)) {
-    const dictionary = match[1]
-    const raw = Buffer.from(match[2], 'latin1')
-    if (!dictionary.includes('/FlateDecode')) {
-      streams.push(raw.toString('latin1'))
-      continue
-    }
-    try {
-      streams.push(inflateSync(raw).toString('latin1'))
-    } catch {
-      // Ignore streams we cannot inflate; other streams may still contain text.
-    }
-  }
-  return streams
-}
-
-function normalizeExtractedText(text: string): string {
-  return text
-    .replace(/\u0000/g, '')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-}
-
-function extractPdfText(buffer: Buffer): string {
-  const text = normalizeExtractedText(extractPdfStreams(buffer).map(extractPdfTextFromSource).join('\n'))
-  if (!text) {
-    throw new ApiError('INVALID_PARAMS', {
-      code: 'SCRIPT_FILE_UNREADABLE',
-      field: 'scriptFile',
-      message: '无法从该 PDF 提取文本；请上传文本型 PDF，或先转换为 txt/docx。',
-    })
-  }
-  return text
-}
-
-async function extractScriptTextFromFile(file: File): Promise<string> {
-  if (file.size > CREATE_PROJECT_SCRIPT_MAX_BYTES) {
-    throw new ApiError('INVALID_PARAMS', {
-      code: 'SCRIPT_FILE_TOO_LARGE',
-      field: 'scriptFile',
-      limit: CREATE_PROJECT_SCRIPT_MAX_BYTES,
-      message: 'Script file is too large',
-    })
-  }
-  const name = file.name.toLowerCase()
-  const buffer = Buffer.from(await file.arrayBuffer())
-  let text = ''
-  if (name.endsWith('.txt') || file.type.startsWith('text/')) {
-    text = buffer.toString('utf8')
-  } else if (name.endsWith('.docx') || file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
-    const result = await mammoth.extractRawText({ buffer })
-    text = result.value
-  } else if (name.endsWith('.pdf') || file.type === 'application/pdf') {
-    text = extractPdfText(buffer)
-  } else {
-    throw new ApiError('INVALID_PARAMS', {
-      code: 'SCRIPT_FILE_TYPE_UNSUPPORTED',
-      field: 'scriptFile',
-      message: 'Only txt, docx and text-based pdf files are supported',
-    })
-  }
-  return normalizeOptionalText(text, INITIAL_IMPORT_TEXT_MAX_LENGTH, 'initialNovelText') || ''
-}
+import { extractScriptTextFromFile } from '@/lib/script-file-extract'
 
 function readInitialImportDraftBody(body: unknown) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -440,7 +344,10 @@ async function readCreateProjectBody(request: NextRequest): Promise<ParsedCreate
     }
     const scriptFile = form.get('scriptFile')
     if (scriptFile instanceof File && scriptFile.size > 0) {
-      rawBody.initialNovelText = await extractScriptTextFromFile(scriptFile)
+      rawBody.initialNovelText = await extractScriptTextFromFile(scriptFile, {
+        maxBytes: CREATE_PROJECT_SCRIPT_MAX_BYTES,
+        maxLength: INITIAL_IMPORT_TEXT_MAX_LENGTH,
+      })
       rawBody.initialEpisodeName = readStringField(rawBody, 'initialEpisodeName') || scriptFile.name.replace(/\.[^.]+$/, '')
     }
     const explicitDescription = readStringField(rawBody, 'description')

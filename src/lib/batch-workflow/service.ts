@@ -69,6 +69,7 @@ import {
   WORKFLOW_STAGE_TIMEOUT_MS,
 } from './quality'
 import { resolveBatchRunModelDisplayNames } from './model-display-names'
+import { tryFastMapExemptScript } from './s1-text-script'
 import {
   normalizeSkillPackage,
   normalizeSkillPackageFilesForCompare,
@@ -3379,27 +3380,42 @@ function buildInitialBatchItemRecord(params: {
   const stageOutputs: BatchItemStageOutputs = {}
   let currentStage: WorkflowStage = firstStage
 
-  // When skipping Stage 1 video analysis with a pasted script, immediately populate
-  // OriginalScriptArtifact so the item can jump straight to Stage 2 or Stage 3!
+  // Only exempt fast-path scripts (strict groupedScript with cuts & valid timecodes, or standard JSON import)
+  // skip S1 LLM standardization on creation; all other text scripts enter S1 pending and run through the S1 text pipeline.
   if (params.inputPayload.skipVideoAnalysis && params.inputPayload.pastedScript) {
     const nowIso = new Date().toISOString()
-    stageOutputs.script_analysis = buildOriginalScriptFromPastedText({
+    const fastMapped = tryFastMapExemptScript({
       title: params.title,
       pastedScript: params.inputPayload.pastedScript,
       durationTargetSec: params.inputPayload.durationTargetSec,
     })
-    stageStates.script_analysis = {
-      ...stageStates.script_analysis,
-      status: 'completed',
-      skillSlug: stageStates.script_analysis.skillSlug || 'pasted-script-import',
-      skillName: '粘贴剧本直入（跳过视频解析）',
-      startedAt: nowIso,
-      finishedAt: nowIso,
-      durationMs: 1,
-      stale: false,
-      staleReason: null,
-    }
-    if (params.inputPayload.skipScriptRewrite === true) {
+    if (fastMapped) {
+      stageOutputs.script_analysis = fastMapped
+      stageStates.script_analysis = {
+        ...stageStates.script_analysis,
+        status: 'completed',
+        skillSlug: stageStates.script_analysis.skillSlug || 'pasted-script-import',
+        skillName: '标准剧本快速导入（免模型解析）',
+        startedAt: nowIso,
+        finishedAt: nowIso,
+        durationMs: 1,
+        stale: false,
+        staleReason: null,
+      }
+      if (params.inputPayload.skipScriptRewrite === true) {
+        stageStates.script_rewrite = {
+          ...stageStates.script_rewrite,
+          status: 'skipped',
+          finishedAt: nowIso,
+          reviewNote: '直接导入剧本，跳过改编阶段',
+          stale: false,
+          staleReason: null,
+        }
+        currentStage = 'asset_extraction'
+      } else {
+        currentStage = 'script_rewrite'
+      }
+    } else if (params.inputPayload.skipScriptRewrite === true) {
       stageStates.script_rewrite = {
         ...stageStates.script_rewrite,
         status: 'skipped',
@@ -3408,9 +3424,6 @@ function buildInitialBatchItemRecord(params: {
         stale: false,
         staleReason: null,
       }
-      currentStage = 'asset_extraction'
-    } else {
-      currentStage = 'script_rewrite'
     }
   }
 

@@ -16,6 +16,7 @@ import {
 import { confirmAction } from '@/lib/ui/feedback'
 import { useRegenSignal } from './useRegenSignal'
 import { WorkflowSourceInput } from '../WorkflowSourceInput'
+import { readScriptFileInBrowser, SCRIPT_FILE_ACCEPT } from '@/lib/batch-workflow/read-script-file-client'
 import { readMaterialDurationSec } from '../source-seed'
 import { toPlayableVideoUrl, toVideoPosterUrl } from '@/lib/media/image-url'
 import { retryVideoProxy } from '@/lib/media/retry-video-proxy'
@@ -153,6 +154,8 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
   const uploadAbortRef = useRef<AbortController | null>(null)
   const [showVideoPicker, setShowVideoPicker] = useState(false)
   const [pastedScript, setPastedScript] = useState(item.inputPayload.pastedScript || '')
+  const [extractingScriptFile, setExtractingScriptFile] = useState(false)
+  const scriptFileInputRef = useRef<HTMLInputElement | null>(null)
   const [samplingPreset, setSamplingPreset] = useState<'standard' | 'detailed' | 'fast'>(
     stageParams?.samplingPreset || 'standard',
   )
@@ -411,6 +414,19 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
       onNotify(msg, 'error')
     }
   }, [detectSceneCuts, onNotify, onRunStage, samplingPreset, selectedVideoModel])
+
+  const handleImportScriptFile = useCallback(async (file: File) => {
+    setExtractingScriptFile(true)
+    try {
+      const content = await readScriptFileInBrowser(file)
+      setPastedScript(content)
+      onNotify(`已导入剧本文件「${file.name}」（${content.length} 字）`, 'success')
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '导入剧本文件失败', 'error')
+    } finally {
+      setExtractingScriptFile(false)
+    }
+  }, [onNotify])
 
   const handleImportPastedScript = useCallback(async (target: 'script_rewrite' | 'asset_extraction') => {
     const trimmed = pastedScript.trim()
@@ -998,8 +1014,20 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
         <div className="wf-divider" data-expert-only>跳过视频解析，直接粘贴剧本</div>
 
         <div className="wf-s1-paste-box" data-expert-only>
+          <input
+            ref={scriptFileInputRef}
+            type="file"
+            accept={SCRIPT_FILE_ACCEPT}
+            hidden
+            data-testid="wf-s1-script-file-input"
+            onChange={(e) => {
+              const file = e.currentTarget.files?.[0]
+              e.currentTarget.value = ''
+              if (file) void handleImportScriptFile(file)
+            }}
+          />
           <label className="wf-label" htmlFor="wf-s1-paste-textarea">
-            已有文字剧本 / 分场大纲 / 口播稿（将自动拆解为结构化节拍，无需视频）
+            已有文字剧本 / 分场大纲 / 口播稿（将经 S1 标准化拆解为结构化节拍，支持 .txt / .md / .srt / .docx / .pdf）
           </label>
           <textarea
             id="wf-s1-paste-textarea"
@@ -1014,6 +1042,15 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
               当前字数：{pastedScript.trim().length} 字
             </span>
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="wf-btn"
+                disabled={running || uploading || extractingScriptFile}
+                onClick={() => scriptFileInputRef.current?.click()}
+              >
+                <AppIcon name="fileText" className="h-3.5 w-3.5" />
+                {extractingScriptFile ? '正在读取文件…' : '上传剧本文件'}
+              </button>
               <button
                 type="button"
                 className="wf-btn"
@@ -1203,14 +1240,34 @@ export const Stage1ScriptAnalysisView = memo(function Stage1ScriptAnalysisView({
               </div>
               {showRepasteBox ? (
                 <div className="flex flex-col gap-2 pt-2 border-t border-[var(--fos-border-soft)]">
+                  <input
+                    ref={scriptFileInputRef}
+                    type="file"
+                    accept={SCRIPT_FILE_ACCEPT}
+                    hidden
+                    data-testid="wf-s1-repaste-file-input"
+                    onChange={(e) => {
+                      const file = e.currentTarget.files?.[0]
+                      e.currentTarget.value = ''
+                      if (file) void handleImportScriptFile(file)
+                    }}
+                  />
                   <textarea
                     className="wf-textarea"
                     rows={5}
                     value={pastedScript}
                     onChange={(e) => setPastedScript(e.target.value)}
-                    placeholder="粘贴新的完整剧本文本…"
+                    placeholder="粘贴新的完整剧本文本，或上传 .txt / .md / .srt / .docx / .pdf…"
                   />
                   <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      className="wf-btn wf-btn-ghost wf-btn-xs"
+                      disabled={running || extractingScriptFile}
+                      onClick={() => scriptFileInputRef.current?.click()}
+                    >
+                      {extractingScriptFile ? '读取中…' : '上传文件'}
+                    </button>
                     <button type="button" className="wf-btn wf-btn-ghost wf-btn-xs" onClick={() => setShowRepasteBox(false)}>
                       取消
                     </button>
