@@ -1722,3 +1722,346 @@ describe('S4 DeepSeek-Flash empty-content P0/P1 fixes', () => {
     expect(db.items[0].errorMessage).not.toContain('如 DeepSeek v4.1')
   })
 })
+
+describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
+  function setup1582StoryboardItem() {
+    const beats = [
+      ...[2, 2, 4, 4, 6, 4].map((durationSec, idx) => ({
+        beatIndex: idx + 1,
+        sceneHeading: '第一场｜客厅',
+        action: `动作 ${idx + 1}`,
+        dialogue: `台词 ${idx + 1}`,
+        durationSec,
+        explicitTiming: true,
+        startSec: 0,
+        endSec: durationSec,
+      })),
+      ...[6, 5, 5, 6].map((durationSec, idx) => ({
+        beatIndex: idx + 7,
+        sceneHeading: '第二场｜卧室',
+        action: `动作 ${idx + 7}`,
+        dialogue: `台词 ${idx + 7}`,
+        durationSec,
+        explicitTiming: true,
+        startSec: 0,
+        endSec: durationSec,
+      })),
+    ]
+    db.items = [
+      itemRow(0, {
+        currentStage: 'storyboard',
+        stageStates: {
+          script_analysis: { status: 'approved' },
+          script_rewrite: { status: 'failed' },
+          asset_extraction: { status: 'approved' },
+          storyboard: { status: 'pending' },
+        },
+        stageOutputs: {
+          script_analysis: {
+            title: '158.2',
+            fullScriptText: '测试剧本',
+            beats,
+          },
+          asset_extraction: { items: [] },
+        },
+      }),
+    ]
+  }
+
+  it('retries attempt=0 fragmentation/over-budget in contractVersion=2 instead of throwing PackageFormatError immediately', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const instructions = 'Storyboard contract v2'
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({
+        ...skill('storyboard'),
+        version: 2,
+        persistedPackage: true,
+        packageOrigin: 'stored',
+        skillPackage: { files: { 'SKILL.md': instructions }, instructions, frontmatter: {} },
+      })
+      setup1582StoryboardItem()
+      const args = {
+        workspaceOwnerId: 'ws-1',
+        actorId: 'ws-1',
+        batchRunId: 'run-1',
+        itemId: 'item-0',
+        stage: 'storyboard' as const,
+        skillIdOverride: 'skill-1',
+      }
+      let chunk1Calls = 0
+      const chunk1Prompts: string[] = []
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const userText = String(messages.at(-1)?.content || '')
+        if (userText.startsWith('{"ranges"')) {
+          const { ranges } = JSON.parse(userText)
+          return {
+            content: JSON.stringify({
+              plan: ranges.map(({ start, end, units }: { start: number; end: number; units?: Array<{ dialogue?: string }> }) => ({
+                start,
+                end,
+                opening: '开场',
+                closing: '收尾',
+                design: '连贯合并',
+                quote: units?.[0]?.dialogue || `台词 ${start}`,
+              })),
+            }),
+          }
+        }
+        const units = JSON.parse(userText.split('\n').find((l: string) => l.startsWith('[{')) || '[]')
+        const start = units[0]?.beatIndex ?? units[0]?.sceneIndex
+        if (start === 1) {
+          chunk1Calls += 1
+          chunk1Prompts.push(userText)
+          if (chunk1Calls === 1) {
+            // 7 shots > fragmentationRetryCap (6), total = 28s > 25s budget
+            const sevenShots = [4, 4, 4, 4, 4, 4, 4].map((durationSec, idx) => ({
+              shotId: `s${idx + 1}`,
+              shotIndex: idx + 1,
+              sceneIndex: Math.min(6, idx + 1),
+              durationSec,
+              videoPrompt: `片段 ${idx + 1}`,
+              referencedAssetIds: [],
+            }))
+            return { content: JSON.stringify({ shots: sevenShots }) }
+          }
+          const mergedShots = [
+            { shotId: 's1', shotIndex: 1, sceneIndex: 1, sceneEndIndex: 2, durationSec: 8, videoPrompt: '合并1-2', referencedAssetIds: [] },
+            { shotId: 's2', shotIndex: 2, sceneIndex: 3, sceneEndIndex: 4, durationSec: 7, videoPrompt: '合并3-4', referencedAssetIds: [] },
+            { shotId: 's3', shotIndex: 3, sceneIndex: 5, sceneEndIndex: 6, durationSec: 7, videoPrompt: '合并5-6', referencedAssetIds: [] },
+          ]
+          return { content: JSON.stringify({ shots: mergedShots }) }
+        }
+        return {
+          content: JSON.stringify({
+            shots: units.map(({ sceneIndex: n, durationSec }: { sceneIndex: number; durationSec: number }) => ({
+              shotId: `s${n}`,
+              shotIndex: n,
+              sceneIndex: n,
+              durationSec,
+              videoPrompt: `片段 ${n}`,
+              referencedAssetIds: [],
+            })),
+          }),
+        }
+      })
+
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '', planBoard: true, parallelScenes: true },
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const { id, payload } = db.tasks.at(-1)
+      const res = await runBatchItemStage({
+        ...args,
+        taskId: id,
+        executionKey: payload.executionKey,
+        stageParamsOverride: payload.stageParamsOverride,
+      })
+      expect(chunk1Calls).toBe(2)
+      expect(chunk1Prompts[1]).toContain('超过本段预算 25 秒')
+      expect(chunk1Prompts[1]).toContain('19–25 秒')
+      expect(res.outcome).toBe('waiting_review')
+      expect(res.item.stageOutputs.storyboard?.shots).toHaveLength(7)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('throws PackageFormatError when attempt=1 still returns 6 shots / 27s over 25s budget', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const instructions = 'Storyboard contract v2'
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({
+        ...skill('storyboard'),
+        version: 2,
+        persistedPackage: true,
+        packageOrigin: 'stored',
+        skillPackage: { files: { 'SKILL.md': instructions }, instructions, frontmatter: {} },
+      })
+      setup1582StoryboardItem()
+      const args = {
+        workspaceOwnerId: 'ws-1',
+        actorId: 'ws-1',
+        batchRunId: 'run-1',
+        itemId: 'item-0',
+        stage: 'storyboard' as const,
+        skillIdOverride: 'skill-1',
+      }
+      let chunk1Calls = 0
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const userText = String(messages.at(-1)?.content || '')
+        if (userText.startsWith('{"ranges"')) {
+          const { ranges } = JSON.parse(userText)
+          return {
+            content: JSON.stringify({
+              plan: ranges.map(({ start, end, units }: { start: number; end: number; units?: Array<{ dialogue?: string }> }) => ({
+                start,
+                end,
+                opening: '开场',
+                closing: '收尾',
+                design: '连贯合并',
+                quote: units?.[0]?.dialogue || `台词 ${start}`,
+              })),
+            }),
+          }
+        }
+        const units = JSON.parse(userText.split('\n').find((l: string) => l.startsWith('[{')) || '[]')
+        const start = units[0]?.beatIndex ?? units[0]?.sceneIndex
+        if (start === 1) {
+          chunk1Calls += 1
+          const sevenShots = [4, 4, 4, 4, 4, 4, 4].map((durationSec, idx) => ({
+            shotId: `s${idx + 1}`,
+            shotIndex: idx + 1,
+            sceneIndex: Math.min(6, idx + 1),
+            durationSec,
+            videoPrompt: `片段 ${idx + 1}`,
+            referencedAssetIds: [],
+          }))
+          return { content: JSON.stringify({ shots: sevenShots }) }
+        }
+        return {
+          content: JSON.stringify({
+            shots: units.map(({ sceneIndex: n, durationSec }: { sceneIndex: number; durationSec: number }) => ({
+              shotId: `s${n}`,
+              shotIndex: n,
+              sceneIndex: n,
+              durationSec,
+              videoPrompt: `片段 ${n}`,
+              referencedAssetIds: [],
+            })),
+          }),
+        }
+      })
+
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '', planBoard: true, parallelScenes: true },
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const { id, payload } = db.tasks.at(-1)
+      const res = await runBatchItemStage({
+        ...args,
+        taskId: id,
+        executionKey: payload.executionKey,
+        stageParamsOverride: payload.stageParamsOverride,
+      })
+      expect(chunk1Calls).toBe(2)
+      expect(res.outcome).toBe('failed')
+      expect(db.items[0].errorMessage).toContain('第 1 段共 7 镜、28 秒，超过本段预算 25 秒')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('auto-trims 1-2s excess when shot count is within fragmentationRetryCap and above minShotSec', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const instructions = 'Storyboard contract v2'
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({
+        ...skill('storyboard'),
+        version: 2,
+        persistedPackage: true,
+        packageOrigin: 'stored',
+        skillPackage: { files: { 'SKILL.md': instructions }, instructions, frontmatter: {} },
+      })
+      setup1582StoryboardItem()
+      const args = {
+        workspaceOwnerId: 'ws-1',
+        actorId: 'ws-1',
+        batchRunId: 'run-1',
+        itemId: 'item-0',
+        stage: 'storyboard' as const,
+        skillIdOverride: 'skill-1',
+      }
+      let chunk1Calls = 0
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const userText = String(messages.at(-1)?.content || '')
+        if (userText.startsWith('{"ranges"')) {
+          const { ranges } = JSON.parse(userText)
+          return {
+            content: JSON.stringify({
+              plan: ranges.map(({ start, end, units }: { start: number; end: number; units?: Array<{ dialogue?: string }> }) => ({
+                start,
+                end,
+                opening: '开场',
+                closing: '收尾',
+                design: '连贯合并',
+                quote: units?.[0]?.dialogue || `台词 ${start}`,
+              })),
+            }),
+          }
+        }
+        const units = JSON.parse(userText.split('\n').find((l: string) => l.startsWith('[{')) || '[]')
+        const start = units[0]?.beatIndex ?? units[0]?.sceneIndex
+        if (start === 1) {
+          chunk1Calls += 1
+          // 4 shots <= fragmentationRetryCap (5), total = 27s (2s over 25s budget)
+          const fourShots = [
+            { shotId: 's1', shotIndex: 1, sceneIndex: 1, sceneEndIndex: 2, durationSec: 8, videoPrompt: '合并1-2', referencedAssetIds: [] },
+            { shotId: 's2', shotIndex: 2, sceneIndex: 3, durationSec: 6, videoPrompt: '镜3', referencedAssetIds: [] },
+            { shotId: 's3', shotIndex: 3, sceneIndex: 4, durationSec: 6, videoPrompt: '镜4', referencedAssetIds: [] },
+            { shotId: 's4', shotIndex: 4, sceneIndex: 5, sceneEndIndex: 6, durationSec: 7, videoPrompt: '合并5-6', referencedAssetIds: [] },
+          ]
+          return { content: JSON.stringify({ shots: fourShots }) }
+        }
+        return {
+          content: JSON.stringify({
+            shots: units.map(({ sceneIndex: n, durationSec }: { sceneIndex: number; durationSec: number }) => ({
+              shotId: `s${n}`,
+              shotIndex: n,
+              sceneIndex: n,
+              durationSec,
+              videoPrompt: `片段 ${n}`,
+              referencedAssetIds: [],
+            })),
+          }),
+        }
+      })
+
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '', planBoard: true, parallelScenes: true },
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const { id, payload } = db.tasks.at(-1)
+      const res = await runBatchItemStage({
+        ...args,
+        taskId: id,
+        executionKey: payload.executionKey,
+        stageParamsOverride: payload.stageParamsOverride,
+      })
+      expect(chunk1Calls).toBe(1)
+      expect(res.outcome).toBe('waiting_review')
+      const firstChunkShots = res.item.stageOutputs.storyboard?.shots.slice(0, 4) ?? []
+      expect(firstChunkShots.reduce((sum, s) => sum + s.durationSec, 0)).toBe(25)
+      expect(firstChunkShots.every((s) => s.durationSec >= 4)).toBe(true)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('does not mutate shots when trimChunkShotsDurationToBudget cannot stay >= minShotSec', async () => {
+    const { trimChunkShotsDurationToBudget } = await import('@/lib/batch-workflow/executor')
+    const shots = [
+      { shotId: 's1', durationSec: 4 },
+      { shotId: 's2', durationSec: 4 },
+      { shotId: 's3', durationSec: 4 },
+      { shotId: 's4', durationSec: 4 },
+      { shotId: 's5', durationSec: 4 },
+    ]
+    const result = trimChunkShotsDurationToBudget({
+      shots,
+      maxTotalSec: 18,
+      minShotSec: 4,
+      allowedClips: [4, 5, 6, 7, 8],
+    })
+    expect(result).toEqual({ trimmed: false, total: 20 })
+    expect(shots.map((s) => s.durationSec)).toEqual([4, 4, 4, 4, 4])
+  })
+})

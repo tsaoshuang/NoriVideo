@@ -4364,6 +4364,50 @@ export function formatStage4DurationBudgetRange(targetSec: number): {
   return { targetSec: safeTarget, minTotalSec, maxTotalSec }
 }
 
+export function trimChunkShotsDurationToBudget(params: {
+  shots: Array<Record<string, unknown>>
+  maxTotalSec: number
+  minShotSec: number
+  allowedClips?: readonly number[]
+}): { trimmed: boolean; total: number } {
+  const { shots, maxTotalSec, minShotSec, allowedClips } = params
+  const durations = shots.map((shot) => Number(shot.durationSec))
+  const initialTotal = durations.reduce((sum, d) => sum + d, 0)
+  const excess = initialTotal - maxTotalSec
+  if (!Number.isFinite(initialTotal) || excess <= 0 || excess > 2) {
+    return { trimmed: false, total: initialTotal }
+  }
+
+  const allowedSet = allowedClips && allowedClips.length > 0 ? new Set(allowedClips) : null
+  const nextDurations = [...durations]
+  let remainingExcess = excess
+
+  while (remainingExcess > 0) {
+    let bestIdx = -1
+    let bestDuration = -1
+    for (let i = 0; i < nextDurations.length; i += 1) {
+      const d = nextDurations[i]
+      const candidate = d - 1
+      if (!Number.isFinite(d) || candidate < minShotSec) continue
+      if (allowedSet && !allowedSet.has(candidate)) continue
+      if (d > bestDuration) {
+        bestDuration = d
+        bestIdx = i
+      }
+    }
+    if (bestIdx === -1) {
+      return { trimmed: false, total: initialTotal }
+    }
+    nextDurations[bestIdx] -= 1
+    remainingExcess -= 1
+  }
+
+  for (let i = 0; i < shots.length; i += 1) {
+    shots[i] = { ...shots[i], durationSec: nextDurations[i] }
+  }
+  return { trimmed: true, total: maxTotalSec }
+}
+
 /**
  * Builds S4 upstream units from S2 scenes (or S1 beats when S2 is skipped) and proportionally
  * rescales unit durations when user-edited `estimatedDurationSec` diverges by >8% from unit sum.
@@ -4643,6 +4687,10 @@ async function executeStage4LongFormParallelCore(params: {
   const modelKey = storyboardLlmPriority.requestedModelKey
   const temperature = params.skill.modelPreferences?.temperature ?? Math.min(0.55, params.modelConfig.textCreativity ?? 0.4)
   const durationGuide = describeSceneDurationGuidance(params.maxShotDuration)
+  const allowedClips = params.videoCaps.durationRange.allowed.filter((d) => d > 0 && d <= params.maxShotDuration)
+  const minShotSec = allowedClips.length > 0
+    ? Math.min(...allowedClips)
+    : Math.max(1, Math.round(params.videoCaps.durationRange.min || 1))
   const unitNoun = params.upstreamSourceKind === 'scenes' ? '场次' : '节拍'
 
   const assetContextJson = JSON.stringify({
@@ -4802,11 +4850,32 @@ async function executeStage4LongFormParallelCore(params: {
           chunk.recommendedMaxShots + 4,
           Math.ceil(chunk.recommendedMaxShots * 1.6),
         )
-        if (progress?.contractVersion && params.stageParams.boardMode!=='strict' && chunk.targetSec>0) {
-          const total = remappedShots.reduce((sum,shot)=>sum+Number(shot.durationSec),0)
+        if (progress?.contractVersion && params.stageParams.boardMode !== 'strict' && chunk.targetSec > 0) {
           const budget = formatStage4DurationBudgetRange(chunk.targetSec)
-          if (total > budget.maxTotalSec && remappedShots.length > fragmentationRetryCap) {
-            throw new PackageFormatError(`第 ${chunk.chunkIndex+1} 段共 ${remappedShots.length} 镜、${total} 秒，超过本段预算 ${budget.maxTotalSec} 秒。已保留原文，请核对分段和时长。`)
+          let total = remappedShots.reduce((sum, shot) => sum + Number(shot.durationSec), 0)
+          if (total > budget.maxTotalSec && remappedShots.length <= fragmentationRetryCap && total - budget.maxTotalSec <= 2) {
+            const trimResult = trimChunkShotsDurationToBudget({
+              shots: remappedShots,
+              maxTotalSec: budget.maxTotalSec,
+              minShotSec,
+              allowedClips,
+            })
+            if (trimResult.trimmed) {
+              total = trimResult.total
+              progress.events.push(`第 ${chunk.chunkIndex + 1} 段微调镜头时长至 ${total} 秒（预算上限 ${budget.maxTotalSec} 秒）。`)
+            }
+          }
+          if (total > budget.maxTotalSec) {
+            const message = `第 ${chunk.chunkIndex + 1} 段共 ${remappedShots.length} 镜、${total} 秒，超过本段预算 ${budget.maxTotalSec} 秒。已保留原文，请核对分段和时长。`
+            if (attempt === 0) {
+              const mergeGuidance = remappedShots.length > fragmentationRetryCap
+                ? `请结合模型单镜时长（${minShotSec}–${params.maxShotDuration} 秒）把相邻短拍合并为 ${durationGuide.preferredRange} 连贯多切镜片段，严格控制在 ${chunk.recommendedMinShots}–${chunk.recommendedMaxShots} 镜内`
+                : `请在不低于模型单镜最小时长（${minShotSec} 秒）的前提下精简合并或压缩单镜时长，控制在 ${chunk.recommendedMinShots}–${chunk.recommendedMaxShots} 镜内`
+              throw new Error(
+                `${message}${mergeGuidance}，且本段总时长守恒在 ${budget.minTotalSec}–${budget.maxTotalSec} 秒（目标约 ${budget.targetSec} 秒，±15%）内。`,
+              )
+            }
+            throw new PackageFormatError(message)
           }
         }
         if ((!params.stageParams.clipStrategy || params.stageParams.clipStrategy === 'fill') && !progress?.contractVersion && params.stageParams.boardMode!=='strict' && attempt === 0 && remappedShots.length > fragmentationRetryCap) {
