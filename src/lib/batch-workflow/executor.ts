@@ -968,6 +968,7 @@ export async function callWorkflowLlmJson(params: {
         options: {
           temperature,
           reasoning: false,
+          ...(typeof params.maxTokens === 'number' && params.maxTokens > 0 ? { maxTokens: params.maxTokens } : {}),
           maxRetries: params.boardRequest ? 0 : 1,
           projectId: params.projectId,
           action: params.action,
@@ -1068,10 +1069,14 @@ export async function callWorkflowLlmJson(params: {
   }
 
   if (!content) {
+    const isDeepSeekModel = /deepseek/i.test(resolved.actualModelKey) || /deepseek/i.test(resolved.displayName)
     throw attachPartialCallUsage(new ApiError('EXTERNAL_ERROR', {
       message: hadReasoningOnly
-        ? `文本大模型（${resolved.displayName}）因思考过程过长导致正文为空，请重试或切换更轻量的文本模型（如 DeepSeek v4.1 / Gemini Flash）。`
+        ? isDeepSeekModel
+          ? `文本大模型（${resolved.displayName}）因思考过程过长导致正文为空，请重试或切换更轻量的非深度思考文本模型（如 Gemini Flash）。`
+          : `文本大模型（${resolved.displayName}）因思考过程过长导致正文为空，请重试或切换更轻量的文本模型（如 Gemini Flash）。`
         : `文本大模型（${resolved.displayName}）返回为空，请重试或切换模型/Skill。`,
+      ...(finishReason ? { finishReason } : {}),
     }))
   }
 
@@ -4001,9 +4006,11 @@ export function partitionUpstreamUnitsForParallelStoryboard(params: {
 
   // Step 2: Determine balanced chunk count (cap at 8 for <900s dramas -> 1 single parallel wave!).
   const grouped=params.preserveInputGroups !== false && units.every(u=>'cuts' in u.payload && u.payload.cuts?.length)
+  const durationChunkCount = Math.ceil(totalDurationSec / 110)
+  const unitCapChunkCount = Math.ceil(units.length / 8)
   const targetChunkCount = grouped ? units.length : Math.min(
     14,
-    Math.max(2, Math.min(units.length, Math.ceil(totalDurationSec / 110))),
+    Math.max(2, Math.min(units.length, Math.max(durationChunkCount, unitCapChunkCount))),
   )
   const idealChunkDur = Math.max(45, totalDurationSec / targetChunkCount)
 
@@ -4700,7 +4707,11 @@ async function executeStage4LongFormParallelCore(params: {
         if (err instanceof StrictBoardError) throw new ApiError('QC_FAILED',{message:`第 ${chunk.chunkIndex+1} 段未通过。${err.message}`})
         if (progress) progress.events.push(`第 ${chunk.chunkIndex+1} 段 · 第 ${attempt+1} 次未通过 · ${msg.slice(0,300)}`)
         const isTruncationOrCoverage =
-          msg.includes('截断') || msg.includes('未覆盖') || msg.includes('覆盖率过低')
+          msg.includes('截断')
+          || msg.includes('未覆盖')
+          || msg.includes('覆盖率过低')
+          || msg.includes('思考过程过长导致正文为空')
+          || (err instanceof ApiError && err.details?.finishReason === 'length')
         if (depth === 0 && isTruncationOrCoverage && chunk.units.length >= 4) {
           const [leftChunk, rightChunk] = distributeTarget(splitStoryboardChunkInHalf(chunk), params.stageParams.boardTargetSec ? chunk.targetSec : undefined)
           const leftLast = leftChunk.units[leftChunk.units.length - 1]
@@ -10088,8 +10099,20 @@ export async function reviewBatchItemStage(params: {
       }),
     }
     const artifact = normalizedEditedOutput as unknown as StoryboardArtifact
-    assertNormalizedWorkflowArtifact('storyboard', artifact, s3Items.map((asset) => asset.id))
+    assertNormalizedWorkflowArtifact(
+      'storyboard',
+      artifact,
+      s3Items.map((asset) => asset.id),
+      { allowEmptyShots: params.action === 'save_draft' },
+    )
     normalizedEditedOutput = { ...normalizedEditedOutput, totalDurationSec: artifact.shots.reduce((sum, shot) => sum + shot.durationSec, 0) }
+  }
+
+  if (params.stage === 'storyboard' && params.action === 'approve') {
+    const effectiveStoryboard = (normalizedEditedOutput || item.stageOutputs.storyboard) as StoryboardArtifact | null | undefined
+    if (!effectiveStoryboard || !Array.isArray(effectiveStoryboard.shots) || effectiveStoryboard.shots.length === 0) {
+      throw new Error('S4 分镜为空，请先生成或添加至少 1 个分镜再进入下一步。')
+    }
   }
 
   // ADM-015: Never trust client-supplied video_gen storageKey/videoUrl/taskId/exports.

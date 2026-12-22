@@ -19,7 +19,11 @@ function buildReasoningControlFields(input: OpenAICompatChatRequest): Record<str
     extra.max_tokens = Math.round(input.maxTokens)
   }
   if (input.reasoning === false) {
-    if (ENABLE_THINKING_DISABLE_MODEL_RE.test(input.modelId)) {
+    if (/deepseek/i.test(input.modelId)) {
+      extra.enable_thinking = false
+      extra.thinking = { type: 'disabled' }
+      extra.reasoning_effort = 'none'
+    } else if (ENABLE_THINKING_DISABLE_MODEL_RE.test(input.modelId)) {
       extra.enable_thinking = false
     } else if (GPT6_MODEL_RE.test(input.modelId)) {
       extra.reasoning_effort = 'none'
@@ -69,10 +73,10 @@ function isUnsupportedReasoningParamError(error: unknown): boolean {
   if (!isParamRejectionStatus(error)) return false
   if (isUnsupportedMaxTokensError(error)) return false
   const message = extractErrorMessage(error)
-  if (/\b(?:max_tokens|max_completion_tokens)\b/i.test(message) && !/enable_thinking|reasoning_effort/i.test(message)) {
+  if (/\b(?:max_tokens|max_completion_tokens)\b/i.test(message) && !/enable_thinking|reasoning_effort|\bthinking\b/i.test(message)) {
     return false
   }
-  return /enable_thinking|reasoning_effort|extra_body|unknown parameter|unrecognized|unsupported/i.test(message)
+  return /enable_thinking|reasoning_effort|\bthinking\b|extra_body|unknown parameter|unrecognized|unsupported/i.test(message)
 }
 
 function isUnsupportedToolsParamError(error: unknown): boolean {
@@ -83,7 +87,7 @@ function isUnsupportedToolsParamError(error: unknown): boolean {
 }
 
 function hasReasoningControlParams(extra: Record<string, unknown>): boolean {
-  return 'enable_thinking' in extra || 'reasoning_effort' in extra
+  return 'enable_thinking' in extra || 'thinking' in extra || 'reasoning_effort' in extra
 }
 
 type OpenAICompatBasePayload = {
@@ -157,11 +161,24 @@ async function createChatCompletionWithParamFallback(
         continue
       }
       if (!strippedReasoning && hasReasoningControlParams(currentExtra) && isUnsupportedReasoningParamError(error)) {
+        const message = extractErrorMessage(error)
         const nextExtra = { ...currentExtra }
-        delete nextExtra.enable_thinking
-        delete nextExtra.reasoning_effort
+        if (/reasoning_effort/i.test(message) && 'reasoning_effort' in nextExtra) {
+          delete nextExtra.reasoning_effort
+        } else if (/\bthinking\b/i.test(message) && !/enable_thinking/i.test(message) && 'thinking' in nextExtra) {
+          delete nextExtra.thinking
+        } else if (/enable_thinking/i.test(message) && 'enable_thinking' in nextExtra) {
+          delete nextExtra.enable_thinking
+        } else {
+          delete nextExtra.enable_thinking
+          delete nextExtra.thinking
+          delete nextExtra.reasoning_effort
+          strippedReasoning = true
+        }
+        if (!hasReasoningControlParams(nextExtra)) {
+          strippedReasoning = true
+        }
         currentExtra = nextExtra
-        strippedReasoning = true
         continue
       }
       throw error

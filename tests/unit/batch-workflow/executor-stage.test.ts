@@ -1049,7 +1049,10 @@ describe('workflow QC correction and model failures', () => {
     expect(result.item.revision).toBe(3)
     expect([4, 5, 6, 7, 8, 9, 10, 11, 12, 15]).toContain(db.items[0].stageOutputs.storyboard.shots[0].durationSec)
     expect(db.items[0].stageOutputs.storyboard.totalDurationSec).toBe(db.items[0].stageOutputs.storyboard.shots[0].durationSec)
-    await expect(reviewBatchItemStage({ workspaceOwnerId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0', stage: 'storyboard', action: 'save_draft', editedOutput: { shots: [] }, expectedRevision: 3 })).rejects.toThrow('非空 shots')
+    const cleared = await reviewBatchItemStage({ workspaceOwnerId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0', stage: 'storyboard', action: 'save_draft', editedOutput: { shots: [] }, expectedRevision: 3 })
+    expect(cleared.item.revision).toBe(4)
+    expect(db.items[0].stageOutputs.storyboard.shots).toEqual([])
+    await expect(reviewBatchItemStage({ workspaceOwnerId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0', stage: 'storyboard', action: 'approve', editedOutput: { shots: [] }, expectedRevision: 4 })).rejects.toThrow('非空 shots')
     db.items[0].stageOutputs = { video_gen: {
       modelKey: 'video', aspectRatio: '9:16', resolution: '720p', generateAudio: false, inputMode: 'text', readyCount: 0, totalCount: 1, pendingCount: 0, failedCount: 0,
       shots: [{ shotId: 's1', takes: [{ takeIndex: 0, status: 'ready', videoUrl: 'url', prompt: 'p', modelKey: 'm', inputMode: 'text', aspectRatio: '9:16', resolution: '720p', durationSec: 5, generateAudio: false, submittedAt: new Date().toISOString() }], selectedTakeIndex: 0 }],
@@ -1515,5 +1518,153 @@ describe('cross-stage executionKey isolation and orphaned running recovery', () 
     expect(res.changed).toBe(true)
     expect(db.items[0]).toMatchObject({ status: 'waiting_review', currentStage: 'asset_extraction', executionKey: null })
     expect(db.items[0].stageStates.asset_extraction).toMatchObject({ status: 'waiting_review', taskIds: [], executionKey: null })
+  })
+})
+
+describe('S4 DeepSeek-Flash empty-content P0/P1 fixes', () => {
+  it('forwards maxTokens in callWorkflowLlmJson, fixes DeepSeek empty-content copy, and splits chunk in half on reasoning exhaustion', async () => {
+    const baseStages = WORKFLOW_STAGES.map((stage) => ({
+      stage,
+      enabled: true,
+      skillSlug: `skill-${stage}`,
+      options: {},
+    }))
+    db.runs = [{
+      id: 'run-ds',
+      userId: 'ws-1',
+      workspaceId: 'ws-1',
+      title: 'DeepSeek S4 Run',
+      track: 'short_drama_commerce',
+      status: 'draft',
+      modelConfig: {
+        textModelKey: 'openlux::deepseek-v4.1-flash',
+        imageModelKey: 'nori::nori-image-fast',
+        videoModelKey: 'nori::wan3.0',
+        videoAspectRatio: '9:16',
+        videoDurationSeconds: 5,
+      },
+      templateSnapshot: {
+        stages: baseStages,
+        stageParams: {},
+      },
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }]
+    prismaMock.batchRun.findFirst.mockImplementation(async () => ({ ...db.runs[0], items: db.items }))
+    prismaMock.batchRun.findUnique.mockImplementation(async () => ({ ...db.runs[0], items: db.items }))
+    prismaMock.batchRun.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
+      ...db.runs[0],
+      ...data,
+      items: db.items,
+    }))
+    prismaMock.batchItem.findFirst.mockImplementation(async () => db.items[0] || null)
+    prismaMock.batchItem.findUnique.mockImplementation(async () => db.items[0] || null)
+    prismaMock.batchItem.updateMany.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => {
+      db.items[0] = { ...db.items[0], ...data, revision: (db.items[0].revision || 0) + 1 }
+      return { count: 1 }
+    })
+
+    const scenes8 = Array.from({ length: 8 }, (_, idx) => ({
+      sceneIndex: idx + 1,
+      location: `场景${idx + 1}`,
+      durationSec: 15,
+      visualAction: `动作 ${idx + 1}`,
+      dialogue: `台词 ${idx + 1}`,
+    }))
+    db.items = [itemRow(0, {
+      batchRunId: 'run-ds',
+      currentStage: 'storyboard',
+      status: 'running',
+      executionKey: 'exec-ds',
+      stageStates: {
+        ...Object.fromEntries(WORKFLOW_STAGES.map((s) => [s, { status: 'approved', skillSlug: `skill-${s}` }])),
+        storyboard: { status: 'running', skillSlug: 'skill-storyboard', executionKey: 'exec-ds', taskIds: ['task-ds'] },
+      },
+      stageOutputs: {
+        script_analysis: { fullScriptText: '剧本', beats: [] },
+        script_rewrite: { title: '测试', scenes: scenes8 },
+        asset_extraction: { items: [], totalCount: 0, readyCount: 0, pendingCount: 0, failedCount: 0 },
+      },
+    })]
+    serviceMock.resolveWorkflowSkill.mockResolvedValue({
+      id: 'skill-s4',
+      slug: 'skill-storyboard',
+      name: 'S4 Skill',
+      stage: 'storyboard',
+      systemPrompt: 'sys',
+      fewShotExamples: [],
+      qcRules: {},
+      version: 1,
+    })
+
+    const seenMaxTokens: Array<number | undefined> = []
+    llmMock.runModelGatewayTextCompletion.mockImplementation(async (req: { options?: { maxTokens?: number }; messages?: Array<{ role?: string; content?: string }> }) => {
+      seenMaxTokens.push(req.options?.maxTokens)
+      const userText = req.messages?.find((m) => m.role === 'user')?.content || ''
+      const sceneCount = (userText.match(/"sceneIndex":/g) || []).length
+      if (sceneCount >= 4) {
+        return {
+          model: 'deepseek-v4.1-flash',
+          content: '',
+          choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: '很长的思考...' } }],
+          usage: { prompt_tokens: 100, completion_tokens: 8192 },
+        }
+      }
+      const matchedIndices = Array.from(userText.matchAll(/"sceneIndex":\s*(\d+)/g)).map((m) => Number(m[1]))
+      const shots = matchedIndices.map((sceneIndex, i) => ({
+        shotId: `shot_${sceneIndex}_${i}`,
+        shotIndex: i + 1,
+        sceneIndex,
+        title: `镜${sceneIndex}`,
+        durationSec: 15,
+        shotType: '中景',
+        cameraMovement: '固定',
+        visualDescription: `画面 ${sceneIndex}`,
+        videoPrompt: `视频提示词 ${sceneIndex}`,
+        inputMode: 'text',
+        referencedAssetIds: [],
+      }))
+      return {
+        model: 'deepseek-v4.1-flash',
+        content: JSON.stringify({ shots }),
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ shots }) } }],
+        usage: { prompt_tokens: 100, completion_tokens: 500 },
+      }
+    })
+
+    const res = await runBatchItemStage({
+      workspaceOwnerId: 'ws-1',
+      actorId: 'ws-1',
+      batchRunId: 'run-ds',
+      itemId: 'item-0',
+      stage: 'storyboard',
+      executionKey: 'exec-ds',
+      taskId: 'task-ds',
+    })
+
+    expect(seenMaxTokens.some((t) => typeof t === 'number' && t >= 8000)).toBe(true)
+    expect(res.outcome, String(db.items[0].errorMessage)).toBe('waiting_review')
+    expect(db.items[0].stageOutputs.storyboard.shots).toHaveLength(8)
+
+    db.items[0].stageStates.storyboard = { status: 'running', skillSlug: 'skill-storyboard', executionKey: 'exec-ds-2', taskIds: ['task-ds-2'] }
+    db.items[0].executionKey = 'exec-ds-2'
+    llmMock.runModelGatewayTextCompletion.mockResolvedValue({
+      model: 'deepseek-v4.1-flash',
+      content: '',
+      choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: '思考过长...' } }],
+      usage: { prompt_tokens: 100, completion_tokens: 8192 },
+    })
+    const failedRes = await runBatchItemStage({
+      workspaceOwnerId: 'ws-1',
+      actorId: 'ws-1',
+      batchRunId: 'run-ds',
+      itemId: 'item-0',
+      stage: 'storyboard',
+      executionKey: 'exec-ds-2',
+      taskId: 'task-ds-2',
+    })
+    expect(failedRes.outcome).toBe('failed')
+    expect(db.items[0].errorMessage).toContain('非深度思考文本模型（如 Gemini Flash）')
+    expect(db.items[0].errorMessage).not.toContain('如 DeepSeek v4.1')
   })
 })

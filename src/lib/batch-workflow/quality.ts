@@ -113,7 +113,12 @@ export function assertStrictWorkflowArtifact(stage: WorkflowStage, raw: unknown,
   }
 }
 
-export function assertNormalizedWorkflowArtifact(stage: WorkflowStage, artifact: unknown, knownAssetIds?: readonly string[]): void {
+export function assertNormalizedWorkflowArtifact(
+  stage: WorkflowStage,
+  artifact: unknown,
+  knownAssetIds?: readonly string[],
+  options?: { allowEmptyShots?: boolean },
+): void {
   const record = asRecord(artifact)
   if (stage === 'script_rewrite') {
     const scenes = record.scenes
@@ -141,7 +146,11 @@ export function assertNormalizedWorkflowArtifact(stage: WorkflowStage, artifact:
   }
   if (stage === 'storyboard') {
     const shots = record.shots
-    if (!Array.isArray(shots) || shots.length === 0) throw new Error('S4 规范化结果缺少非空 shots。')
+    if (!Array.isArray(shots)) throw new Error('S4 规范化结果缺少非空 shots。')
+    if (shots.length === 0) {
+      if (options?.allowEmptyShots) return
+      throw new Error('S4 规范化结果缺少非空 shots。')
+    }
     if (shots.length > WORKFLOW_MAX_SHOTS) throw new Error(`S4 镜头数超过上限 ${WORKFLOW_MAX_SHOTS}。`)
     const known = new Set((knownAssetIds || []).map((id) => id.trim()).filter(Boolean))
     const ids = new Set<string>()

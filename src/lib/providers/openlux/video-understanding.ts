@@ -8,6 +8,11 @@ import { recordTextUsage } from '@/lib/billing/runtime-usage'
 import { safeParseJsonObject } from '@/lib/json-repair'
 import { recordServiceUsage } from '@/lib/platform-services/usage'
 import { getObjectBuffer } from '@/lib/storage'
+import {
+  buildAsrPromptBlock,
+  extractAndTranscribeAudio,
+  type AsrTranscriptArtifact,
+} from '@/lib/batch-workflow/audio-asr'
 import { startVideoTimingProbe } from '@/lib/video-repaint/cut-detection'
 import { formatTimecode } from '@/lib/video-repaint/storyboard-text'
 import type {
@@ -366,7 +371,23 @@ async function analyzeVideoBufferWithGemini(params: {
       && rawBuffer.byteLength <= HARD_INLINE_MAX_BYTES
       && (mimeType === 'video/mp4' || mimeType === 'video/webm')
     const compressFn = input.compressVideo || prepareInlineVideoPayload
-    const [durationSeconds, cutScan, prepared] = await Promise.all([
+    const asrPromise: Promise<AsrTranscriptArtifact | null> = input.asrTranscript !== undefined
+      ? Promise.resolve(input.asrTranscript)
+      : input.enableAsr === false
+        ? Promise.resolve(null)
+        : extractAndTranscribeAudio({
+            filePath: input.localFilePath,
+            buffer: input.localFilePath ? undefined : rawBuffer,
+            fileName,
+            durationSec: hasKnownDuration ? (input.knownDurationSeconds as number) : undefined,
+            signal: input.signal,
+          }).catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err)
+            console.warn(`[asr] fallback to video-only: ${msg}`)
+            return null
+          })
+
+    const [durationSeconds, cutScan, prepared, asrTranscript] = await Promise.all([
       hasKnownDuration
         ? Promise.resolve(input.knownDurationSeconds as number)
         : (probe ? probe.duration.catch(() => null) : Promise.resolve(null)),
@@ -388,6 +409,7 @@ async function analyzeVideoBufferWithGemini(params: {
             samplingPreset: input.samplingPreset,
             signal: input.signal,
           }),
+      asrPromise,
     ])
 
     const cutHints = cutScan.status === 'done'
@@ -409,6 +431,10 @@ async function analyzeVideoBufferWithGemini(params: {
       promptLines.push(
         `机器检测画面切点（共 ${listed.length} 个，MM:SS.s，供节拍与分场参考，以实际画面为准）：${listed.map((t) => formatTimecode(t)).join('、')}`,
       )
+    }
+    const asrBlock = buildAsrPromptBlock(asrTranscript)
+    if (asrBlock) {
+      promptLines.push(asrBlock)
     }
 
     const endpoint = resolveOpenLuxGeminiVideoEndpoint(baseUrl, modelId)
@@ -581,7 +607,10 @@ export async function understandLocalVideoFileWithGemini(
     rawBuffer,
     fileName,
     mimeType,
-    input,
+    input: {
+      ...input,
+      localFilePath: filePath,
+    },
   })
 }
 

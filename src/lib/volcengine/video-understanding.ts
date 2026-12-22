@@ -4,6 +4,11 @@ import { safeParseJsonObject } from '@/lib/json-repair'
 import { getPromptTemplate, PROMPT_IDS } from '@/lib/prompt-i18n'
 import { getServiceLlmConfig } from '@/lib/service-config'
 import { getObjectBuffer } from '@/lib/storage'
+import {
+  buildAsrPromptBlock,
+  extractAndTranscribeAudio,
+  type AsrTranscriptArtifact,
+} from '@/lib/batch-workflow/audio-asr'
 import { startVideoTimingProbe } from '@/lib/video-repaint/cut-detection'
 import {
   describeContinuation,
@@ -169,6 +174,9 @@ interface UnderstandVideoOptions {
   maxRetries?: number
   sleep?: (milliseconds: number) => Promise<void>
   onProgress?: ArkProgressReporter
+  /** Optional precomputed ASR transcript or toggle for independent audio ASR prompt injection. */
+  asrTranscript?: AsrTranscriptArtifact | null
+  enableAsr?: boolean
 }
 
 interface UnderstandSourceStoryboardOptions {
@@ -189,6 +197,9 @@ interface UnderstandSourceStoryboardOptions {
   maxRetries?: number
   sleep?: (milliseconds: number) => Promise<void>
   onProgress?: ArkProgressReporter
+  /** Optional precomputed ASR transcript or toggle for independent audio ASR prompt injection. */
+  asrTranscript?: AsrTranscriptArtifact | null
+  enableAsr?: boolean
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1078,6 +1089,9 @@ export interface UnderstandStorageVideoWithSkillInput {
   maxRetries?: number
   sleep?: (milliseconds: number) => Promise<void>
   onProgress?: ArkProgressReporter
+  /** Optional precomputed ASR transcript or toggle for independent audio ASR prompt injection. */
+  asrTranscript?: AsrTranscriptArtifact | null
+  enableAsr?: boolean
 }
 
 export interface UnderstandLocalVideoFileWithSkillInput extends Omit<UnderstandStorageVideoWithSkillInput, 'storageKey'> {
@@ -1194,13 +1208,30 @@ async function analyzeVideoBufferWithArkSkill(params: {
     }
 
     const detectCuts = input.detectSceneCuts !== false
-    const [processed, cutScan] = await Promise.all([
+    const asrPromise: Promise<AsrTranscriptArtifact | null> = input.asrTranscript !== undefined
+      ? Promise.resolve(input.asrTranscript)
+      : input.enableAsr === false
+        ? Promise.resolve(null)
+        : extractAndTranscribeAudio({
+            filePath: input.localFilePath,
+            buffer: input.localFilePath ? undefined : buffer,
+            fileName,
+            durationSec: durationSeconds ?? undefined,
+            signal: input.signal,
+          }).catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err)
+            console.warn(`[asr] fallback to video-only: ${msg}`)
+            return null
+          })
+
+    const [processed, cutScan, asrTranscript] = await Promise.all([
       uploadAndProcess(),
       Array.isArray(input.knownCutHints)
         ? Promise.resolve({ status: 'done' as const, cutTimes: input.knownCutHints })
         : detectCuts && probe
           ? probe.cuts.catch(() => ({ status: 'failed' as const, cutTimes: [] as number[] }))
           : Promise.resolve({ status: 'skipped' as const, cutTimes: [] as number[] }),
+      asrPromise,
     ])
 
     const cutHints = cutScan.status === 'done'
@@ -1222,6 +1253,10 @@ async function analyzeVideoBufferWithArkSkill(params: {
       promptLines.push(
         `机器检测画面切点（共 ${listed.length} 个，MM:SS.s，供节拍与分场参考，以实际画面为准）：${listed.map((t) => formatTimecode(t)).join('、')}`,
       )
+    }
+    const asrBlock = buildAsrPromptBlock(asrTranscript)
+    if (asrBlock) {
+      promptLines.push(asrBlock)
     }
 
     const instructions = compact(input.systemPrompt) || getVideoUnderstandingSystemPrompt()
@@ -1314,7 +1349,10 @@ export async function understandLocalVideoFileWithSkill(
     buffer,
     fileName,
     mimeType,
-    input,
+    input: {
+      ...input,
+      localFilePath: filePath,
+    },
   })
 }
 

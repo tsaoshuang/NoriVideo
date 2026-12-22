@@ -765,18 +765,21 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
 
   const removeShot = async (index: number) => {
     const initialDraft = draftRef.current
-    if (isTrialView || !initialDraft || initialDraft.shots.length <= 1) return
+    if (isTrialView || !initialDraft || initialDraft.shots.length === 0) return
     const shot = initialDraft.shots[index]
     if (!shot) return
+    const isLastShot = initialDraft.shots.length === 1
     const ok = await confirmAction({
       title: `删除镜头 S${String(index + 1).padStart(2, '0')}？`,
-      message: `将移除「${shot.title || `分镜 ${index + 1}`}」，保存后生效。`,
+      message: isLastShot
+        ? '删除最后一个镜头后将恢复为空白分镜状态，保存后生效。'
+        : `将移除「${shot.title || `分镜 ${index + 1}`}」，保存后生效。`,
       confirmLabel: '确认删除',
       danger: true,
     })
     if (!ok) return
     const latestDraft = draftRef.current
-    if (!latestDraft || latestDraft.shots.length <= 1) return
+    if (!latestDraft || latestDraft.shots.length === 0) return
     setAssetPickerShotIdx(null)
     if (promptModalShotId === shot.shotId) setPromptModalShotId(null)
     const remainingShots = latestDraft.shots.filter((entry) => entry.shotId !== shot.shotId)
@@ -867,7 +870,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
   const currentReview = draft && check && !isTrialView && check.key===boardKey(item,draft.shots) ? check : null
   return (
     <div className="wf-stage-root" data-stage="storyboard" inert={pacingBusy || undefined} aria-busy={pacingBusy}>
-      {draft ? (
+      {draft && draft.shots.length > 0 ? (
         <div ref={toolbarRef} className={`wf-stage-toolbar${toolbarStuck ? ' is-stuck' : ''}`}>
           <div className="wf-stage-toolbar-info">
             <span className="wf-stage-toolbar-title">分镜</span>
@@ -1120,7 +1123,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
               placeholder="补充运镜或剧情节奏要求（可选，如：多用固定机位正反打、强化微表情特写）…"
               onChange={(e) => setCustomInstruction(e.target.value)}
             />
-            {draft ? (
+            {draft && draft.shots.length > 0 ? (
               <>
                 <button
                   type="button"
@@ -1213,11 +1216,11 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
       {!isTrialView && refinement && <RefinementPanel key={`${item.id}:${refinement.skill.id}`} item={item} control={refinement} dirty={dirty || saving || mergePending || (requiresPacingReview(refinement.skill) && item.stageOutputs.pacingReviewedKey!==mergeKey(item))} running={running}/>}
       {!isTrialView && <BoardModeControl item={item} mode={stageParams?.boardMode} min={durationBounds.min} max={durationBounds.max}
         params={stageParams ?? {}} update={onUpdateStageParams} shots={draft?.shots.map(s=>s.durationSec)}
-        options={videoCapabilities.durationOptions} disabled={running||saving} reviewed={!!currentReview} hasDraft={!!draft} issues={diagnostics.length}
+        options={videoCapabilities.durationOptions} disabled={running||saving} reviewed={!!currentReview} hasDraft={Boolean(draft && draft.shots.length > 0)} issues={diagnostics.length}
         modelMax={modelDurationBounds.max} setCap={onUpdateStageParams ? cap=>onUpdateStageParams({maxShotDurationSec:cap}) : undefined}
         save={onUpdateStageParams ? boardMode=>onUpdateStageParams({boardMode}) : undefined}/>}
-      {draft && <BoardDiagnostics diagnostics={diagnostics} tracks={tracks} shots={draft.shots} />}
-      {draft && currentReview?.edits?.length ? <details className="wf-card" open>
+      {draft && draft.shots.length > 0 && <BoardDiagnostics diagnostics={diagnostics} tracks={tracks} shots={draft.shots} />}
+      {draft && draft.shots.length > 0 && currentReview?.edits?.length ? <details className="wf-card" open>
         <summary>局部修订 · {currentReview.edits.length} 处，尚未写入草稿</summary>
         {currentReview.edits.map(e=><p key={e.shot} className="break-words">第 {e.shot} 镜　<del>{e.before}</del> → {e.after}</p>)}
         {readyEdits(currentReview) ? <button type="button" className="wf-btn wf-btn-subtle wf-btn-xs" disabled={running||saving||dirty||item.stageStates.storyboard.stale} onClick={()=>{
@@ -1231,7 +1234,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
         }}>写入草稿，稍后手动保存</button> : <p>复查未通过或证据不足，保留原镜。请在安装包执行记录中查看。</p>}
       </details> : null}
       {/* Empty State */}
-      {!draft ? (
+      {!draft || draft.shots.length === 0 ? (
         <div className="wf-card">
           <div className="wf-empty">
             <span className="wf-empty-icon">
@@ -1517,8 +1520,8 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
                           type="button"
                           className="wf-btn wf-btn-ghost wf-btn-xs is-danger"
                           data-testid="wf-shot-delete-btn"
-                          disabled={draft.shots.length <= 1 || running}
-                          title={draft.shots.length <= 1 ? '至少保留 1 个分镜' : '删除镜头'}
+                          disabled={running}
+                          title="删除镜头"
                           aria-label={`删除镜头 ${idx + 1}`}
                           onClick={(e) => {
                             e.stopPropagation()

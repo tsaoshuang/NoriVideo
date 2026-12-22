@@ -744,4 +744,16 @@ describe('S4 duration budget conservation and S1 beat duration resolution (no 10
     expect(singlePrompts.userPrompt).toContain('51–69 秒')
     expect(singlePrompts.userPrompt).toContain('6–12 秒')
   })
+
+  it('caps parallel storyboard chunk density at ~8 beats per chunk for short high-density dramas', () => {
+    const units = makeUnits(33, 5.6)
+    const chunks = partitionUpstreamUnitsForParallelStoryboard({
+      sourceKind: 'beats',
+      units,
+      maxShotDuration: 45,
+      preserveInputGroups: false,
+    })
+    expect(chunks.length).toBeGreaterThanOrEqual(5)
+    expect(chunks.every((c) => c.units.length <= 10)).toBe(true)
+  })
 })

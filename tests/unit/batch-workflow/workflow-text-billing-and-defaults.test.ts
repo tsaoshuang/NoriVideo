@@ -429,10 +429,10 @@ describe('Workflow Text LLM & S1 Video Understanding formal wallet billing', () 
     expect(billingState.usageCosts[0].cost).toBeCloseTo(expectedS1Cost, 6)
   })
 
-  it('does not pass an artificial maxTokens cap to upstream LLM and retries cleanly when attempt 1 returns reasoning-only empty text', async () => {
+  it('forwards explicit maxTokens to upstream LLM and retries cleanly when attempt 1 returns reasoning-only empty text', async () => {
     mocks.runModelGatewayTextCompletion
       .mockImplementationOnce(async (callArg: { options?: { maxTokens?: number } }) => {
-        expect(callArg.options?.maxTokens).toBeUndefined()
+        expect(callArg.options?.maxTokens).toBe(2800)
         recordTextUsage({
           model: 'openlux::deepseek-v4-pro',
           inputTokens: 3000,
@@ -452,7 +452,7 @@ describe('Workflow Text LLM & S1 Video Understanding formal wallet billing', () 
         }
       })
       .mockImplementationOnce(async (callArg: { messages?: Array<{ content?: string }>; options?: { maxTokens?: number } }) => {
-        expect(callArg.options?.maxTokens).toBeUndefined()
+        expect(callArg.options?.maxTokens).toBe(2800)
         expect(callArg.messages?.[1]?.content).toContain('上一次调用正文为空')
         recordTextUsage({
           model: 'openlux::deepseek-v4-pro',

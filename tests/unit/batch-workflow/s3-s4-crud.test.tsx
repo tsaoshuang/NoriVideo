@@ -755,7 +755,7 @@ describe('S3 Asset & S4 Storyboard full CRUD + Insert-Between-Shots', () => {
       expect(document.body.querySelector('[data-testid="wf-s4-prompt-modal"]')).toBeNull()
     })
 
-    it('keeps delete button visible without .wf-reveal, guards minimum 1 shot, and renumbers after delete', async () => {
+    it('keeps delete button visible without .wf-reveal, allows deleting the last shot back to empty state, and renumbers after delete', async () => {
       const singleShotStoryboard: StoryboardArtifact = {
         aspectRatio: '9:16',
         totalDurationSec: 5,
@@ -782,6 +782,7 @@ describe('S3 Asset & S4 Storyboard full CRUD + Insert-Between-Shots', () => {
         ],
       }
       const onSaveDraft = vi.fn<(edited: StoryboardArtifact) => Promise<void>>(async () => {})
+      let registeredGetDraft: (() => StoryboardArtifact | null) | null | undefined
 
       await act(async () => {
         root.render(
@@ -801,6 +802,9 @@ describe('S3 Asset & S4 Storyboard full CRUD + Insert-Between-Shots', () => {
             onUpdateModelConfig={vi.fn(async () => {})}
             onSaveDraft={onSaveDraft}
             onApproveAndNext={vi.fn(async () => {})}
+            onRegisterGetDraft={(fn) => {
+              registeredGetDraft = fn
+            }}
           />,
         )
       })
@@ -808,8 +812,20 @@ describe('S3 Asset & S4 Storyboard full CRUD + Insert-Between-Shots', () => {
       const singleDeleteBtn = container.querySelector<HTMLButtonElement>('[data-testid="wf-shot-delete-btn"]')!
       expect(singleDeleteBtn).not.toBeNull()
       expect(singleDeleteBtn.className).not.toContain('wf-reveal')
-      expect(singleDeleteBtn.disabled).toBe(true)
-      expect(singleDeleteBtn.title).toBe('至少保留 1 个分镜')
+      expect(singleDeleteBtn.disabled).toBe(false)
+      expect(singleDeleteBtn.title).toBe('删除镜头')
+
+      await act(async () => {
+        singleDeleteBtn.click()
+      })
+      expect(confirmActionMock).toHaveBeenCalledOnce()
+      expect(confirmActionMock.mock.calls[0]?.[0]).toMatchObject({
+        message: '删除最后一个镜头后将恢复为空白分镜状态，保存后生效。',
+      })
+      expect(container.querySelector('[data-testid="wf-s4-empty-manual-create"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="wf-shot-card"]')).toBeNull()
+      expect(registeredGetDraft?.()?.shots).toEqual([])
+      confirmActionMock.mockClear()
 
       // Now render 3 shots and delete shot 2
       const threeShotStoryboard: StoryboardArtifact = {

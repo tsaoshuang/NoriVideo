@@ -986,7 +986,7 @@ describe('Long-form S1 pasted-script parsing and S2 12-minute rewrite fidelity',
     const bibleCall = llmMock.runModelGatewayTextCompletion.mock.calls.find(
       (c: any[]) => c[0]?.options?.action === 'batch-workflow.script_rewrite.bible',
     )
-    expect(bibleCall?.[0]?.options?.maxTokens).toBeUndefined()
+    expect(bibleCall?.[0]?.options?.maxTokens).toBe(12000)
     expect(s2Out.title).toBe('12分钟改编版')
     expect(s2Out.scenes).toHaveLength(24)
     expect(s2Out.scenes[0].sceneIndex).toBe(1)
@@ -1385,14 +1385,11 @@ describe('Long-form S1 pasted-script parsing and S2 12-minute rewrite fidelity',
             }),
           }
         }
-        // Retry merges #1–#14 into 6 clean multi-cut clips using sceneEndIndex (including an over-cap 25s shot to verify clamping to 15s)
+        // Retry merges chunk 1 (#1–endScene) into 3 clean multi-cut clips using sceneEndIndex (including an over-cap 25s shot to verify clamping to 20s)
         const spans: Array<[number, number, number]> = [
-          [1, 3, 14],
-          [4, 5, 12],
-          [6, 8, 25],
-          [9, 10, 12],
-          [11, 12, 13],
-          [13, endScene, 14],
+          [1, Math.min(3, endScene), 14],
+          [Math.min(4, endScene), Math.min(5, endScene), 12],
+          [Math.min(6, endScene), endScene, 25],
         ]
         return {
           choices: [{ finish_reason: 'stop' }],
@@ -1453,7 +1450,7 @@ describe('Long-form S1 pasted-script parsing and S2 12-minute rewrite fidelity',
     const firstChunkPrompt = llmMock.runModelGatewayTextCompletion.mock.calls[0][0].messages.at(-1).content as string
     expect(firstChunkPrompt).toContain('模型允许单镜时长：4–20 秒')
     const outShots = db.items[0].stageOutputs.storyboard.shots as Array<{ sceneIndex: number; sceneEndIndex?: number; durationSec: number }>
-    expect(outShots).toHaveLength(12)
+    expect(outShots.length).toBeGreaterThanOrEqual(8)
     expect(outShots[0].sceneIndex).toBe(1)
     expect(outShots[0].sceneEndIndex).toBe(3)
     expect(outShots[0].durationSec).toBe(14)

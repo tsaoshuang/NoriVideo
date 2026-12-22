@@ -31,6 +31,12 @@ import {
   type VideoSegmentPlan,
 } from './long-video-slicer'
 import {
+  buildAsrPromptBlock,
+  extractAndTranscribeAudio,
+  sliceAsrTranscriptForWindow,
+  type AsrTranscriptArtifact,
+} from './audio-asr'
+import {
   formatBeatDialogueForScript,
   normalizeScriptDialogueLines,
   syncBeatDialogueFields,
@@ -64,6 +70,7 @@ export interface LongVideoPipelineDependencies {
   probeLocalVideoMetadata?: typeof probeLocalVideoMetadata
   detectSmartBoundaryTimes?: typeof detectSmartBoundaryTimes
   sliceAndCompressSegmentToFile?: typeof sliceAndCompressSegmentToFile
+  transcribeAudio?: typeof extractAndTranscribeAudio
   analyzeSinglePassWithGemini?: (input: UnderstandStorageVideoWithGeminiInput) => Promise<UnderstandStorageVideoWithSkillResult>
   analyzeSinglePassWithDoubao?: (input: UnderstandStorageVideoWithSkillInput) => Promise<UnderstandStorageVideoWithSkillResult>
   analyzeSegmentWithGemini?: (input: UnderstandLocalVideoFileWithGeminiInput) => Promise<UnderstandStorageVideoWithSkillResult>
@@ -1195,6 +1202,18 @@ export async function analyzeStorageVideoForStage1(
 
     await persistCheckpoint(buildProgress('analyzing'))
 
+    const transcribeAudioFn = params.deps?.transcribeAudio || extractAndTranscribeAudio
+    const globalAsr: AsrTranscriptArtifact | null = await transcribeAudioFn({
+      filePath: sourceFilePath,
+      fileName: params.fileName,
+      durationSec,
+      signal: params.signal,
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.warn(`[asr] fallback to video-only: ${msg}`)
+      return null
+    })
+
     const pendingPlans = plans.filter((seg) => !completedSet.has(seg.segmentIndex))
     const segmentErrors: Array<{ segmentIndex: number; message: string }> = []
     let fatalBillingError: unknown = null
@@ -1212,11 +1231,16 @@ export async function analyzeStorageVideoForStage1(
           signal: params.signal,
         })
 
-        const segmentUserPrompt = buildSegmentUserPrompt({
+        const segAsr = sliceAsrTranscriptForWindow(globalAsr, seg.startSec, seg.endSec)
+        const segAsrBlock = buildAsrPromptBlock(segAsr)
+        const baseSegmentUserPrompt = buildSegmentUserPrompt({
           baseUserPrompt: params.userPrompt,
           segment: seg,
           totalDurationSec: durationSec,
         })
+        const segmentUserPrompt = segAsrBlock
+          ? `${baseSegmentUserPrompt}\n${segAsrBlock}`
+          : baseSegmentUserPrompt
         const segFileName = `${(params.fileName || 'video').replace(/\.[^.]+$/, '')}_part${seg.segmentIndex + 1}.mp4`
         const isGemini = params.videoEngine === 'gemini-3.8-flash'
         const isCustomDep = isGemini
@@ -1241,6 +1265,7 @@ export async function analyzeStorageVideoForStage1(
                 knownDurationSeconds: seg.durationSec,
                 knownCutHints: [],
                 fpsOverride: sliced.fps,
+                enableAsr: false,
                 signal: params.signal,
               })
             : doubaoFn({
@@ -1253,6 +1278,7 @@ export async function analyzeStorageVideoForStage1(
                 knownDurationSeconds: seg.durationSec,
                 knownCutHints: [],
                 fpsOverride: sliced.fps,
+                enableAsr: false,
                 signal: params.signal,
               }),
         })
