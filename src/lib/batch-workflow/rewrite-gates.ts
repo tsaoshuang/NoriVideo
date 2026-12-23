@@ -202,9 +202,11 @@ export function stagedChecks(
   source: string,
   request: GateCall,
   products: string[],
-  options?: { commerceMode?: boolean },
+  options?: { commerceMode?: boolean; rewriteIntensity?: 'light' | 'medium' | 'heavy' },
 ) {
   const commerceMode = options?.commerceMode ?? true
+  const rewriteIntensity = options?.rewriteIntensity
+  const nonLightRewrite = rewriteIntensity === 'medium' || rewriteIntensity === 'heavy'
   const records: GateRecord[] = []
   audit.gates = records
   const stop = (message: string): never => {
@@ -231,6 +233,9 @@ export function stagedChecks(
         ? '独立从最终正文抽取事实，按包逐项执行双向差异和终审。分别核对五视角、知情线、时空、总纲兑现及所有适用硬性要求。'
         : '独立从最终正文抽取事实，对照源稿与总纲按包逐项执行双向差异和终审。分别核对四视角（原片事实、编剧因果、导演执行、普通观众理解）、知情线、时空、总纲兑现及授权边界要求（当前为纯剧情改编，无带货商品）。',
     }[gate]
+    const rewriteFlexibilityBoundary = nonLightRewrite && (gate === 'G3' || gate === 'G4')
+      ? '二创改写边界（非轻度模式）：必须严格区分「核心事实/数值/因果保留」与「台词措辞原创改写」。只要台词完整保留了源事实、锁定数字与因果指向，采用全新口语化表达、换序重组句式属于正常且鼓励的改写，严禁仅因“措辞不同于原台词”判为 P1 删改源事实。'
+      : ''
     const gateBoundary = gate === 'G1'
       ? 'G1 判定边界：仅核查源稿自身是否存在事实矛盾、关键人物/事件缺失或缺失必要授权/商品信息（带货场景）。只要源稿事实清楚自洽，写给后续 S2 改编遵守的护栏/禁忌/注意事项（如「改编须保留…」「不得提前让角色…」）以及纯剧情/科普无第三方反派的说明，均属于合规基线总结，必须标为 result: "pass", severity: "none"，不得标为 issue 或 P0/P1。'
       : gate === 'G2'
@@ -240,8 +245,8 @@ export function stagedChecks(
             '以下微观执行细节应标为 P2（给出建议并放行进入正文写作，由后续 chunk 与 G3 落实）：总纲已声明道具归属与总体机位/视听方向，但尚未写全逐拍手部搁置/拿取过渡、非屏幕替代音效细节、人物微观步位触发等细化执行项。',
           ].join('')
         : gate === 'G4'
-          ? 'G4 证据判定边界：源稿任何字段（包含对白台词、旁白或声效）中出现过的道具/设定/元素即为有效源证据，不得仅因“没有独立动作描写、只在对白提及”就标 unknown 或编造原文不存在的 quote。'
-          : ''
+          ? ['G4 证据判定边界：源稿任何字段（包含对白台词、旁白或声效）中出现过的道具/设定/元素即为有效源证据，不得仅因“没有独立动作描写、只在对白提及”就标 unknown 或编造原文不存在的 quote。', rewriteFlexibilityBoundary].filter(Boolean).join('')
+          : rewriteFlexibilityBoundary
     const isG3 = gate === 'G3'
     const quoteHint = gate === 'G1'
       ? '从源节拍摘录'
@@ -356,18 +361,37 @@ export function stagedChecks(
       const missingOneToOneHint = isG3
         ? `checks 数组必须与 rules 一一对应（共 ${missingRules.length} 项，每场仅输出 1 个对象，不得为同一场次输出多条对象）。`
         : `checks 数组必须与 rules 一一对应（共 ${missingRules.length} 项，每条 rule 仅输出 1 个对象，不要按场次拆分同一条 rule）。`
+      const missingScenesForRetry = isG3
+        ? (() => {
+            const missingSceneSet = new Set(
+              missingRules
+                .map(r => Number(r.replace(/^场/, '')))
+                .filter(n => Number.isInteger(n) && n > 0),
+            )
+            return scenes.filter(s => missingSceneSet.has(s.sceneIndex))
+          })()
+        : scenes
+      const missingQuoteConstraint = isG3
+        ? 'quote 必须严格逐字复制当前传入 scenes 对应场次的 visualAction 或 dialogue（或 beat/highlightNote/onscreenText/voiceover）原文至少四个连续字符，严禁引用 source/outline 中的旧角色名或自行脑补镜头描写，禁止改写、缩写、合并或替换引号。'
+        : `quote 必须使用 Ctrl+C 原样从原文复制至少四个连续字符，禁止改写、缩写、合并或替换引号，禁止编造原文没有的词，${quoteHint}。`
+      const missingPayload = isG3
+        ? {
+            missingRules,
+            ...(missingScenesForRetry.length ? { scenes: missingScenesForRetry } : {}),
+          }
+        : {
+            missingRules,
+            source,
+            ...(outline ? { outline } : {}),
+            ...(scenes.length ? { scenes } : {}),
+          }
       const missingRetryPrompt = [
         `${gate} 第 ${round + 1} 次审核（missing 定向补摘）。仅针对以下缺证项重新摘录并核对，不要重复输出已通过的规则。`,
         gateBoundary,
         `rule 必须逐字对应 ${JSON.stringify(missingRules)}。${missingOneToOneHint}`,
-        `quote 必须使用 Ctrl+C 原样从原文复制至少四个连续字符，禁止改写、缩写、合并或替换引号，禁止编造原文没有的词，${quoteHint}。`,
+        missingQuoteConstraint,
         `每项分别给出具体结论，不得与前序结论重复。证据不足标 unknown（可填 severity: "none" 或 P0-P3，并从待核对字段原样摘录相关原文）。${jsonTemplate}`,
-        JSON.stringify({
-          missingRules,
-          source,
-          ...(outline ? { outline } : {}),
-          ...(scenes.length ? { scenes } : {}),
-        }),
+        JSON.stringify(missingPayload),
       ].filter(Boolean).join('\n')
       const retryRaw = await request(`${gate.toLowerCase()}_missing_retry`, missingRetryPrompt)
       const retryChecks: unknown[] = Array.isArray(retryRaw?.checks) ? retryRaw.checks : []

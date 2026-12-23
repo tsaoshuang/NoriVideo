@@ -1173,8 +1173,14 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
           const edit = edits[idx]
           return Boolean(edit && pendingGateState.pendingDraft && canApplyPendingEdit(pendingGateState.pendingDraft, edit))
         }).length
+        const hasExistingSavedDraft = Boolean(artifact?.scenes?.length) && !dirty
         return (
           <section className="wf-card p-4 space-y-3" data-testid="wf-s2-gate-resolution-panel" aria-label="门控待人工裁决">
+            {hasExistingSavedDraft ? (
+              <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs" data-testid="wf-s2-old-draft-notice">
+                当前页面下方展示的是此前已保存的旧稿；以下为本次新生成并待裁决的新草稿。
+              </div>
+            ) : null}
             <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <h3 className="text-sm font-semibold">门控待人工裁决（已保留 {pendingGateState.pendingDraft.scenes.length} 场草稿）</h3>

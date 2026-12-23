@@ -2338,4 +2338,153 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
       }),
     ).rejects.toThrow(/星辰蛋白肽/)
   })
+
+  it('runs rewrite_overlap_guard once in medium mode when dialogue overlap > 55% and budget allows, and skips when budget is tight', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const longSourceDialogue =
+        '甲：今天房租水电和伙食费一共要三千块钱，如果收入暂时停下来我们必须提前算清楚还能撑多少天。'
+      const longScene = {
+        sceneIndex: 1,
+        location: '客厅',
+        beat: '起',
+        visualAction: '林小川坐在桌前翻看账本',
+        dialogue: '林小川：今天房租水电和伙食费一共要三千块钱，如果收入暂时停下来我们必须提前算清楚还能撑多少天。',
+        durationSec: 15,
+      }
+      const makeS2Item = () =>
+        itemRow(0, {
+          currentStage: 'script_rewrite',
+          stageStates: {
+            script_analysis: { status: 'approved' },
+            script_rewrite: { status: 'pending' },
+          },
+          stageOutputs: {
+            script_analysis: {
+              title: '原剧本',
+              summary: '摘要',
+              fullScriptText: longSourceDialogue,
+              estimatedDurationSec: 200,
+              beats: Array.from({ length: 16 }, (_, idx) => ({
+                beatIndex: idx + 1,
+                sceneHeading: '客厅',
+                visualAction: '甲看账本',
+                dialogue: idx === 0 ? longSourceDialogue : `甲：第${idx + 1}段对白`,
+                startSec: idx * 12,
+                endSec: (idx + 1) * 12,
+              })),
+            },
+          },
+        })
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({
+        ...skill('script_rewrite'),
+        version: 2,
+        persistedPackage: true,
+        packageOrigin: 'stored',
+        skillPackage: { files: { 'SKILL.md': 'S2_OVERLAP_TEST' }, instructions: 'S2_OVERLAP_TEST', frontmatter: {} },
+      })
+
+      let guardCalled = 0
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const sys = String(messages[0]?.content || '')
+        const usr = String(messages.at(-1)?.content || '')
+        if (sys.includes('台词口语化去重改写')) {
+          guardCalled += 1
+          return {
+            content: JSON.stringify({
+              edits: [
+                {
+                  scene: 1,
+                  dialogue: '林小川：把房租、水电和吃饭三千块摊开一算，真要断了进账心里也有底能扛多久。',
+                },
+              ],
+            }),
+          }
+        }
+        if (usr.includes('阶段一：全剧总纲')) {
+          return {
+            content: JSON.stringify({
+              title: '新剧',
+              styleTag: '剧情',
+              rewriteSummary: '改写总纲',
+              changeHighlights: ['亮点1'],
+              hookLine3s: '开场钩子',
+              conflictArc: { hook: 'h', escalation: 'e', twistOrReveal: 't', climaxOrDemo: 'c', ctaOrEnding: 'end' },
+              characters: [{ name: '林小川', role: '主角', persona: '理性', voiceTone: '沉稳' }],
+              characterRenameMap: { 甲: '林小川' },
+              locationRenameMap: {},
+              propRenameMap: {},
+            }),
+          }
+        }
+        return {
+          content: JSON.stringify({
+            title: '新剧',
+            styleTag: '剧情',
+            rewriteSummary: '改写总纲',
+            changeHighlights: ['亮点1'],
+            hookLine3s: '开场钩子',
+            conflictArc: { hook: 'h', escalation: 'e', twistOrReveal: 't', climaxOrDemo: 'c', ctaOrEnding: 'end' },
+            characters: [{ name: '林小川', role: '主角', persona: '理性', voiceTone: '沉稳' }],
+            scenes: [longScene],
+            estimatedDurationSec: 15,
+            fullScriptText: '第1场 客厅\n' + longScene.dialogue,
+          }),
+        }
+      })
+
+      // 1. Sufficient budget (limit: 16) -> overlap guard runs and rewrites dialogue
+      db.items = [makeS2Item()]
+      db.tasks = []
+      const args = {
+        workspaceOwnerId: 'ws-1',
+        actorId: 'ws-1',
+        batchRunId: 'run-1',
+        itemId: 'item-0',
+        stage: 'script_rewrite' as const,
+        skillIdOverride: 'skill-1',
+      }
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          rewriteIntensity: 'medium',
+          packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '' },
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const t1 = db.tasks.at(-1)
+      const res1 = await runBatchItemStage({
+        ...args,
+        taskId: t1.id,
+        executionKey: t1.payload.executionKey,
+        stageParamsOverride: t1.payload.stageParamsOverride,
+      })
+      expect(res1.outcome).toBe('waiting_review')
+      expect(guardCalled).toBe(1)
+      expect(res1.item.stageOutputs.script_rewrite?.scenes[0].dialogue).toContain('摊开一算')
+
+      // 2. Tight budget (limit: 5, remaining < 4 after bible + chunks) -> skips overlap guard safely
+      guardCalled = 0
+      db.items = [makeS2Item()]
+      db.tasks = []
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          rewriteIntensity: 'medium',
+          packageAgentV2: { id: 'skill-1', version: 2, limit: 5, paths: [], instruction: '' },
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const t2 = db.tasks.at(-1)
+      const res2 = await runBatchItemStage({
+        ...args,
+        taskId: t2.id,
+        executionKey: t2.payload.executionKey,
+        stageParamsOverride: t2.payload.stageParamsOverride,
+      })
+      expect(res2.outcome).toBe('waiting_review')
+      expect(guardCalled).toBe(0)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
 })

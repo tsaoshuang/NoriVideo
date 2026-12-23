@@ -1102,6 +1102,10 @@ export async function standardizePastedScriptWithLlm(params: {
       return sum + 5
     }, 0)
 
+    const hasExplicitTimecodeBeats = allBeats.some(
+      (b) => typeof b.startSec === 'number' && typeof b.endSec === 'number' && b.endSec > b.startSec,
+    )
+
     const normalizedLocationsArtifact = fillMissingBeatLocations({
       sourceMode: 'pasted_script',
       title: cleanStr(params.title, first.title),
@@ -1110,7 +1114,9 @@ export async function standardizePastedScriptWithLlm(params: {
       estimatedDurationSec:
         params.durationTargetSec && params.durationTargetSec > 0
           ? params.durationTargetSec
-          : first.estimatedDurationSec || Math.max(15, Math.round(estimatedFromBeats)),
+          : (chunks.length > 1 || hasExplicitTimecodeBeats) && estimatedFromBeats > 0
+            ? Math.max(15, Math.round(estimatedFromBeats))
+            : first.estimatedDurationSec || Math.max(15, Math.round(estimatedFromBeats)),
       ...(first.hookAnalysis ? { hookAnalysis: first.hookAnalysis } : {}),
       characters:
         characters.length > 0

@@ -1195,4 +1195,59 @@ describe('staged evidence and bounded repairs', () => {
       rejectReason: '原文不匹配',
     })
   })
+
+  it('isolates G3 g3_missing_retry payload to only missing scenes without source/outline and injects non-light rewrite boundary', async () => {
+    const multiSource = JSON.stringify([
+      [1, '客厅', '咕噜站在客厅', '咕噜：第一场旧台词'],
+      [2, '书房', '大壮打开账本', '大壮：第二场旧台词'],
+    ])
+    const scenes = [
+      { sceneIndex: 1, durationSec: 12, location: '客厅', visualAction: '周师傅站在客厅', dialogue: '周师傅：第一场新台词', beat: '起' },
+      { sceneIndex: 2, durationSec: 12, location: '书房', visualAction: '林小川打开账本', dialogue: '林小川：第二场新台词', beat: '承' },
+    ]
+    const outline = { title: '新版', characterRenameMap: { 咕噜: '周师傅', 大壮: '林小川' } }
+    const prompts: Record<string, string> = {}
+    const report = audit()
+    const gates = stagedChecks(report, 'G1 G4', multiSource, async (action, prompt) => {
+      prompts[action] = prompt
+      if (action === 'g3_1') {
+        return {
+          checks: [
+            { rule: '场1', scene: 1, quote: '周师傅站在客厅', result: 'pass', severity: 'none', finding: '第1场结构完整' },
+            { rule: '场2', scene: 2, quote: '腕师傅打开账本', result: 'pass', severity: 'none', finding: '第2场错字触发补摘' },
+          ],
+        }
+      }
+      if (action === 'g3_missing_retry') {
+        return {
+          checks: [
+            { rule: '场2', scene: 2, quote: '林小川打开账本', result: 'pass', severity: 'none', finding: '第2场补摘定位成功' },
+          ],
+        }
+      }
+      return {
+        checks: [
+          { rule: '源事实与授权边界', quote: '林小川打开账本', result: 'pass', severity: 'none', finding: '源事实保留完整' },
+          { rule: '总纲兑现与人物动机', quote: '周师傅站在客厅', result: 'pass', severity: 'none', finding: '总纲兑现一致' },
+          { rule: '跨场道具与动作', quote: '林小川打开账本', result: 'pass', severity: 'none', finding: '道具动作连贯' },
+          { rule: '对白重合与结尾重复', quote: '林小川：第二场新台词', result: 'pass', severity: 'none', finding: '对白无重合且无重复' },
+        ],
+      }
+    }, [], { commerceMode: false, rewriteIntensity: 'medium' })
+
+    await expect(gates.finish(outline, scenes)).resolves.toHaveLength(2)
+
+    // G3 missing_retry must NOT contain source, outline, or unrelated scene 1
+    const retryPayload = JSON.parse(prompts.g3_missing_retry.split('\n').at(-1)!)
+    expect(retryPayload.missingRules).toEqual(['场2'])
+    expect(retryPayload.source).toBeUndefined()
+    expect(retryPayload.outline).toBeUndefined()
+    expect(retryPayload.scenes).toHaveLength(1)
+    expect(retryPayload.scenes[0].sceneIndex).toBe(2)
+    expect(prompts.g3_missing_retry).toContain('严禁引用 source/outline 中的旧角色名')
+
+    // G3 & G4 prompts in medium mode include the non-light rewrite flexibility boundary
+    expect(prompts.g3_1).toContain('二创改写边界（非轻度模式）')
+    expect(prompts.g4_1).toContain('二创改写边界（非轻度模式）')
+  })
 })

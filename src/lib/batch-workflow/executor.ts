@@ -53,7 +53,7 @@ import { editRefinement, refinementStore } from './refinement-store'
 import { fullRefinementPrompt, refineShots, startRefinement } from './refine-shots'
 import { keepReviewedOutput, restoreReviewedOutput } from './package-attempt'
 import { outlineText, parseArtifact } from './skill-artifact'
-import { originalProducts, hasCommerceSignal, preservationPrompt, verifyProducts, ProductProtectionError } from './product-protection'
+import { originalProducts, hasCommerceSignal, preservationPrompt, safeRewriteChange, verifyProducts, ProductProtectionError } from './product-protection'
 import type { GateResolutionMode } from './stage2-gate-recovery'
 import {
   attachPackageUsageToError,
@@ -2871,7 +2871,7 @@ async function executeStage2LongFormParallelCore(params: {
         recordPackageErrorUsage(params.executionMeta, err)
         throw err
       }
-    }, [...(params.protectedNames ?? []), ...(params.targetProductName ? [params.targetProductName] : [])], { commerceMode: isCommerceMode }) : null
+    }, [...(params.protectedNames ?? []), ...(params.targetProductName ? [params.targetProductName] : [])], { commerceMode: isCommerceMode, rewriteIntensity: params.stageParams.rewriteIntensity }) : null
   if (gates && rewriteSession) {
     if (!includeStory || !chunks.length) throw Error('分阶段审核需要完整源节拍，请缩小选中章节范围。')
     if (rewriteSession.audit.limit < chunks.length + 5) {
@@ -3080,6 +3080,107 @@ async function executeStage2LongFormParallelCore(params: {
 
   assertStrictWorkflowArtifact('script_rewrite', combinedRaw)
   const artifact = normalizeStage2RewrittenScript(combinedRaw, params.item, params.skill, params.stageParams)
+
+  const rewriteIntensity = params.stageParams.rewriteIntensity
+  if (rewriteIntensity === 'medium' || rewriteIntensity === 'heavy') {
+    const storySource = sourceText(params.item)
+    const initialOverlap = compareDialogue(storySource, artifact.scenes)
+    const hasOverlapGuardBudget = !rewriteSession
+      || typeof rewriteSession.audit.limit !== 'number'
+      || typeof rewriteSession.audit.requests !== 'number'
+      || (rewriteSession.audit.limit - rewriteSession.audit.requests >= 4)
+    if (
+      initialOverlap.available
+      && initialOverlap.story.total >= 60
+      && initialOverlap.story.matched / initialOverlap.story.total > 0.55
+      && hasOverlapGuardBudget
+    ) {
+      const flaggedRows = initialOverlap.rows
+        .filter((r) => r.flagged || (r.total >= 20 && r.matched / r.total > 0.55))
+        .sort((a, b) => b.matched - a.matched)
+        .slice(0, 6)
+      const targetScenes = flaggedRows
+        .map((r) => artifact.scenes.find((s) => s.sceneIndex === r.scene))
+        .filter((s): s is RewrittenScriptScene => Boolean(s && s.dialogue?.trim()))
+      if (targetScenes.length > 0) {
+        try {
+          const guardRes = await callWorkflowLlmJson({
+            workspaceOwnerId: params.workspaceOwnerId,
+            actorId: params.actorId,
+            projectId: params.projectId,
+            action: 'batch-workflow.script_rewrite.rewrite_overlap_guard',
+            modelKey,
+            temperature: 0.35,
+            maxTokens: 6000,
+            skill: params.skill,
+            systemPrompt: [
+              '本次仅执行台词口语化去重改写。',
+              '必须保持人物名称、剧情事实、因果顺序与所有锁定数字完全不变，仅将高重合台词改写为全新的自然口语表达（换序重组句式、避免照搬原句）。',
+              '只返回 JSON {"edits":[{"scene":1,"dialogue":"改写后完整对白"}]}。',
+            ].join('\n'),
+            userPrompt: JSON.stringify({
+              title: artifact.title,
+              intensity: rewriteIntensity,
+              scenes: targetScenes.map((s) => ({
+                sceneIndex: s.sceneIndex,
+                location: s.location,
+                visualAction: s.visualAction,
+                dialogue: s.dialogue,
+              })),
+              ...(params.protectedNames?.length ? { protectedNames: params.protectedNames } : {}),
+            }),
+          })
+          recordUsage(guardRes)
+          const rawEdits = Array.isArray(guardRes.json.edits) ? guardRes.json.edits : []
+          const targetSceneSet = new Set(targetScenes.map((s) => s.sceneIndex))
+          const candidateScenes = artifact.scenes.map((s) => ({ ...s }))
+          let applied = 0
+          for (const rawEdit of rawEdits) {
+            if (!rawEdit || typeof rawEdit !== 'object') continue
+            const rec = rawEdit as Record<string, unknown>
+            const sceneNum = rec.scene
+            const nextDialogue = rec.dialogue
+            if (
+              typeof sceneNum !== 'number'
+              || !targetSceneSet.has(sceneNum)
+              || typeof nextDialogue !== 'string'
+              || !nextDialogue.trim()
+              || nextDialogue.length > 4000
+            ) {
+              continue
+            }
+            const targetScene = candidateScenes.find((s) => s.sceneIndex === sceneNum)
+            if (!targetScene) continue
+            const cleanedDialogue = cleanDialogueTags(nextDialogue.trim())
+            if (
+              params.protectedNames?.length
+              && !safeRewriteChange('dialogue', targetScene.dialogue, cleanedDialogue, params.protectedNames)
+            ) {
+              continue
+            }
+            targetScene.dialogue = cleanedDialogue
+            applied += 1
+          }
+          if (applied > 0) {
+            if (params.protectedNames?.length) {
+              verifyProducts(params.protectedNames, '终稿', { scenes: candidateScenes })
+            }
+            const nextOverlap = compareDialogue(storySource, candidateScenes)
+            if (nextOverlap.story.matched < initialOverlap.story.matched) {
+              artifact.scenes = candidateScenes
+              artifact.fullScriptText = formatRewrittenScriptTextFromScenes(artifact.title, artifact.scenes, params.s1.beats)
+              rewriteSession?.audit.events.push(
+                `台词去重纠偏 · 重合 ${initialOverlap.story.matched}/${initialOverlap.story.total} → ${nextOverlap.story.matched}/${nextOverlap.story.total}`,
+              )
+            }
+          }
+        } catch {
+          // Safely fall back to original scenes when budget/validation/model fails.
+        }
+      }
+    }
+  }
+
   if (gates) {
     if (params.protectedNames) verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, rewriteSession?.audit)
     try {
