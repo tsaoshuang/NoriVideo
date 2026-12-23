@@ -769,6 +769,8 @@ describe('Medium 3: Product protection does not pollute pure drama scripts while
       executionKey: 'exec-1',
       taskId: 'task-1',
       stageParamsOverride: {
+        isCommerceVideo: true,
+        selectedSourceProducts: ['山茶花面霜'],
         packageAgentV2: { id: 'skill-pkg-1', version: 2, limit: 16, paths: [], instruction: '' },
       } as never,
     })

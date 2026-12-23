@@ -3,6 +3,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppIcon } from '@/components/ui/icons'
 import { applyRevision, type RevisionRequest } from '@/lib/batch-workflow/rewrite-revision'
+import { extractStage2CandidateProps, hasCommerceSignal } from '@/lib/batch-workflow/product-protection'
 import {
   applyPendingEditsToDraft,
   canApplyPendingEdit,
@@ -222,15 +223,31 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
   const customDurationInputRef = useRef<HTMLInputElement | null>(null)
   const prevPropTargetDurationRef = useRef<number | null | undefined>(stageParams?.targetDurationSec)
   const [tone, setTone] = useState<string>(stageParams?.tone || '')
+  const candidateProps = useMemo(() => extractStage2CandidateProps(item), [item])
+  const detectedCommerceSignal = useMemo(() => {
+    const source = originalArtifact?.editedScriptText || originalArtifact?.fullScriptText || item.inputPayload.pastedScript || ''
+    return Boolean(source && hasCommerceSignal(source))
+  }, [item.inputPayload.pastedScript, originalArtifact?.editedScriptText, originalArtifact?.fullScriptText])
   const initialReplaceProduct = Boolean(
     stageParams?.replaceProduct === true
     || (stageParams?.replaceProduct !== false && stageParams?.productBrief?.productName?.trim()),
   )
+  const initialIsCommerceVideo = typeof stageParams?.isCommerceVideo === 'boolean'
+    ? stageParams.isCommerceVideo
+    : Boolean(detectedCommerceSignal || initialReplaceProduct)
+  const [isCommerceVideo, setIsCommerceVideo] = useState<boolean>(initialIsCommerceVideo)
+  const [selectedSourceProducts, setSelectedSourceProducts] = useState<string[]>(() => {
+    if (Array.isArray(stageParams?.selectedSourceProducts)) return stageParams.selectedSourceProducts
+    return candidateProps.filter((p) => p.highConfidence).map((p) => p.name)
+  })
+  const [manualProductInput, setManualProductInput] = useState<string>('')
   const [replaceProduct, setReplaceProduct] = useState<boolean>(initialReplaceProduct)
   const [replacementProductName, setReplacementProductName] = useState<string>(
     stageParams?.productBrief?.productName || item.inputPayload.productName || '',
   )
   const replacementProductInputRef = useRef<HTMLInputElement | null>(null)
+  const prevPropIsCommerceRef = useRef<boolean | undefined>(stageParams?.isCommerceVideo)
+  const prevPropSelectedProductsRef = useRef<string[] | undefined>(stageParams?.selectedSourceProducts)
   const prevPropReplaceProductRef = useRef<boolean | undefined>(stageParams?.replaceProduct)
   const prevPropProductNameRef = useRef<string | undefined>(stageParams?.productBrief?.productName)
   const [customInstruction, setCustomInstruction] = useState<string>(
@@ -353,6 +370,22 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
         stageParams?.replaceProduct === true
         || (stageParams?.replaceProduct !== false && stageParams?.productBrief?.productName?.trim()),
       ))
+      const nextCommerce = typeof stageParams?.isCommerceVideo === 'boolean'
+        ? stageParams.isCommerceVideo
+        : Boolean(
+            detectedCommerceSignal
+            || stageParams?.replaceProduct === true
+            || stageParams?.productBrief?.productName?.trim(),
+          )
+      setIsCommerceVideo(nextCommerce)
+      setSelectedSourceProducts(
+        Array.isArray(stageParams?.selectedSourceProducts)
+          ? stageParams.selectedSourceProducts
+          : candidateProps.filter((p) => p.highConfidence).map((p) => p.name),
+      )
+      setManualProductInput('')
+      prevPropIsCommerceRef.current = stageParams?.isCommerceVideo
+      prevPropSelectedProductsRef.current = stageParams?.selectedSourceProducts
       setReplacementProductName(stageParams?.productBrief?.productName || item.inputPayload.productName || '')
       setCustomInstruction(stageParams?.customInstruction || '')
       setSelectedChapterIndices(Array.isArray(stageParams?.chapterIndices) ? stageParams.chapterIndices : [])
@@ -384,6 +417,18 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
       prevPropReplaceProductRef.current = stageParams?.replaceProduct
       if (typeof stageParams?.replaceProduct === 'boolean') {
         setReplaceProduct(stageParams.replaceProduct)
+      }
+    }
+    if (stageParams?.isCommerceVideo !== prevPropIsCommerceRef.current) {
+      prevPropIsCommerceRef.current = stageParams?.isCommerceVideo
+      if (typeof stageParams?.isCommerceVideo === 'boolean') {
+        setIsCommerceVideo(stageParams.isCommerceVideo)
+      }
+    }
+    if (stageParams?.selectedSourceProducts !== prevPropSelectedProductsRef.current) {
+      prevPropSelectedProductsRef.current = stageParams?.selectedSourceProducts
+      if (Array.isArray(stageParams?.selectedSourceProducts)) {
+        setSelectedSourceProducts(stageParams.selectedSourceProducts)
       }
     }
     if (stageParams?.productBrief?.productName !== prevPropProductNameRef.current) {
@@ -494,8 +539,10 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
       rewriteIntensity: intensity,
       targetDurationSec: effectiveTargetDurationSec,
       ...(tone ? { tone } : {}),
-      replaceProduct,
-      ...(replaceProduct && trimmedProduct
+      isCommerceVideo,
+      selectedSourceProducts: isCommerceVideo ? selectedSourceProducts : [],
+      replaceProduct: isCommerceVideo ? replaceProduct : false,
+      ...(isCommerceVideo && replaceProduct && trimmedProduct
         ? {
             productBrief: {
               ...(stageParams?.productBrief || {}),
@@ -510,9 +557,11 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
     customInstruction,
     effectiveTargetDurationSec,
     intensity,
+    isCommerceVideo,
     replaceProduct,
     replacementProductName,
     selectedChapterIndices,
+    selectedSourceProducts,
     stageParams?.productBrief,
     tone,
   ])
@@ -1010,48 +1059,142 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
             </div>
 
             <div className="wf-param-group">
-              <span className="wf-param-label">替换商品</span>
+              <span className="wf-param-label">带货视频</span>
               <div className="wf-param-pills">
                 <button
                   type="button"
-                  data-testid="wf-s2-replace-product-no"
-                  className={`wf-param-pill${!replaceProduct ? ' is-active' : ''}`}
-                  onClick={() => setReplaceProduct(false)}
+                  data-testid="wf-s2-commerce-no"
+                  className={`wf-param-pill${!isCommerceVideo ? ' is-active' : ''}`}
+                  onClick={() => {
+                    setIsCommerceVideo(false)
+                    setReplaceProduct(false)
+                  }}
                 >
-                  不替换
+                  否 · 纯剧情
                 </button>
                 <button
                   type="button"
-                  data-testid="wf-s2-replace-product-yes"
-                  className={`wf-param-pill${replaceProduct ? ' is-active' : ''}`}
-                  title="开启后将原剧本中的核心商品、道具与卖点全面替换为指定带货商品"
-                  onClick={() => {
-                    setReplaceProduct(true)
-                    requestAnimationFrame(() => {
-                      replacementProductInputRef.current?.focus()
-                      replacementProductInputRef.current?.select()
-                    })
-                  }}
+                  data-testid="wf-s2-commerce-yes"
+                  className={`wf-param-pill${isCommerceVideo ? ' is-active' : ''}`}
+                  onClick={() => setIsCommerceVideo(true)}
                 >
-                  替换商品
+                  是 · 带货视频
                 </button>
+                {detectedCommerceSignal ? (
+                  <span className="wf-badge is-muted">检测到带货词</span>
+                ) : null}
               </div>
-              {replaceProduct ? (
-                <div className="wf-product-replace-wrap">
-                  <input
-                    ref={replacementProductInputRef}
-                    type="text"
-                    maxLength={80}
-                    className="wf-input wf-input-sm wf-product-replace-input"
-                    aria-label="替换商品名称"
-                    data-testid="wf-s2-replace-product-input"
-                    placeholder="输入商品名称（如：铁棍山药棒）"
-                    value={replacementProductName}
-                    onChange={(e) => setReplacementProductName(e.target.value)}
-                  />
-                </div>
-              ) : null}
             </div>
+
+            {isCommerceVideo ? (
+              <div className="wf-param-group w-full" data-testid="wf-s2-commerce-panel">
+                <div className="w-full rounded-md border border-current/15 p-3 space-y-2.5">
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-medium opacity-80">原片带货商品（点选真实商品，未选道具不锁死）</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {Array.from(new Set([...candidateProps.map((p) => p.name), ...selectedSourceProducts])).map((name) => {
+                        const propMeta = candidateProps.find((p) => p.name === name)
+                        const selected = selectedSourceProducts.includes(name)
+                        return (
+                          <button
+                            key={name}
+                            type="button"
+                            data-testid={`wf-s2-prop-${name}`}
+                            title={propMeta?.description || name}
+                            className={`wf-param-pill${selected ? ' is-active' : ''}`}
+                            onClick={() => {
+                              setSelectedSourceProducts((prev) =>
+                                prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name],
+                              )
+                            }}
+                          >
+                            {selected ? '✓ ' : ''}{name}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      <input
+                        type="text"
+                        maxLength={80}
+                        className="wf-input wf-input-sm"
+                        style={{ maxWidth: 220 }}
+                        placeholder="+ 手动补充商品名"
+                        data-testid="wf-s2-manual-prop-input"
+                        value={manualProductInput}
+                        onChange={(e) => setManualProductInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            const trimmed = manualProductInput.trim()
+                            if (trimmed) {
+                              setSelectedSourceProducts((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]))
+                              setManualProductInput('')
+                            }
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="wf-btn wf-btn-subtle wf-btn-xs"
+                        data-testid="wf-s2-manual-prop-add"
+                        onClick={() => {
+                          const trimmed = manualProductInput.trim()
+                          if (!trimmed) return
+                          setSelectedSourceProducts((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]))
+                          setManualProductInput('')
+                        }}
+                      >
+                        添加
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-current/10">
+                    <span className="wf-param-label">商品处理</span>
+                    <div className="wf-param-pills">
+                      <button
+                        type="button"
+                        data-testid="wf-s2-replace-product-no"
+                        className={`wf-param-pill${!replaceProduct ? ' is-active' : ''}`}
+                        onClick={() => setReplaceProduct(false)}
+                      >
+                        保留原商品（不替换）
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="wf-s2-replace-product-yes"
+                        className={`wf-param-pill${replaceProduct ? ' is-active' : ''}`}
+                        title="开启后将原剧本中的核心商品、道具与卖点全面替换为指定带货商品"
+                        onClick={() => {
+                          setReplaceProduct(true)
+                          requestAnimationFrame(() => {
+                            replacementProductInputRef.current?.focus()
+                            replacementProductInputRef.current?.select()
+                          })
+                        }}
+                      >
+                        替换为新商品
+                      </button>
+                    </div>
+                    {replaceProduct ? (
+                      <div className="wf-product-replace-wrap">
+                        <input
+                          ref={replacementProductInputRef}
+                          type="text"
+                          maxLength={80}
+                          className="wf-input wf-input-sm wf-product-replace-input"
+                          aria-label="替换商品名称"
+                          data-testid="wf-s2-replace-product-input"
+                          placeholder="输入商品名称（如：铁棍山药棒）"
+                          value={replacementProductName}
+                          onChange={(e) => setReplacementProductName(e.target.value)}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             {originalArtifact?.chapters && originalArtifact.chapters.length > 1 ? (
               <div className="wf-param-group wf-chapter-range" role="group" aria-label="洗稿范围">

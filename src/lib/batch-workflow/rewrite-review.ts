@@ -81,12 +81,106 @@ export function reviewKey(source: string, script: RewrittenScriptArtifact) {
   return `${data.length}-${a}-${b}`
 }
 
+export function hasValidStagingPlan(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim().length >= 1
+  if (Array.isArray(value)) return value.length > 0
+  if (value && typeof value === 'object') return Object.keys(value as Record<string, unknown>).length > 0
+  return false
+}
+
+function parsePartNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isInteger(raw)) return raw
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number(raw.trim())
+  return null
+}
+
+function extractHandoffText(entry: Record<string, unknown>): string | null {
+  for (const key of ['state', 'handoff', 'handoffState', 'nextHandoff', 'transition', 'summary', 'content', 'description']) {
+    const val = entry[key]
+    if (typeof val === 'string' && val.trim().length >= 8 && val.length <= 1200) return val.trim()
+  }
+  return null
+}
+
+export function normalizeBibleStructure(
+  bibleRaw: Record<string, unknown>,
+  parts: number,
+): { bible: Record<string, unknown>; normalizedFromStagingPlan: number } {
+  const next: Record<string, unknown> = { ...bibleRaw }
+  if (!hasValidStagingPlan(next.stagingPlan)) {
+    for (const alias of ['staging_plan', 'stagePlan']) {
+      if (hasValidStagingPlan(next[alias])) {
+        next.stagingPlan = next[alias]
+        break
+      }
+    }
+  }
+
+  const byPart = new Map<number, string>()
+  const rawHandoffs = next.handoffs
+  if (Array.isArray(rawHandoffs)) {
+    for (const item of rawHandoffs) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const n = parsePartNumber(rec.afterPart ?? rec.part ?? rec.fromPart ?? rec.boundary)
+      const text = extractHandoffText(rec)
+      if (n !== null && n >= 1 && n < parts && text && !byPart.has(n)) {
+        byPart.set(n, text)
+      }
+    }
+  } else if (rawHandoffs && typeof rawHandoffs === 'object') {
+    for (const [k, v] of Object.entries(rawHandoffs as Record<string, unknown>)) {
+      const n = parsePartNumber(k)
+      if (n !== null && n >= 1 && n < parts && typeof v === 'string' && v.trim().length >= 8 && v.length <= 1200) {
+        byPart.set(n, v.trim())
+      }
+    }
+  }
+
+  let normalizedFromStagingPlan = 0
+  if (parts > 1 && Array.isArray(next.stagingPlan)) {
+    const planArr = next.stagingPlan
+    for (let n = 1; n < parts; n++) {
+      if (byPart.has(n)) continue
+      let candidate: Record<string, unknown> | null = null
+      for (const item of planArr) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+        const rec = item as Record<string, unknown>
+        const p = parsePartNumber(rec.part ?? rec.partIndex ?? rec.chunkIndex)
+        if (p === n) {
+          candidate = rec
+          break
+        }
+      }
+      if (!candidate && planArr[n - 1] && typeof planArr[n - 1] === 'object' && !Array.isArray(planArr[n - 1])) {
+        const fallback = planArr[n - 1] as Record<string, unknown>
+        const p = parsePartNumber(fallback.part ?? fallback.partIndex ?? fallback.chunkIndex)
+        if (p === null || p === n) candidate = fallback
+      }
+      if (!candidate) continue
+      const text = extractHandoffText(candidate)
+      if (text) {
+        byPart.set(n, text)
+        normalizedFromStagingPlan += 1
+      }
+    }
+  }
+
+  if (byPart.size > 0) {
+    next.handoffs = Array.from(byPart.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([afterPart, state]) => ({ afterPart, state }))
+  }
+
+  return { bible: next, normalizedFromStagingPlan }
+}
+
 // One shared boundary per pair. Both parallel writers receive exactly the same state.
 export function continuityPlan(raw: unknown, parts: number) {
   const boundaries = new Map<number, string>()
   const missing: number[] = []
   for (let n = 1; n < parts; n++) {
-    const matches = Array.isArray(raw) ? raw.filter(v => v?.afterPart === n) : []
+    const matches = Array.isArray(raw) ? raw.filter(v => parsePartNumber(v?.afterPart) === n) : []
     const state = matches[0]?.state
     if (matches.length === 1 && typeof state === 'string' && state.trim().length >= 8 && state.length <= 1200) boundaries.set(n, state.trim())
     else missing.push(n)

@@ -63,3 +63,41 @@ export function inspectRequiredReferences(instructions: string, files?: Record<s
 export function requiredReferences(instructions: string, files?: Record<string, string>, stage?: WorkflowStage) {
   return inspectRequiredReferences(instructions, files, stage).required
 }
+
+export type ScriptRewriteStep = 'bible' | 'chunk' | 'review' | 'other'
+
+export function classifyScriptRewriteAction(action?: string): ScriptRewriteStep {
+  if (!action) return 'other'
+  if (/\.(?:bible|bible_product_repair|bible_structure_repair)$/.test(action)) return 'bible'
+  if (/\.(?:chunk_\d+|rewrite_overlap_guard)$/.test(action)) return 'chunk'
+  if (/\.(?:g[1-4]_\d+|g[1-4]_missing_retry|repair_\d+|bible_repair)$/.test(action)) return 'review'
+  return 'other'
+}
+
+export function selectReferencesForScriptRewriteStep(
+  paths: string[],
+  step: ScriptRewriteStep,
+  commerceMode = true,
+): string[] {
+  if (step === 'other' || paths.length <= 4) {
+    return commerceMode
+      ? paths
+      : paths.filter((p) => !/(?:product|commerce|daihuo)/i.test(p) || p === 'SKILL.md')
+  }
+  const filtered = paths.filter((p) => {
+    if (p === 'SKILL.md') return true
+    if (!commerceMode && /(?:product|commerce|daihuo)/i.test(p)) return false
+    if (step === 'bible') {
+      return /(?:causality|continuity|outline|bible|story-product|product|character|hook|pacing)/i.test(p)
+        && !/(?:quality-review|templates\/|shot|storyboard|export)/i.test(p)
+    }
+    if (step === 'chunk') {
+      return /(?:dialogue|action|script|character|hook|pacing|writing|story-product)/i.test(p)
+        && !/(?:quality-review|templates\/|five-workflows|logical-continuity-and-causality)/i.test(p)
+    }
+    // review
+    return /(?:quality-review|continuity|causality|five-workflows|review)/i.test(p)
+      && !/templates\//i.test(p)
+  })
+  return filtered.length > 0 ? filtered : ['SKILL.md']
+}

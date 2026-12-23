@@ -467,6 +467,10 @@ export interface ScriptRewriteStageParams {
   tone?: string
   /** Whether S2 script rewrite should replace the original product with a specified e-commerce product. */
   replaceProduct?: boolean
+  /** Explicit user toggle: false = pure drama (disable commerce gates & product lock); true = commerce video. */
+  isCommerceVideo?: boolean
+  /** User-confirmed original product names from S1 props / manual entry. */
+  selectedSourceProducts?: string[]
   productBrief?: {
     productName?: string
     sellingPoints?: string[]

@@ -35,7 +35,7 @@ import { selectSkillSource, stageSource } from './skill-source'
 import { stagedChecks } from './rewrite-gates'
 import { cleanDialogueTags, continuityWarnings, outlineWarnings } from './rewrite-continuity'
 import { archiveRewrite, revisionPlan, type RevisionResult } from './rewrite-revision'
-import { compareDialogue, continuityPlan, parseReview, reviewKey, reviewPrompt, sourceText, type RewriteReview } from './rewrite-review'
+import { compareDialogue, continuityPlan, hasValidStagingPlan, normalizeBibleStructure, parseReview, reviewKey, reviewPrompt, sourceText, type RewriteReview } from './rewrite-review'
 import { boardHistory, boardKey, currentBoardWarnings, checkBoardRequest, checkRule, directionRules, fixRule, patchedShots, planRule, readChecks, readDirections, recheckDirectionPlan, readFixes, type BoardReview } from './board-direction'
 import { verifyPackageShots } from './board-speech'
 import { PackageFormatError } from './skill-output'
@@ -903,7 +903,7 @@ export async function callWorkflowLlmJson(params: {
     return runPackageRequest(packageSession, params.action, params.userPrompt, async (userPrompt) => {
       const result = await callWorkflowLlmJson({
         ...params, skill: null, enableSkillTools: false, packageTextOnly: true,
-        systemPrompt: packagePrompt(packageSession, params.systemPrompt), userPrompt,
+        systemPrompt: packagePrompt(packageSession, params.systemPrompt, params.action), userPrompt,
       })
       return { ...result, text: String(result.json.text) }
     }, JSON.stringify(packageSession.audit.fingerprintVersion === 2
@@ -2806,6 +2806,8 @@ async function executeStage2LongFormParallelCore(params: {
   productBrief?: ScriptRewriteStageParams['productBrief']
   productPromptBlock?: string
   protectedNames?: string[]
+  isCommerceMode?: boolean
+  softProductProtection?: boolean
   targetProductName?: string | null
   visualStyle: ReturnType<typeof resolveEffectiveWorkflowVisualStyle>
   hasStructuredDialogueLines: boolean
@@ -2854,17 +2856,18 @@ async function executeStage2LongFormParallelCore(params: {
   const rewriteSession = currentPackageSession(params.skill)
   const scopedStory = rewriteSession ? JSON.stringify(params.scopedBeats.map(b => [b.beatIndex, b.sceneHeading, b.visualAction, b.dialogue, b.voiceover])) : ''
   const includeStory = scopedStory.length > 0 && scopedStory.length <= 32000
-  const isCommerceMode = Boolean(
+  const isCommerceMode = params.isCommerceMode ?? Boolean(
     params.protectedNames !== undefined ||
     params.targetProductName ||
     params.productBrief,
   )
+  if (rewriteSession) rewriteSession.audit.commerceMode = isCommerceMode
   const gates = rewriteSession?.audit.stagedReview ? stagedChecks(rewriteSession.audit, rewriteSession.files['SKILL.md'],
     scopedStory, async (action, prompt) => {
       const systemPrompt = '本次仅执行指定的剧本审核或局部修订。按照本轮 JSON 契约返回，禁止脚本。'
       const userPrompt = [params.intensityLabel, params.productPromptBlock, params.stageParams.customInstruction,
         `目标时长 ${params.resolvedDuration.targetSec} 秒`, prompt].filter(Boolean).join('\n')
-      if (userPrompt.length + packagePrompt(rewriteSession, systemPrompt).length > 400000) throw Error('审核内容超过上下文上限，已停止。')
+      if (userPrompt.length + packagePrompt(rewriteSession, systemPrompt, `batch-workflow.script_rewrite.${action}`).length > 400000) throw Error('审核内容超过上下文上限，已停止。')
       try {
         const result = await callWorkflowLlmJson({ workspaceOwnerId: params.workspaceOwnerId, actorId: params.actorId,
           projectId: params.projectId, action: `batch-workflow.script_rewrite.${action}`, modelKey,
@@ -2875,7 +2878,7 @@ async function executeStage2LongFormParallelCore(params: {
         recordPackageErrorUsage(params.executionMeta, err)
         throw err
       }
-    }, [...(params.protectedNames ?? []), ...(params.targetProductName ? [params.targetProductName] : [])], { commerceMode: isCommerceMode, rewriteIntensity: params.stageParams.rewriteIntensity }) : null
+    }, [...(params.protectedNames ?? []), ...(params.targetProductName ? [params.targetProductName] : [])], { commerceMode: isCommerceMode, rewriteIntensity: params.stageParams.rewriteIntensity, softGates: true }) : null
   const bibleResolution = params.stageParams.bibleProtectionResolution
   const pendingBible = bibleResolution ? recoverPendingBibleProtection(params.item) : null
   if (bibleResolution && !pendingBible) {
@@ -2897,6 +2900,36 @@ async function executeStage2LongFormParallelCore(params: {
     }
   }
   if (rewriteSession && !includeStory) rewriteSession.audit.issues.push('总纲节拍超过 32000 字，使用段落摘要，请重点核对跨段交接。')
+  const bibleJsonTemplate: Record<string, unknown> = {
+    title: '新剧标题',
+    styleTag: '风格标签',
+    rewriteSummary: '一句话改编总纲',
+    changeHighlights: ['亮点1', '亮点2', '亮点3', '亮点4'],
+    hookLine3s: '开场3秒钩子台词',
+    conflictArc: { hook: '', escalation: '', twistOrReveal: '', climaxOrDemo: '', ctaOrEnding: '' },
+    characters: [{ name: '新角色名', role: '主角/反派/配角', persona: '人设性格', voiceTone: '声线语气' }],
+    characterRenameMap: { 原角色名: '新角色名' },
+    locationRenameMap: { 原场景名: '新场景名' },
+    propRenameMap: { 原道具或术语: '新道具或术语' },
+    ...(gates ? {
+      stagingPlan: [{
+        part: 1,
+        sceneRange: '1-7',
+        targetSec: 100,
+        causalChain: '本段因果链',
+        knowledgeScope: '人物知情范围',
+        props: '道具归属',
+        ...(isCommerceMode ? { product: '商品植入点' } : {}),
+        directorPrevis: '导演视听预演',
+      }],
+    } : {}),
+    ...(rewriteSession && chunks.length > 1 ? {
+      handoffs: [{
+        afterPart: 1,
+        state: '第一段末和第二段初共用的时间地点、人物姿势与知情范围、关键物品位置及持有人、后续须兑现的承诺',
+      }],
+    } : {}),
+  }
   const bibleSystemPrompt = [
     buildSystemPromptWithExamples(params.skill),
     '---',
@@ -2904,9 +2937,9 @@ async function executeStage2LongFormParallelCore(params: {
     currentPackageSession(params.skill)
       ? '请先按安装包规定完成本阶段的事实核对和总纲设计。本轮交付全剧元数据与角色表，场次正文由后续分段提交。商品保护优先于换皮。'
       : '当前为中长剧本并行洗稿的阶段一，你**只需输出全剧元数据与统一换皮角色表**（严禁在此步输出 scenes 或 fullScriptText，请保持内部思考极简、勿逐场推演正文，直接输出精简合法的 JSON 以便极速返回）。',
-    '严格只输出如下 JSON 对象：',
-    '{ "title": "新剧标题", "styleTag": "风格标签", "rewriteSummary": "一句话改编总纲", "changeHighlights": ["亮点1", "亮点2", "亮点3", "亮点4"], "hookLine3s": "开场3秒钩子台词", "conflictArc": { "hook": "", "escalation": "", "twistOrReveal": "", "climaxOrDemo": "", "ctaOrEnding": "" }, "characters": [{ "name": "新角色名", "role": "主角/反派/配角", "persona": "人设性格", "voiceTone": "声线语气" }], "characterRenameMap": { "原角色名": "新角色名" }, "locationRenameMap": { "原场景名": "新场景名" }, "propRenameMap": { "原道具或术语": "新道具或术语" } }',
-    rewriteSession && chunks.length > 1 ? '以上总纲 JSON 还须包含 handoffs 数组，每两个相邻段之间一条，如 {"afterPart":1,"state":"第一段末和第二段初共用的时间地点、人物姿势与知情范围、关键物品位置及持有人、后续须兑现的承诺"}。使用改编后的名称，依次覆盖第 1 段至倒数第二段末尾。' : '',
+    '严格只输出如下顶层 JSON 对象：',
+    JSON.stringify(bibleJsonTemplate),
+    rewriteSession && chunks.length > 1 ? `注意：handoffs 必须是长度为 ${chunks.length - 1} 的顶层数组（afterPart 从 1 到 ${chunks.length - 1}），不要仅嵌套在 stagingPlan 子项内。` : '',
   ].filter(Boolean).join('\n\n')
 
   const bibleUserPrompt = [
@@ -2978,74 +3011,172 @@ async function executeStage2LongFormParallelCore(params: {
     recordUsage(bibleRes)
     bibleRaw = bibleRes.json
     if (params.protectedNames) {
-      try {
-        verifyProducts(params.protectedNames, '总纲', bibleRaw, currentPackageSession(params.skill)?.audit)
-      } catch (err) {
-        if (!(err instanceof ProductProtectionError)) throw err
-        let latestBible = bibleRaw
-        let latestErr = err
-        const hasRepairBudget = !rewriteSession
-          || typeof rewriteSession.audit.limit !== 'number'
-          || typeof rewriteSession.audit.requests !== 'number'
-          || (rewriteSession.audit.limit - rewriteSession.audit.requests >= 2)
-        let repaired = false
-        if (hasRepairBudget) {
-          try {
-            const repairRes = await callWorkflowLlmJson({
-              workspaceOwnerId: params.workspaceOwnerId,
-              actorId: params.actorId,
-              projectId: params.projectId,
-              action: 'batch-workflow.script_rewrite.bible_product_repair',
-              modelKey,
-              temperature: 0.2,
-              maxTokens: 12000,
-              skill: params.skill,
-              systemPrompt: [
-                '【总纲商品名称纠偏】',
-                '你刚才输出的总纲（bible）违反了受保护商品名称锁定规则，对受保护商品进行了改名或简称。',
-                '请保留原有总纲 JSON 结构（包括 title、styleTag、rewriteSummary、characters、characterRenameMap、locationRenameMap、propRenameMap、handoffs、stagingPlan 等），将所有违规商品映射恢复为原受保护商品名不变，并同步修正总纲正文描述中的对应称呼。',
-                '只输出修正后的完整总纲 JSON 对象。',
-              ].join('\n'),
-              userPrompt: JSON.stringify({
-                protectedNames: params.protectedNames,
-                violations: err.violations,
-                errorMessage: err.message,
-                bible: bibleRaw,
-              }),
-            })
-            recordUsage(repairRes)
-            latestBible = { ...bibleRaw, ...repairRes.json }
-            verifyProducts(params.protectedNames, '总纲', latestBible, rewriteSession?.audit)
-            bibleRaw = latestBible
-            repaired = true
-            rewriteSession?.audit.events.push('总纲商品名称纠偏 · 第 1 次重试通过')
-          } catch (repairErr) {
-            if (repairErr instanceof ProductProtectionError) {
-              latestErr = repairErr
-            } else {
-              recordPackageErrorUsage(params.executionMeta, repairErr)
+      if (params.softProductProtection) {
+        try {
+          verifyProducts(params.protectedNames, '总纲', bibleRaw, currentPackageSession(params.skill)?.audit)
+        } catch (err) {
+          if (!(err instanceof ProductProtectionError)) throw err
+          rewriteSession?.audit.issues.push(`软提示：${err.message}`)
+        }
+      } else {
+        try {
+          verifyProducts(params.protectedNames, '总纲', bibleRaw, currentPackageSession(params.skill)?.audit)
+        } catch (err) {
+          if (!(err instanceof ProductProtectionError)) throw err
+          let latestBible = bibleRaw
+          let latestErr = err
+          const hasRepairBudget = !rewriteSession
+            || typeof rewriteSession.audit.limit !== 'number'
+            || typeof rewriteSession.audit.requests !== 'number'
+            || (rewriteSession.audit.limit - rewriteSession.audit.requests >= 2)
+          let repaired = false
+          if (hasRepairBudget) {
+            try {
+              const repairRes = await callWorkflowLlmJson({
+                workspaceOwnerId: params.workspaceOwnerId,
+                actorId: params.actorId,
+                projectId: params.projectId,
+                action: 'batch-workflow.script_rewrite.bible_product_repair',
+                modelKey,
+                temperature: 0.2,
+                maxTokens: 12000,
+                skill: params.skill,
+                systemPrompt: [
+                  '【总纲商品名称纠偏】',
+                  '你刚才输出的总纲（bible）违反了受保护商品名称锁定规则，对受保护商品进行了改名或简称。',
+                  '请保留原有总纲 JSON 结构（包括 title、styleTag、rewriteSummary、characters、characterRenameMap、locationRenameMap、propRenameMap、handoffs、stagingPlan 等），将所有违规商品映射恢复为原受保护商品名不变，并同步修正总纲正文描述中的对应称呼。',
+                  '只输出修正后的完整总纲 JSON 对象。',
+                ].join('\n'),
+                userPrompt: JSON.stringify({
+                  protectedNames: params.protectedNames,
+                  violations: err.violations,
+                  errorMessage: err.message,
+                  bible: bibleRaw,
+                }),
+              })
+              recordUsage(repairRes)
+              latestBible = { ...bibleRaw, ...repairRes.json }
+              verifyProducts(params.protectedNames, '总纲', latestBible, rewriteSession?.audit)
+              bibleRaw = latestBible
+              repaired = true
+              rewriteSession?.audit.events.push('总纲商品名称纠偏 · 第 1 次重试通过')
+            } catch (repairErr) {
+              if (repairErr instanceof ProductProtectionError) {
+                latestErr = repairErr
+              } else {
+                recordPackageErrorUsage(params.executionMeta, repairErr)
+              }
             }
           }
-        }
-        if (!repaired) {
-          savePendingBibleProtection(latestBible, latestErr)
-          throw latestErr
+          if (!repaired) {
+            savePendingBibleProtection(latestBible, latestErr)
+            throw latestErr
+          }
         }
       }
     }
   }
 
-  let plan = continuityPlan(bibleRaw.handoffs, chunks.length)
+  const normalizeAndCheckBibleStructure = (raw: Record<string, unknown>) => {
+    const { bible: normalized, normalizedFromStagingPlan } = normalizeBibleStructure(raw, chunks.length)
+    if (normalizedFromStagingPlan > 0 && rewriteSession) {
+      rewriteSession.audit.events.push(
+        `总纲跨段交接已从 stagingPlan[*].handoff 自动归一化（${normalizedFromStagingPlan}/${Math.max(1, chunks.length - 1)}）`,
+      )
+    }
+    const nextPlan = continuityPlan(normalized.handoffs, chunks.length)
+    const stagingOk = hasValidStagingPlan(normalized.stagingPlan)
+    return { normalized, nextPlan, stagingOk }
+  }
+
+  const { normalized: normBible, nextPlan: initialPlan, stagingOk: initialStagingOk } = normalizeAndCheckBibleStructure(bibleRaw)
+  let plan = initialPlan
+  let stagingOk = initialStagingOk
+  bibleRaw = normBible
   if (rewriteSession) {
     rewriteSession.audit.events.push(`总纲${includeStory ? '已附全部选中节拍' : '使用摘要'}，收到 ${plan.boundaries.size}/${chunks.length - 1} 条段落交接说明`)
     if (plan.missing.length) rewriteSession.audit.issues.push(`第 ${plan.missing.join('、')} 段末缺少有效交接说明，需人工核对。`)
   }
+  const repairBibleStructureIfNeeded = async () => {
+    if (!gates || (!plan.missing.length && stagingOk)) return
+    const hasStructureBudget = !rewriteSession
+      || typeof rewriteSession.audit.limit !== 'number'
+      || typeof rewriteSession.audit.requests !== 'number'
+      || (rewriteSession.audit.limit - rewriteSession.audit.requests >= 2)
+    if (hasStructureBudget) {
+      try {
+        const missingParts: string[] = []
+        if (!stagingOk) missingParts.push('stagingPlan（每段预演计划数组）')
+        if (plan.missing.length) missingParts.push(`handoffs（缺失第 ${plan.missing.join('、')} 段跨段交接，afterPart 为 ${JSON.stringify(plan.missing)}）`)
+        const repairRes = await callWorkflowLlmJson({
+          workspaceOwnerId: params.workspaceOwnerId,
+          actorId: params.actorId,
+          projectId: params.projectId,
+          action: 'batch-workflow.script_rewrite.bible_structure_repair',
+          modelKey,
+          temperature: 0.2,
+          maxTokens: 6000,
+          skill: params.skill,
+          systemPrompt: [
+            '【总纲结构补正】',
+            `请基于已有总纲补全缺失字段：${missingParts.join('；')}。`,
+            '只输出包含缺失字段（如 stagingPlan、handoffs）的合法 JSON 对象。',
+          ].join('\n'),
+          userPrompt: JSON.stringify({
+            parts: chunks.length,
+            missingAfterParts: plan.missing,
+            needsStagingPlan: !stagingOk,
+            outlineSummary,
+            bible: bibleRaw,
+          }),
+        })
+        recordUsage(repairRes)
+        const merged = { ...bibleRaw, ...repairRes.json }
+        if (params.protectedNames && !params.softProductProtection) {
+          verifyProducts(params.protectedNames, '总纲', merged, rewriteSession?.audit)
+        }
+        const checked = normalizeAndCheckBibleStructure(merged)
+        bibleRaw = checked.normalized
+        plan = checked.nextPlan
+        stagingOk = checked.stagingOk
+        if (!plan.missing.length && stagingOk) {
+          rewriteSession?.audit.events.push('总纲结构补正 · 第 1 次重试通过')
+          return
+        }
+      } catch (err) {
+        if (err instanceof ProductProtectionError) {
+          savePendingBibleProtection(bibleRaw, err)
+          throw err
+        }
+        recordPackageErrorUsage(params.executionMeta, err)
+      }
+    }
+    if (plan.missing.length || !stagingOk) {
+      const reasons: string[] = []
+      if (!stagingOk) reasons.push('缺少总纲预演计划（stagingPlan）')
+      if (plan.missing.length) reasons.push(`缺少第 ${plan.missing.join('、')} 段跨段交接（handoffs）`)
+      throw new ApiError('QC_FAILED', {
+        message: `${reasons.join('；')}（当前顶层键：${Object.keys(bibleRaw).join(', ')}），已在正文生成前停止。`,
+      })
+    }
+  }
   if (gates) {
-    if (plan.missing.length || !bibleRaw.stagingPlan) throw Error('缺少总纲预演计划或跨段交接，已在正文生成前停止。')
+    await repairBibleStructureIfNeeded()
+    const prevBible = bibleRaw
     const verifiedBible = await gates.verifyOutline(bibleRaw)
     if (verifiedBible !== bibleRaw) {
-      bibleRaw = verifiedBible
-      if (params.protectedNames) {
+      const preserved: Record<string, unknown> = { ...verifiedBible }
+      if (!hasValidStagingPlan(preserved.stagingPlan) && hasValidStagingPlan(prevBible.stagingPlan)) {
+        preserved.stagingPlan = prevBible.stagingPlan
+      }
+      if (!Array.isArray(preserved.handoffs) && Array.isArray(prevBible.handoffs)) {
+        preserved.handoffs = prevBible.handoffs
+      }
+      const checked = normalizeAndCheckBibleStructure(preserved)
+      bibleRaw = checked.normalized
+      plan = checked.nextPlan
+      stagingOk = checked.stagingOk
+      if (params.protectedNames && !params.softProductProtection) {
         try {
           verifyProducts(params.protectedNames, '总纲', bibleRaw, rewriteSession?.audit)
         } catch (err) {
@@ -3053,8 +3184,7 @@ async function executeStage2LongFormParallelCore(params: {
           throw err
         }
       }
-      plan = continuityPlan(bibleRaw.handoffs, chunks.length)
-      if (plan.missing.length || !bibleRaw.stagingPlan) throw Error('修订后总纲缺少预演计划或跨段交接，已在正文生成前停止。')
+      await repairBibleStructureIfNeeded()
     }
   }
   if (rewriteSession && !gates) rewriteSession.audit.issues.push(...outlineWarnings(bibleRaw.handoffs))
@@ -3086,6 +3216,9 @@ async function executeStage2LongFormParallelCore(params: {
     '1. 只输出 JSON 对象 `{ "scenes": [ ... ] }`，**不要**输出 fullScriptText / characters / conflictArc 等重复字段。',
     '2. 每条 scene 必须包含：`sceneIndex`（本段从 1 起算）、`sourceBeatId`（对应 S1 节拍 beatIndex 字符串）、`location`、`beat`、`visualAction`、`dialogue`、`voiceover`、`onscreenText`、`highlightNote`、`durationSec`（10-60 秒整数，视对白密度合理分配）。',
     '3. 完整保留本段的核心剧情、人物对手戏与对白体量，各场 durationSec 之和必须贴近本段目标时长，严禁压缩跳戏！',
+    ...(params.stageParams.rewriteIntensity !== 'light'
+      ? ['4. 【Q03 表达原创性要求】必须保留原片事实骨架、人物关系、因果顺序与锁定数字，但非商业承诺台词严禁逐句照搬或只换人名！必须用全新口语化表达、换序重组句式重写对白与动作（目标对白重合率 < 40%）。']
+      : []),
   ].join('\n\n')
 
   const chunkScenesList = await mapWithConcurrency(chunks, async (chunk) => {
@@ -3289,7 +3422,18 @@ async function executeStage2LongFormParallelCore(params: {
   }
 
   if (gates) {
-    if (params.protectedNames) verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, rewriteSession?.audit)
+    if (params.protectedNames) {
+      if (params.softProductProtection) {
+        try {
+          verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, rewriteSession?.audit)
+        } catch (err) {
+          if (!(err instanceof ProductProtectionError)) throw err
+          rewriteSession?.audit.issues.push(`软提示：${err.message}`)
+        }
+      } else {
+        verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, rewriteSession?.audit)
+      }
+    }
     try {
       artifact.scenes = await gates.finish(bibleRaw, artifact.scenes)
       artifact.fullScriptText = formatRewrittenScriptTextFromScenes(artifact.title, artifact.scenes, params.s1.beats)
@@ -3317,7 +3461,18 @@ async function executeStage2LongFormParallelCore(params: {
     }
   }
   try {
-    if (params.protectedNames) verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, currentPackageSession(params.skill)?.audit)
+    if (params.protectedNames) {
+      if (params.softProductProtection) {
+        try {
+          verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, currentPackageSession(params.skill)?.audit)
+        } catch (err) {
+          if (!(err instanceof ProductProtectionError)) throw err
+          rewriteSession?.audit.issues.push(`软提示：${err.message}`)
+        }
+      } else {
+        verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, currentPackageSession(params.skill)?.audit)
+      }
+    }
     assertNormalizedWorkflowArtifact('script_rewrite', artifact)
     const report = evaluateWorkflowQuality({
       stage: 'script_rewrite',
@@ -3388,20 +3543,56 @@ async function executeStage2ScriptRewriteCore(params: {
   const sourceForProtection = selectedChapters?.length
     ? scopedBeats.map(b => [b.visualAction, b.dialogue, b.voiceover].join('\n')).join('\n')
     : s1?.editedScriptText || s1?.fullScriptText || fallbackPasted
-  const wantsProductProtection = params.stageParams.replaceProduct === false ||
-    (Boolean(currentPackageSession(params.skill)) && !productReplacement.replaceProduct && !productBrief)
-  const detectedProducts = wantsProductProtection ? originalProducts(sourceForProtection) : []
+  const explicitCommerce = params.stageParams.isCommerceVideo
   const exemptProtectedSet = new Set(
     params.stageParams.bibleProtectionResolution?.mode === 'waive'
       ? (params.stageParams.bibleProtectionResolution.exemptProtectedNames ?? [])
       : [],
   )
-  const effectiveDetectedProducts = detectedProducts.filter((name) => !exemptProtectedSet.has(name))
-  const hasCommerce = wantsProductProtection && hasCommerceSignal(sourceForProtection)
-  const protectedNames = effectiveDetectedProducts.length > 0 || (hasCommerce && exemptProtectedSet.size === 0)
-    ? effectiveDetectedProducts
-    : undefined
-  if (protectedNames) productReplacement.promptBlock = preservationPrompt(protectedNames)
+  let isCommerceMode = false
+  let softProductProtection = false
+  let protectedNames: string[] | undefined
+
+  if (explicitCommerce === false) {
+    productReplacement.replaceProduct = false
+    productReplacement.targetProductName = null
+    productReplacement.promptBlock = ''
+    isCommerceMode = false
+    protectedNames = undefined
+  } else if (explicitCommerce === true) {
+    isCommerceMode = true
+    const confirmedSourceProducts = (params.stageParams.selectedSourceProducts ?? [])
+      .map((s) => s.trim())
+      .filter((s) => s && !exemptProtectedSet.has(s))
+    if (productReplacement.replaceProduct) {
+      if (confirmedSourceProducts.length > 0 && productReplacement.targetProductName) {
+        productReplacement.promptBlock = [
+          productReplacement.promptBlock,
+          `原片待替换商品：${JSON.stringify(confirmedSourceProducts)}，必须全部替换为「${productReplacement.targetProductName}」。`,
+        ].filter(Boolean).join('\n')
+      }
+    } else {
+      protectedNames = confirmedSourceProducts.length > 0 ? confirmedSourceProducts : undefined
+      if (protectedNames?.length) productReplacement.promptBlock = preservationPrompt(protectedNames)
+    }
+  } else {
+    const wantsProductProtection = params.stageParams.replaceProduct === false ||
+      (Boolean(currentPackageSession(params.skill)) && !productReplacement.replaceProduct && !productBrief)
+    const detectedProducts = wantsProductProtection ? originalProducts(sourceForProtection) : []
+    const confirmedSourceProducts = (params.stageParams.selectedSourceProducts ?? [])
+      .map((s) => s.trim())
+      .filter((s) => s && !exemptProtectedSet.has(s))
+    const hasExplicitProducts = Boolean(productReplacement.targetProductName || confirmedSourceProducts.length > 0)
+    const candidateNames = (confirmedSourceProducts.length > 0 ? confirmedSourceProducts : detectedProducts)
+      .filter((name) => !exemptProtectedSet.has(name))
+    const hasCommerce = wantsProductProtection && hasCommerceSignal(sourceForProtection)
+    protectedNames = candidateNames.length > 0 || (hasCommerce && exemptProtectedSet.size === 0)
+      ? candidateNames
+      : undefined
+    isCommerceMode = Boolean(protectedNames !== undefined || productReplacement.targetProductName || productBrief)
+    softProductProtection = !hasExplicitProducts && !productReplacement.replaceProduct
+    if (protectedNames?.length) productReplacement.promptBlock = preservationPrompt(protectedNames)
+  }
   const compactBeats = scopedBeats.length > 80
     ? scopedBeats.map((b) => ({
         beatIndex: b.beatIndex,
@@ -3476,6 +3667,8 @@ async function executeStage2ScriptRewriteCore(params: {
       intensityLabel,
       productBrief,
       protectedNames,
+      isCommerceMode,
+      softProductProtection,
       productPromptBlock: productReplacement.promptBlock,
       targetProductName: productReplacement.replaceProduct ? productReplacement.targetProductName : null,
       visualStyle,
@@ -3586,7 +3779,18 @@ async function executeStage2ScriptRewriteCore(params: {
     validateRaw: (json) => assertStrictWorkflowArtifact('script_rewrite', json),
     normalize: (json) => {
       const artifact = normalizeStage2RewrittenScript(json, params.item, params.skill, params.stageParams)
-      if (protectedNames) verifyProducts(protectedNames, '终稿', { ...json, scenes: artifact.scenes }, currentPackageSession(params.skill)?.audit)
+      if (protectedNames) {
+        if (softProductProtection) {
+          try {
+            verifyProducts(protectedNames, '终稿', { ...json, scenes: artifact.scenes }, currentPackageSession(params.skill)?.audit)
+          } catch (err) {
+            if (!(err instanceof ProductProtectionError)) throw err
+            currentPackageSession(params.skill)?.audit.issues.push(`软提示：${err.message}`)
+          }
+        } else {
+          verifyProducts(protectedNames, '终稿', { ...json, scenes: artifact.scenes }, currentPackageSession(params.skill)?.audit)
+        }
+      }
       return artifact
     },
     validateNormalized: (artifact) => assertNormalizedWorkflowArtifact('script_rewrite', artifact),

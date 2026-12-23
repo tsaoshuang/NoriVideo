@@ -227,4 +227,91 @@ describe('Stage2ScriptRewriteView gate resolution panel visibility with historic
       true,
     )
   })
+
+  it('renders isCommerceVideo toggle and candidate props selection when source has props', () => {
+    const idleState: BatchStageState = { status: 'idle', attempt: 0 } as unknown as BatchStageState
+    const item = {
+      id: 'item-1',
+      inputPayload: { pastedScript: '原剧本' },
+      stageStates: { script_rewrite: idleState },
+      stageOutputs: {
+        script_analysis: {
+          fullScriptText: '林小川拿起这款紫菜虾皮汤料罐展示，点小黄车下单只要19块9。',
+          props: [
+            { name: '紫菜虾皮汤料罐', description: '带货汤料罐' },
+            { name: '白棕保温壶', description: '剧用道具' },
+          ],
+          beats: [
+            {
+              beatIndex: 1,
+              visualAction: '林小川手拿紫菜虾皮汤料罐和白棕保温壶展示',
+              dialogue: '林小川：点击小黄车下单这款紫菜虾皮汤料罐只要19块9！',
+              durationSec: 12,
+            },
+          ],
+          estimatedDurationSec: 12,
+        },
+      },
+    } as unknown as BatchItemDTO
+    const onRunStage = vi.fn(async () => {})
+
+    act(() => {
+      root.render(
+        <Stage2ScriptRewriteView
+          item={item}
+          originalArtifact={null}
+          artifact={null}
+          stageState={idleState}
+          running={false}
+          saving={false}
+          isTrialView={false}
+          canManageSkills={false}
+          onJumpToStage1={vi.fn()}
+          onRunStage={onRunStage}
+          onSaveDraft={vi.fn(async () => {})}
+          onApproveAndNext={vi.fn(async () => true)}
+          onNotify={vi.fn()}
+        />,
+      )
+    })
+
+    const noBtn = host.querySelector('[data-testid="wf-s2-commerce-no"]') as HTMLButtonElement
+    const yesBtn = host.querySelector('[data-testid="wf-s2-commerce-yes"]') as HTMLButtonElement
+    expect(noBtn).not.toBeNull()
+    expect(yesBtn).not.toBeNull()
+
+    // Click "是 · 带货视频" -> reveals candidate prop selection panel
+    act(() => {
+      yesBtn.click()
+    })
+    const commercePanel = host.querySelector('[data-testid="wf-s2-commerce-panel"]')
+    expect(commercePanel).not.toBeNull()
+    expect(commercePanel?.textContent).toContain('紫菜虾皮汤料罐')
+    const propBtn = Array.from(commercePanel!.querySelectorAll('button')).find(b =>
+      b.textContent?.includes('紫菜虾皮汤料罐'),
+    ) as HTMLButtonElement
+    expect(propBtn).toBeDefined()
+    act(() => {
+      propBtn.click()
+    })
+
+    const runBtn = Array.from(host.querySelectorAll('button')).find(b => b.textContent?.includes('开始剧本洗稿')) as HTMLButtonElement
+    expect(runBtn).toBeDefined()
+    act(() => {
+      runBtn.click()
+    })
+    expect(onRunStage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        isCommerceVideo: true,
+        selectedSourceProducts: expect.arrayContaining(['紫菜虾皮汤料罐']),
+      }),
+      true,
+    )
+
+    // Switch back to "否 · 纯剧情"
+    act(() => {
+      noBtn.click()
+    })
+    expect(host.querySelector('[data-testid="wf-s2-commerce-panel"]')).toBeNull()
+  })
 })

@@ -685,10 +685,10 @@ describe('workflow execution queue and recovery', () => {
           return result({ checks: rules.map((rule, i) => {
             const issue = (mode === 'repair' || mode === 'blocked') && gate[1] === 'G4' && gate[2] === '1' && i === 0
             return { rule, scene: gate[1] === 'G3' ? i + 1 : 1, result: issue ? 'issue' : 'pass', severity: issue ? 'P1' : 'none',
-              finding: `${rule}核验交接物件的场次`, quote: mode === 'missing' ? '凭空捏造' : gate[1] === 'G1' ? '源动作第' : gate[1] === 'G2' ? '花束交给' : '把花递给婆婆' }
+              finding: mode === 'missing' && gate[1] === 'G3' && i === 0 ? '' : `${rule}核验交接物件的场次`, quote: gate[1] === 'G1' ? '源动作第' : gate[1] === 'G2' ? '花束交给' : '把花递给婆婆' }
           }) })
         }
-        if (text.includes('只修订指明场次')) return result({ edits: [{ scene: mode === 'blocked' ? 2 : 1, field: 'visualAction', before: '把花递给婆婆', after: '起身把花递给婆婆' }] })
+        if (text.includes('可修订指明场次')) return result({ edits: [{ scene: mode === 'blocked' ? 99 : 1, field: 'visualAction', before: '把花递给婆婆', after: '起身把花递给婆婆' }] })
         if (text.includes('原剧本总览')) return result({ title: '改编', stagingPlan: '交接花束', handoffs })
         if (!usedTool) { usedTool = true; return { content: '\n\nread_skill_file\n{"path":"tests/fixtures/s2-batch.json"}' } }
         return result({ scenes: [{ ...scene('把花递给婆婆'), dialogue: '苏晚（dialogue）：进屋坐坐吧' }] })
@@ -730,7 +730,10 @@ describe('workflow execution queue and recovery', () => {
       } else {
         expect(done.outcome).toBe('failed')
         expect(done.item.stageOutputs.script_rewrite).toEqual(old)
-        expect(report?.requests).toBe(mode === 'budget' ? 0 : mode === 'missing' ? 2 : 10)
+        expect(report?.requests).toBe(mode === 'budget' ? 0 : mode === 'missing' ? 9 : 10)
+        if (mode === 'missing') {
+          expect(report?.pendingDraft?.scenes?.length).toBeGreaterThan(0)
+        }
         await expect(reviewBatchItemStage({ ...args, action: 'approve' })).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
       }
     } finally { vi.unstubAllEnvs() }
@@ -822,7 +825,7 @@ describe('workflow execution queue and recovery', () => {
       serviceMock.resolveWorkflowSkill.mockResolvedValue({ ...skill(), persistedPackage: true, packageOrigin: 'stored',
         skillPackage: { files: { 'SKILL.md': 'prompt', 'references/A.md': 'ref' }, instructions: 'prompt', frontmatter: {} } })
       const args = { workspaceOwnerId: 'ws-1', actorId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0', stage: 'script_rewrite' as const, forceRerun: true }
-      await runBatchItemStage({ ...args, stageParamsOverride: { replaceProduct: false, targetDurationSec: beats.length * 12 } })
+      await runBatchItemStage({ ...args, stageParamsOverride: { replaceProduct: false, isCommerceVideo: true, selectedSourceProducts: ['清香蒸炒酱'], targetDurationSec: beats.length * 12 } })
       const { payload, id } = db.tasks[0]
       llmMock.runModelGatewayTextCompletion.mockResolvedValueOnce({ content: JSON.stringify(long ? { propRenameMap: { 清香蒸炒酱: '老鸭汤' } } : { scenes: [scene('老鸭汤')] }) })
       const done = await runBatchItemStage({ ...args, taskId: id, executionKey: payload.executionKey, stageParamsOverride: payload.stageParamsOverride })
@@ -2581,6 +2584,8 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
       await runBatchItemStage({
         ...args,
         stageParamsOverride: {
+          isCommerceVideo: true,
+          selectedSourceProducts: ['紫菜虾皮汤料罐'],
           packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '' },
         } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
       })
@@ -2625,6 +2630,8 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
       await runBatchItemStage({
         ...args,
         stageParamsOverride: {
+          isCommerceVideo: true,
+          selectedSourceProducts: ['紫菜虾皮汤料罐'],
           packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '' },
         } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
       })
@@ -2668,6 +2675,8 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
         ...args,
         forceRerun: true,
         stageParamsOverride: {
+          isCommerceVideo: true,
+          selectedSourceProducts: ['紫菜虾皮汤料罐'],
           bibleProtectionResolution: { mode: 'restore' },
           packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '' },
         } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
@@ -2682,6 +2691,289 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
       expect(resumedRes.outcome).toBe('waiting_review')
       expect(bibleCallsOnResume).toBe(0)
       expect(resumedRes.item.stageOutputs.packageReports?.script_rewrite?.pendingBibleProtection).toBeUndefined()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('normalizes stagingPlan[*].handoff without extra LLM calls and retries bible_structure_repair once when missing', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const beats = Array.from({ length: 20 }, (_, i) => ({
+        beatIndex: i + 1,
+        visualAction: `林小川拿起保温杯第${i + 1}拍`,
+        dialogue: '林小川：进屋坐坐吧',
+        durationSec: 12,
+      }))
+      const makeItem = () => itemRow(0, {
+        stageOutputs: {
+          script_analysis: { fullScriptText: '旧稿', beats, estimatedDurationSec: 240 },
+        },
+      })
+      const instructions = 'G1 G2 G3 G4\n- 洗稿：references/A.md'
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({
+        ...skill(),
+        persistedPackage: true,
+        packageOrigin: 'stored',
+        skillPackage: { files: { 'SKILL.md': instructions, 'references/A.md': '审核资料' }, instructions, frontmatter: {} },
+      })
+      const args = {
+        workspaceOwnerId: 'ws-1',
+        actorId: 'ws-1',
+        batchRunId: 'run-1',
+        itemId: 'item-0',
+        stage: 'script_rewrite' as const,
+      }
+      const option = { id: 'skill-1', version: 3, paths: [], instruction: '', stagedReview: true, limit: 16 }
+
+      // 1. stagingPlan[*].handoff -> zero bible_structure_repair calls
+      db.items = [makeItem()]
+      db.tasks = []
+      let structureRepairCalls = 0
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const sys = String(messages[0]?.content || '')
+        const usr = String(messages.at(-1)?.content || '')
+        if (sys.includes('总纲结构补正')) {
+          structureRepairCalls += 1
+        }
+        const match = usr.match(/rule 必须逐字对应 (\[.*?\])。/)
+        const gate = usr.match(/(G[1-4]) 第 (\d+) 次审核/)
+        if (match && gate) {
+          const rules = JSON.parse(match[1]) as string[]
+          return {
+            content: JSON.stringify({
+              checks: rules.map((rule, i) => ({
+                rule,
+                scene: gate[1] === 'G3' ? i + 1 : 1,
+                result: 'pass',
+                severity: 'none',
+                finding: `${rule}核验通过`,
+              })),
+            }),
+          }
+        }
+        if (usr.includes('原剧本总览')) {
+          return {
+            content: JSON.stringify({
+              title: '改编',
+              stagingPlan: [
+                { part: 1, handoff: '苏晚已经把花束稳稳交给婆婆' },
+                { part: 2, handoff: '陆沉拎着生日蛋糕推门回家' },
+              ],
+            }),
+          }
+        }
+        return {
+          content: JSON.stringify({
+            scenes: [{ ...scene('林小川拿起保温杯'), dialogue: '林小川：进屋坐坐吧' }],
+          }),
+        }
+      })
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          isCommerceVideo: false,
+          targetDurationSec: 240,
+          packageAgentV2: option,
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const t1 = db.tasks.at(-1)!
+      const r1 = await runBatchItemStage({
+        ...args,
+        taskId: t1.id,
+        executionKey: t1.payload.executionKey,
+        stageParamsOverride: t1.payload.stageParamsOverride,
+      })
+      expect(r1.item.errorMessage).toBeFalsy()
+      expect(r1.outcome).toBe('waiting_review')
+      expect(structureRepairCalls).toBe(0)
+
+      // 2. Missing stagingPlan -> retries bible_structure_repair once; if still missing -> QC_FAILED with exact field
+      db.items = [makeItem()]
+      db.tasks = []
+      structureRepairCalls = 0
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const sys = String(messages[0]?.content || '')
+        const usr = String(messages.at(-1)?.content || '')
+        if (sys.includes('总纲结构补正')) {
+          structureRepairCalls += 1
+          return { content: JSON.stringify({ title: '改编', handoffs: [{ afterPart: 1, state: '仍缺stagingPlan' }] }) }
+        }
+        const match = usr.match(/rule 必须逐字对应 (\[.*?\])。/)
+        const gate = usr.match(/(G[1-4]) 第 (\d+) 次审核/)
+        if (match && gate) {
+          const rules = JSON.parse(match[1]) as string[]
+          return {
+            content: JSON.stringify({
+              checks: rules.map(rule => ({ rule, scene: 1, result: 'pass', severity: 'none', finding: `${rule}核验通过` })),
+            }),
+          }
+        }
+        if (usr.includes('原剧本总览')) {
+          return { content: JSON.stringify({ title: '改编' }) }
+        }
+        return { content: JSON.stringify({ scenes: [scene('林小川拿起保温杯')] }) }
+      })
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          isCommerceVideo: false,
+          targetDurationSec: 240,
+          packageAgentV2: option,
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const t2 = db.tasks.at(-1)!
+      const r2 = await runBatchItemStage({
+        ...args,
+        taskId: t2.id,
+        executionKey: t2.payload.executionKey,
+        stageParamsOverride: t2.payload.stageParamsOverride,
+      })
+      expect(structureRepairCalls).toBe(1)
+      expect(r2.outcome).toBe('failed')
+      expect(r2.item.errorMessage).toContain('stagingPlan')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('handles isCommerceVideo three-way branching and preserves pendingDraft after soft-gate polish failure', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const beats = Array.from({ length: 20 }, (_, i) => ({
+        beatIndex: i + 1,
+        visualAction: `主角手拿清香蒸炒酱第${i + 1}拍`,
+        dialogue: '点小黄车下单清香蒸炒酱',
+        durationSec: 12,
+      }))
+      const makeItem = () => itemRow(0, {
+        stageOutputs: {
+          script_analysis: { fullScriptText: '拿起清香蒸炒酱点小黄车下单', beats, estimatedDurationSec: 240 },
+        },
+      })
+      const instructions = 'G1 G2 G3 G4\n- 洗稿：references/A.md'
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({
+        ...skill(),
+        persistedPackage: true,
+        packageOrigin: 'stored',
+        skillPackage: { files: { 'SKILL.md': instructions, 'references/A.md': '审核资料' }, instructions, frontmatter: {} },
+      })
+      const args = {
+        workspaceOwnerId: 'ws-1',
+        actorId: 'ws-1',
+        batchRunId: 'run-1',
+        itemId: 'item-0',
+        stage: 'script_rewrite' as const,
+      }
+      const option = { id: 'skill-1', version: 3, paths: [], instruction: '', stagedReview: true, limit: 16 }
+
+      // 1. isCommerceVideo === undefined without explicit product does NOT hard-throw QC_FAILED on regex-guessed prop
+      db.items = [makeItem()]
+      db.tasks = []
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const usr = String(messages.at(-1)?.content || '')
+        const match = usr.match(/rule 必须逐字对应 (\[.*?\])。/)
+        const gate = usr.match(/(G[1-4]) 第 (\d+) 次审核/)
+        if (match && gate) {
+          const rules = JSON.parse(match[1]) as string[]
+          return {
+            content: JSON.stringify({
+              checks: rules.map((rule, i) => ({
+                rule,
+                scene: gate[1] === 'G3' ? i + 1 : 1,
+                result: 'pass',
+                severity: 'none',
+                finding: `${rule}核验通过`,
+              })),
+            }),
+          }
+        }
+        if (usr.includes('原剧本总览')) {
+          return {
+            content: JSON.stringify({
+              title: '改编',
+              stagingPlan: '分段规划',
+              handoffs: [{ afterPart: 1, state: '苏晚已经把花束稳稳交给婆婆' }, { afterPart: 2, state: '陆沉拎着生日蛋糕推门回家' }],
+              propRenameMap: { 清香蒸炒酱: '老鸭汤' },
+            }),
+          }
+        }
+        return { content: JSON.stringify({ scenes: [{ ...scene('把老鸭汤端上桌'), dialogue: '林小川：趁热喝' }] }) }
+      })
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: { targetDurationSec: 240, packageAgentV2: option } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const tUndef = db.tasks.at(-1)!
+      const rUndef = await runBatchItemStage({
+        ...args,
+        taskId: tUndef.id,
+        executionKey: tUndef.payload.executionKey,
+        stageParamsOverride: tUndef.payload.stageParamsOverride,
+      })
+      expect(rUndef.item.errorMessage).toBeFalsy()
+      expect(rUndef.outcome).toBe('waiting_review')
+
+      // 2. G3/G4 soft-gate polish (max 1 round) still has P1 -> fails with pendingDraft & pendingEdits preserved
+      db.items = [makeItem()]
+      db.tasks = []
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const usr = String(messages.at(-1)?.content || '')
+        const match = usr.match(/rule 必须逐字对应 (\[.*?\])。/)
+        const gate = usr.match(/(G[1-4]) 第 (\d+) 次审核/)
+        if (match && gate) {
+          const rules = JSON.parse(match[1]) as string[]
+          return {
+            content: JSON.stringify({
+              checks: rules.map((rule, i) => {
+                const isG4Issue = gate[1] === 'G4' && i === 0
+                return {
+                  rule,
+                  scene: gate[1] === 'G3' ? i + 1 : 1,
+                  result: isG4Issue ? 'issue' : 'pass',
+                  severity: isG4Issue ? 'P1' : 'none',
+                  finding: isG4Issue ? '台词略显生硬' : `${rule}核验通过`,
+                }
+              }),
+            }),
+          }
+        }
+        if (usr.includes('可修订指明场次')) {
+          return { content: JSON.stringify({ edits: [{ scene: 1, field: 'dialogue', before: '林小川：趁热喝', after: '林小川：赶紧趁热尝尝' }] }) }
+        }
+        if (usr.includes('原剧本总览')) {
+          return {
+            content: JSON.stringify({
+              title: '改编',
+              stagingPlan: '分段规划',
+              handoffs: [{ afterPart: 1, state: '苏晚已经把花束稳稳交给婆婆' }, { afterPart: 2, state: '陆沉拎着生日蛋糕推门回家' }],
+            }),
+          }
+        }
+        return { content: JSON.stringify({ scenes: [{ ...scene('把菜端上桌'), dialogue: '林小川：趁热喝' }] }) }
+      })
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          isCommerceVideo: false,
+          targetDurationSec: 240,
+          packageAgentV2: option,
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const tSoft = db.tasks.at(-1)!
+      const rSoft = await runBatchItemStage({
+        ...args,
+        taskId: tSoft.id,
+        executionKey: tSoft.payload.executionKey,
+        stageParamsOverride: tSoft.payload.stageParamsOverride,
+      })
+      expect(rSoft.outcome).toBe('failed')
+      const softReport = rSoft.item.stageOutputs.packageReports?.script_rewrite
+      expect(softReport?.pendingDraft?.scenes?.length).toBe(3)
+      expect(rSoft.item.errorMessage).toContain('1 轮定向润色后仍有 P0/P1')
+      expect(softReport?.issues?.length).toBeGreaterThan(0)
     } finally {
       vi.unstubAllEnvs()
     }

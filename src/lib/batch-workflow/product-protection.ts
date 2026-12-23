@@ -1,4 +1,5 @@
 import type { PackageAudit } from './package-agent'
+import type { BatchItemDTO } from './types'
 
 const COMMERCE_STOPWORDS = /^(?:大家|家人|家人们|姐妹|姐妹们|宝宝|宝宝们|朋友|朋友们|直播间|小黄车|购物车|商品链接|购买链接|视频|画面|镜头|价格|原价|优惠|福利|好物|链接|自己|我们|你们|他们)$/
 
@@ -41,6 +42,35 @@ export function originalProducts(source: string) {
     }
   }
   return [...names].filter(n => ![...names].some(other => other !== n && other.includes(n)))
+}
+
+export type Stage2CandidateProp = {
+  name: string
+  description?: string
+  highConfidence: boolean
+}
+
+export function extractStage2CandidateProps(
+  item: Pick<BatchItemDTO, 'inputPayload' | 'stageOutputs'>,
+): Stage2CandidateProp[] {
+  const s1 = item.stageOutputs?.script_analysis
+  const source = s1?.editedScriptText || s1?.fullScriptText || item.inputPayload?.pastedScript || ''
+  const highConfidenceSet = new Set(source ? originalProducts(source) : [])
+  const byName = new Map<string, Stage2CandidateProp>()
+  for (const prop of s1?.props || []) {
+    const name = typeof prop?.name === 'string' ? prop.name.trim() : ''
+    if (!name || byName.has(name)) continue
+    const desc = typeof prop?.description === 'string' && prop.description.trim() ? prop.description.trim() : undefined
+    const highConfidence = highConfidenceSet.has(name)
+      || Array.from(highConfidenceSet).some((n) => n.includes(name) || name.includes(n))
+    byName.set(name, { name, ...(desc ? { description: desc } : {}), highConfidence })
+  }
+  for (const name of highConfidenceSet) {
+    const trimmed = name.trim()
+    if (!trimmed || byName.has(trimmed)) continue
+    byName.set(trimmed, { name: trimmed, highConfidence: true })
+  }
+  return Array.from(byName.values())
 }
 
 

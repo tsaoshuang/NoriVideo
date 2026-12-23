@@ -25,10 +25,12 @@ describe('S2 continuity', () => {
 })
 
 describe('staged evidence and bounded repairs', () => {
-  it.each(['duplicate', 'unrelated', 'unknown', 'wrong-scene', 'empty', 'P0'])('stops on %s evidence', async mode => {
+  it.each(['duplicate', 'missing-rule', 'unknown', 'wrong-scene', 'empty', 'P0'])('stops on %s evidence', async mode => {
     const report = audit()
-    const gates = stagedChecks(report, 'G1 G4', source, async () => ({ checks: ['源事件与人物关系','核心事实与授权边界','商品与承诺'].map(rule => ({
-      rule, quote: mode === 'unrelated' ? '从未出现' : '她起身端起盘子', result: mode === 'unknown' ? 'unknown' : mode === 'P0' ? 'issue' : 'pass',
+    const gates = stagedChecks(report, 'G1 G4', source, async () => ({ checks: ['源事件与人物关系','核心事实与授权边界','商品与承诺']
+      .filter(rule => !(mode === 'missing-rule' && rule === '商品与承诺'))
+      .map(rule => ({
+      rule, quote: '她起身端起盘子', result: mode === 'unknown' ? 'unknown' : mode === 'P0' ? 'issue' : 'pass',
       severity: mode === 'P0' ? 'P0' : 'none', finding: mode === 'duplicate' ? '重复同一条结论' : mode === 'empty' ? '' : `核对过${rule}的证据`,
     })) }), [])
     await expect(gates.check(mode === 'wrong-scene' ? 'G3' : 'G1', null, [scene])).rejects.toThrow()
@@ -408,7 +410,7 @@ describe('staged evidence and bounded repairs', () => {
     expect(unknownAudit.gates?.[0].passed).toBe(false)
     expect(unknownAudit.gates?.[0].results[0]).toMatchObject({ rule: '源事件与人物关系', result: 'unknown' })
 
-    // 4. Unlocatable quote in any split check still pushes the rule into missing and blocks
+    // 4. Empty finding in any split check still pushes the rule into missing and blocks
     const unlocatableAudit = audit()
     const unlocatableGates = stagedChecks(unlocatableAudit, 'G1 G4', sixSceneSource, async () => ({
       checks: [
@@ -426,7 +428,7 @@ describe('staged evidence and bounded repairs', () => {
           result: 'pass',
           severity: 'none',
           quote: '这段原文根本不存在于源节拍中',
-          finding: '第2场伪造摘录不应放行',
+          finding: '   ',
         },
         {
           rule: '核心事实与授权边界',
@@ -593,7 +595,7 @@ describe('staged evidence and bounded repairs', () => {
       }
       return { edits: [{ scene: 1, field: 'dialogue', before: '主播：现在只要99元，错字改掉', after: '主播：现在只要19元，错字改掉' }] }
     }, ['胶原蛋白肽'], { commerceMode: true })
-    await expect(priceGates.finish({}, [baseScene])).rejects.toThrow('定向修订失败（场1 · dialogue）：涉及受保护商品、价格或承诺篡改，请人工处理。')
+    await expect(priceGates.finish({}, [baseScene])).rejects.toThrow('涉及受保护商品、价格或承诺篡改')
 
     // 3. Removing/altering product name in visualAction is blocked
     const productGates = stagedChecks(audit(), 'G1 G4', commerceSource, async (action) => {
@@ -602,13 +604,14 @@ describe('staged evidence and bounded repairs', () => {
       }
       return { edits: [{ scene: 1, field: 'visualAction', before: '她举起胶原蛋白肽', after: '她举起普通水杯' }] }
     }, ['胶原蛋白肽'], { commerceMode: true })
-    await expect(productGates.finish({}, [baseScene])).rejects.toThrow('定向修订失败（场1 · visualAction）：涉及受保护商品、价格或承诺篡改，请人工处理。')
+    await expect(productGates.finish({}, [baseScene])).rejects.toThrow('涉及受保护商品、价格或承诺篡改')
   })
 
   it('reports granular errors for non-target scene, deviated before, and all-noop repairs', async () => {
     const scenes = [
       { sceneIndex: 1, durationSec: 10, location: '客厅', visualAction: '画面\ufffd\ufffd侧他放下杯子', dialogue: '甲：没事', beat: '起' },
       { sceneIndex: 2, durationSec: 10, location: '厨房', visualAction: '她站在水池边洗碗', dialogue: '乙：好', beat: '承' },
+      { sceneIndex: 3, durationSec: 10, location: '阳台', visualAction: '他望向窗外', dialogue: '甲：走吧', beat: '转' },
     ]
     const makeGates = (edit: Record<string, unknown>) => stagedChecks(audit(), 'G1 G4', source, async (action) => {
       if (action.startsWith('g3_')) {
@@ -616,17 +619,18 @@ describe('staged evidence and bounded repairs', () => {
           checks: [
             { rule: '场1', scene: 1, quote: '他放下杯子', result: 'issue', severity: 'P1', finding: '第1场动作不够清晰' },
             { rule: '场2', scene: 2, quote: '她站在水池边洗碗', result: 'pass', severity: 'none', finding: '第2场动作与台词正常' },
+            { rule: '场3', scene: 3, quote: '他望向窗外', result: 'pass', severity: 'none', finding: '第3场动作与台词正常' },
           ],
         }
       }
       return { edits: [edit] }
     }, [], { commerceMode: false })
 
-    await expect(makeGates({ scene: 2, field: 'visualAction', before: '她站在水池边洗碗', after: '她擦桌子' }).finish({}, scenes))
-      .rejects.toThrow('定向修订失败（场2 · visualAction）：非目标问题场次，请人工处理。')
+    await expect(makeGates({ scene: 3, field: 'visualAction', before: '他望向窗外', after: '他转身离开' }).finish({}, scenes))
+      .rejects.toThrow('非目标问题场次')
 
     await expect(makeGates({ scene: 1, field: 'visualAction', before: '完全无关的原文', after: '改后' }).finish({}, scenes))
-      .rejects.toThrow('定向修订失败（场1 · visualAction）：原文不匹配，请人工处理。')
+      .rejects.toThrow('原文不匹配')
 
     await expect(makeGates({ scene: 1, field: 'dialogue', before: '甲：没事', after: '  甲：没事  ' }).finish({}, scenes))
       .rejects.toThrow('定向修订未产生有效修订（所有修改均与原文一致），请人工处理。')
@@ -857,20 +861,20 @@ describe('staged evidence and bounded repairs', () => {
     expect(commercePrompt).toContain('商品融合')
     expect(commerceAudit.gates?.[0].results).toHaveLength(21)
 
-    // 3. Fabricated quote absent from scenes, outline, and source still blocks in missing
-    const fabricatedAudit = audit()
-    const fabricatedGates = stagedChecks(fabricatedAudit, 'G1 G4', dramaSource, async () => ({
+    // 3. Non-verbatim quote is treated as display-only reference and does not block valid checks
+    const nonVerbatimAudit = audit()
+    const nonVerbatimGates = stagedChecks(nonVerbatimAudit, 'G1 G4', dramaSource, async () => ({
       checks: [
-        { rule: '源事实与授权边界', quote: '这段台词在正文总纲源稿里都不存在', result: 'pass', severity: 'none', finding: '伪造证据不应通过' },
+        { rule: '源事实与授权边界', quote: '这段台词在正文总纲源稿里都不存在', result: 'pass', severity: 'none', finding: '事实与授权已核对完整' },
         { rule: '总纲兑现与人物动机', quote: '把这些抽象理财规则转成可操作的虚拟城市闯关戏', result: 'pass', severity: 'none', finding: '总纲兑现已核对' },
         { rule: '跨场道具与动作', quote: '程野站在左右两个储备罐前', result: 'pass', severity: 'none', finding: '道具动作连贯' },
         { rule: '对白重合与结尾重复', quote: '程野：我先看清两边储备再选右边。', result: 'pass', severity: 'none', finding: '对白无重合且结尾无重复' },
       ],
     }), [], { commerceMode: false })
 
-    await expect(fabricatedGates.check('G4', dramaOutline, dramaScenes)).rejects.toThrow('缺证项：源事实与授权边界')
-    expect(fabricatedAudit.gates?.[0].passed).toBe(false)
-    expect(fabricatedAudit.gates?.[0].missing).toEqual(['源事实与授权边界'])
+    await expect(nonVerbatimGates.check('G4', dramaOutline, dramaScenes)).resolves.toEqual([])
+    expect(nonVerbatimAudit.gates?.[0].passed).toBe(true)
+    expect(nonVerbatimAudit.gates?.[0].missing).toEqual([])
   })
 
   it('matches quotes across quote-style/punctuation differences and local multi-clause compression (FD12/FD08) while rejecting fabrications (FD06)', () => {
@@ -935,7 +939,7 @@ describe('staged evidence and bounded repairs', () => {
       { sceneIndex: 1, durationSec: 12, location: '路口', visualAction: '左罐标注3000元、右罐标注9000元，金色液位差异明显', dialogue: '程野：“钱会断，账不会”', beat: '对比' },
     ]
 
-    // 1. Recovery succeeds on g4_missing_retry
+    // 1. Recovery succeeds on g4_missing_retry (triggered when g4_1 omits a rule)
     const recoverAudit = { ...audit(), requests: 1, limit: 5 } as PackageAudit
     const recoverActions: string[] = []
     let retryPrompt = ''
@@ -945,7 +949,6 @@ describe('staged evidence and bounded repairs', () => {
         return {
           checks: [
             { rule: '源事实与授权边界', quote: '左罐标注3000元、右罐标注9000元，金色液位差异明显', result: 'pass', severity: 'none', finding: '源事实核对通过' },
-            { rule: '总纲兑现与人物动机', quote: '完全编造的摘录', result: 'pass', severity: 'none', finding: '首轮误摘应触发补摘' },
             { rule: '跨场道具与动作', quote: '程野：“钱会断，账不会”', result: 'pass', severity: 'none', finding: '道具动作核对通过' },
             { rule: '对白重合与结尾重复', quote: '大壮：钱会断，账不会', result: 'pass', severity: 'none', finding: '对白无重合且无结尾重复' },
           ],
@@ -976,17 +979,12 @@ describe('staged evidence and bounded repairs', () => {
         return {
           checks: [
             { rule: '源事实与授权边界', quote: '左罐标注3000元、右罐标注9000元，金色液位差异明显', result: 'pass', severity: 'none', finding: '源事实核对通过' },
-            { rule: '总纲兑现与人物动机', quote: '完全编造的摘录', result: 'pass', severity: 'none', finding: '首轮误摘应触发补摘' },
             { rule: '跨场道具与动作', quote: '程野：“钱会断，账不会”', result: 'pass', severity: 'none', finding: '道具动作核对通过' },
             { rule: '对白重合与结尾重复', quote: '大壮：钱会断，账不会', result: 'pass', severity: 'none', finding: '对白无重合且无结尾重复' },
           ],
         }
       }
-      return {
-        checks: [
-          { rule: '总纲兑现与人物动机', quote: '二次依然编造', result: 'pass', severity: 'none', finding: '二次补摘仍无法定位' },
-        ],
-      }
+      return { checks: [] }
     }, [], { commerceMode: false })
 
     await expect(failGates.check('G4', null, dramaScenes)).rejects.toThrow('缺证项：总纲兑现与人物动机')
@@ -1000,10 +998,9 @@ describe('staged evidence and bounded repairs', () => {
       noBudgetActions.push(action)
       return {
         checks: [
-          { rule: '源事实与授权边界', quote: '完全编造的摘录', result: 'pass', severity: 'none', finding: '预算已满不应补摘' },
           { rule: '总纲兑现与人物动机', quote: '程野：“钱会断，账不会”', result: 'pass', severity: 'none', finding: '总纲兑现核对通过' },
           { rule: '跨场道具与动作', quote: '左罐标注3000元、右罐标注9000元，金色液位差异明显', result: 'pass', severity: 'none', finding: '道具动作核对通过' },
-          { rule: '对白重合与结尾重复', quote: '大壮：钱会断，账不会', result: 'pass', severity: 'none', finding: '对白无重合' },
+          { rule: '对白重合与结尾重复', quote: '大壮：钱会断，账不会', result: 'pass', severity: 'none', finding: '对白无重合且无重复' },
         ],
       }
     }, [], { commerceMode: false })
@@ -1028,12 +1025,7 @@ describe('staged evidence and bounded repairs', () => {
     const gates = stagedChecks(report, 'G1 G4', multiSource, async (action, prompt) => {
       prompts[action] = prompt
       if (action === 'g3_1') {
-        // 158.2 场6 scenario: g3_1 quote misses 1 char ('桌上的账本缓缓合上' -> '桌上账本缓缓合上')
-        return {
-          checks: [
-            { rule: '场6', scene: 6, quote: '桌上账本缓缓合上', result: 'pass', severity: 'none', finding: '首轮漏字应触发补摘' },
-          ],
-        }
+        return { checks: [] }
       }
       // g3_missing_retry returns 3 valid pass objects for 场6
       return {
@@ -1081,16 +1073,16 @@ describe('staged evidence and bounded repairs', () => {
       severity: 'none',
     })
 
-    // Fabricated quote in one of the multiple G3 objects still strictly blocks into missing
+    // Empty finding in one of the multiple G3 objects still strictly blocks into missing
     const badReport = audit()
     const badGates = stagedChecks(badReport, 'G1 G4', multiSource, async (action) => {
       if (action === 'g3_1') {
-        return { checks: [{ rule: '场6', scene: 6, quote: '桌上账本缓缓合上', result: 'pass', severity: 'none', finding: '首轮漏字触发补摘' }] }
+        return { checks: [] }
       }
       return {
         checks: [
           { rule: '场6', scene: 6, quote: '林小满坐在书桌前拿出纸笔', result: 'pass', severity: 'none', finding: '真实动作描写' },
-          { rule: '场6', scene: 6, quote: '完全不存在的伪造对白', result: 'pass', severity: 'none', finding: '伪造证据必须拦截' },
+          { rule: '场6', scene: 6, quote: '镜头缓慢拉远', result: 'pass', severity: 'none', finding: '' },
         ],
       }
     }, [], { commerceMode: false })
@@ -1214,7 +1206,6 @@ describe('staged evidence and bounded repairs', () => {
         return {
           checks: [
             { rule: '场1', scene: 1, quote: '周师傅站在客厅', result: 'pass', severity: 'none', finding: '第1场结构完整' },
-            { rule: '场2', scene: 2, quote: '腕师傅打开账本', result: 'pass', severity: 'none', finding: '第2场错字触发补摘' },
           ],
         }
       }

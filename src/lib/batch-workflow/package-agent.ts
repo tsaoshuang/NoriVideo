@@ -4,7 +4,7 @@ import { boardScenes } from './board-source'
 import { resolveReuse, shotWarnings, stageConflict, type AssetReuse } from './stage-integrity'
 import { calls, digest, inspect } from '../skill-agent/runtime.mjs'
 import { convert } from '../skill-agent/artifacts.mjs'
-import { inspectRequiredReferences } from './stage-engine'
+import { inspectRequiredReferences, selectReferencesForScriptRewriteStep, classifyScriptRewriteAction } from './stage-engine'
 import { nativePackagePrompt, skillGuide } from './skill-guide'
 import { adaptStageRows, PackageFormatError } from './skill-output'
 import { repairCandidates } from './board-repair'
@@ -42,6 +42,7 @@ export type PackageAudit = {
   preloaded: string[]
   routePaths?: string[]
   stagedReview?: boolean
+  commerceMode?: boolean
   gates?: import('./rewrite-gates').GateRecord[]
   pendingDraft?: RewrittenScriptArtifact
   pendingEdits?: PendingGateEdit[]
@@ -70,6 +71,7 @@ export type PackageAudit = {
 export type PackageSession = {
   audit: PackageAudit
   prompt: string
+  guide?: ReturnType<typeof skillGuide>
   files: Record<string, string>
   stopped: boolean
   paused: boolean
@@ -323,6 +325,7 @@ export function preparePackageSession(
     files,
     stopped: false,
     paused: false,
+    ...(guide ? { guide } : {}),
     prompt: guide ? nativePackagePrompt(stage,body,guide,audit.instruction) : `${body}\n可用资料 ${JSON.stringify(Object.keys(files))}\n只允许只读工具。需要时单独输出 {"tool":"read_skill_file","args":{"path":"资料路径"}} 或 list_skill_files、search_skill_files(query)。禁止执行脚本。请遵照本批场次、输出契约和确认稿。需要确认时用 ask_user(question)。\n人工补充要求：${audit.instruction}`,
   }
   sessions.set(skill, session)
@@ -334,17 +337,49 @@ export function packageContextKey(value:unknown) {
     ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v))
 }
 
-export function packagePrompt(session: PackageSession, system: string) {
+export function packagePrompt(session: PackageSession, system: string, action?: string) {
+  const step = session.stage === 'script_rewrite' ? classifyScriptRewriteAction(action) : 'other'
+  if (step !== 'other' && session.audit.preloaded.length > 4) {
+    const selectedPaths = selectReferencesForScriptRewriteStep(
+      session.audit.preloaded,
+      step,
+      session.audit.commerceMode ?? true,
+    )
+    const maxTotalChars = step === 'chunk' ? 36000 : 48000
+    const skillCap = step === 'chunk' ? 12000 : 18000
+    let usedChars = 0
+    const sections: string[] = []
+    for (const path of selectedPaths) {
+      const raw = session.files[path]
+      if (typeof raw !== 'string' || !raw.trim()) continue
+      const content = path === 'SKILL.md' && raw.length > skillCap ? raw.slice(0, skillCap) : raw
+      if (usedChars + content.length > maxTotalChars && sections.length > 0) break
+      sections.push(`【${path}】\n${content}`)
+      usedChars += content.length
+    }
+    const stepBody = sections.join('\n')
+    if (session.audit.contractVersion && session.guide) {
+      return system + '\n' + nativePackagePrompt(session.stage, stepBody, session.guide, session.audit.instruction)
+    }
+    const main = session.files['SKILL.md']
+    const instructions = main.replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, '').trim()
+    const baseSystem =
+      instructions && system.includes(instructions)
+        ? system.replace(instructions, '（见下方原始 SKILL.md）')
+        : system
+    const toolSuffix = `${stepBody}\n可用资料 ${JSON.stringify(Object.keys(session.files))}\n只允许只读工具。需要时单独输出 {"tool":"read_skill_file","args":{"path":"资料路径"}} 或 list_skill_files、search_skill_files(query)。禁止执行脚本。请遵照本批场次、输出契约和确认稿。需要确认时用 ask_user(question)。\n人工补充要求：${session.audit.instruction}`
+    return baseSystem + '\n' + toolSuffix
+  }
+
   if (session.audit.contractVersion) return system + '\n' + session.prompt
   const main = session.files['SKILL.md']
   const instructions = main.replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, '').trim()
-  return (
-    (instructions && system.includes(instructions)
+  const baseSystem =
+    instructions && system.includes(instructions)
       ? system.replace(instructions, '（见下方原始 SKILL.md）')
-      : system) +
-    '\n' +
-    session.prompt
-  )
+      : system
+
+  return baseSystem + '\n' + session.prompt
 }
 export async function runPackageRequest(
   session: PackageSession,

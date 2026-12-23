@@ -2174,6 +2174,15 @@ export function BatchWorkflowClient({
         if ('replaceProduct' in s2Override && s2Override.replaceProduct !== prevS2?.replaceProduct) {
           patchS2.replaceProduct = s2Override.replaceProduct
         }
+        if ('isCommerceVideo' in s2Override && s2Override.isCommerceVideo !== prevS2?.isCommerceVideo) {
+          patchS2.isCommerceVideo = s2Override.isCommerceVideo
+        }
+        if (
+          'selectedSourceProducts' in s2Override
+          && JSON.stringify(s2Override.selectedSourceProducts ?? []) !== JSON.stringify(prevS2?.selectedSourceProducts ?? [])
+        ) {
+          patchS2.selectedSourceProducts = s2Override.selectedSourceProducts
+        }
         if (s2Override.replaceProduct === true && s2Override.productBrief?.productName !== prevS2?.productBrief?.productName) {
           patchS2.productBrief = s2Override.productBrief
         } else if (s2Override.replaceProduct === false && prevS2?.productBrief?.productName) {

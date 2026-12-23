@@ -132,21 +132,33 @@ describe('Stage2ScriptRewriteView product replacement UI', () => {
       onNotify: vi.fn(),
     }
 
+    const dramaHtml = renderToStaticMarkup(
+      <Stage2ScriptRewriteView
+        {...baseProps}
+        stageParams={{ isCommerceVideo: false }}
+      />,
+    )
+    expect(dramaHtml).toContain('data-testid="wf-s2-commerce-no"')
+    expect(dramaHtml).toContain('data-testid="wf-s2-commerce-yes"')
+    expect(dramaHtml).not.toContain('data-testid="wf-s2-commerce-panel"')
+
     const offHtml = renderToStaticMarkup(
       <Stage2ScriptRewriteView
         {...baseProps}
-        stageParams={{ replaceProduct: false }}
+        stageParams={{ isCommerceVideo: true, replaceProduct: false }}
       />,
     )
+    expect(offHtml).toContain('data-testid="wf-s2-commerce-panel"')
     expect(offHtml).toContain('data-testid="wf-s2-replace-product-no"')
     expect(offHtml).toContain('data-testid="wf-s2-replace-product-yes"')
-    expect(offHtml).toContain('替换商品')
+    expect(offHtml).toContain('替换为新商品')
     expect(offHtml).not.toContain('data-testid="wf-s2-replace-product-input"')
 
     const onHtml = renderToStaticMarkup(
       <Stage2ScriptRewriteView
         {...baseProps}
         stageParams={{
+          isCommerceVideo: true,
           replaceProduct: true,
           productBrief: { productName: '深海鱼油软胶囊' },
         }}

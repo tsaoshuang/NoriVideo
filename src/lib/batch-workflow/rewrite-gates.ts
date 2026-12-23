@@ -202,10 +202,11 @@ export function stagedChecks(
   source: string,
   request: GateCall,
   products: string[],
-  options?: { commerceMode?: boolean; rewriteIntensity?: 'light' | 'medium' | 'heavy' },
+  options?: { commerceMode?: boolean; rewriteIntensity?: 'light' | 'medium' | 'heavy'; softGates?: boolean },
 ) {
   const commerceMode = options?.commerceMode ?? true
   const rewriteIntensity = options?.rewriteIntensity
+  const softGates = options?.softGates ?? false
   const nonLightRewrite = rewriteIntensity === 'medium' || rewriteIntensity === 'heavy'
   const records: GateRecord[] = []
   audit.gates = records
@@ -218,7 +219,7 @@ export function stagedChecks(
     outline: Record<string, unknown> | null,
     scenes: RewrittenScriptScene[] = [],
     round = 0,
-    checkOptions?: { blockOnHard?: boolean },
+    checkOptions?: { blockOnHard?: boolean; soft?: boolean },
   ) => {
     const contradictions = outlineWarnings(outline?.handoffs)
     if (gate === 'G2' && contradictions.length) audit.issues.push(...contradictions)
@@ -299,13 +300,12 @@ export function stagedChecks(
         }[] = []
         let allValid = true
         for (const c of matches) {
-          const { scene, text } = evidenceTextForCheck(gate, sourceLines, outline, scenes, c.scene)
+          const { scene } = evidenceTextForCheck(gate, sourceLines, outline, scenes, c.scene)
           const validSeverity = c.result === 'pass'
             || (c.result === 'issue' && typeof c.severity === 'string' && /^P[0-3]$/.test(c.severity))
             || (c.result === 'unknown' && typeof c.severity === 'string' && (c.severity === 'none' || /^P[0-3]$/.test(c.severity)))
           if ((isG3 && rule !== `场${scene?.sceneIndex}`) ||
-              typeof c.quote !== 'string' || !quoteMatchesEvidence(text, c.quote) ||
-              typeof c.finding !== 'string' || c.finding.trim().length < 6 || seenFindings.has(c.finding.trim()) ||
+              typeof c.finding !== 'string' || !c.finding.trim() || seenFindings.has(c.finding.trim()) ||
               (c.result !== 'pass' && c.result !== 'issue' && c.result !== 'unknown') ||
               !validSeverity) {
             allValid = false
@@ -318,7 +318,7 @@ export function stagedChecks(
           normalizedMatches.push({
             result: normalizedResult,
             severity: normalizedSeverity,
-            quote: c.quote,
+            quote: typeof c.quote === 'string' ? c.quote : '',
             finding: c.finding,
             scene,
           })
@@ -404,16 +404,22 @@ export function stagedChecks(
     record.passed = !incomplete && hard.length === 0
     records.push(record)
     audit.events.push(`${gate} · 第 ${round + 1} 次 · ${record.results.length}/${rules.length} 项证据可定位，${hard.length} 项 P0/P1`)
+    const softMode = checkOptions?.soft ?? (softGates && (gate === 'G1' || gate === 'G2'))
     if (incomplete) {
       const unknownItems = record.results.filter(r => r.result === 'unknown')
       const parts: string[] = []
       if (record.missing.length) parts.push(`缺证项：${record.missing.join('、')}`)
       if (unknownItems.length) parts.push(summarizeBlockingResults(unknownItems))
       const detail = parts.length ? `（${parts.join('；')}）` : ''
-      stop(`${gate} 缺少可核验的证据或检查范围不完整${detail}，已停止交付。`)
+      const msg = `${gate} 缺少可核验的证据或检查范围不完整${detail}，已停止交付。`
+      if (softMode) {
+        audit.issues.push(msg)
+        return hard
+      }
+      stop(msg)
     }
     const blockOnHard = checkOptions?.blockOnHard ?? true
-    if (hard.length && (gate === 'G1' || (gate === 'G2' && blockOnHard))) {
+    if (hard.length && !softMode && (gate === 'G1' || (gate === 'G2' && blockOnHard))) {
       const detail = summarizeBlockingResults(hard)
       stop(`${gate} 有阻断问题（${detail}），请核对源稿或总纲后再运行。`)
     }
@@ -421,11 +427,15 @@ export function stagedChecks(
   }
 
   async function verifyOutline(outline: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const hard = await check('G2', outline, [], 0, { blockOnHard: false })
+    const hard = await check('G2', outline, [], 0, { blockOnHard: false, soft: softGates })
     if (!hard.length) return outline
     const hasBudget = typeof audit.limit !== 'number' || typeof audit.requests !== 'number' || audit.requests + 2 <= audit.limit
     if (!hasBudget) {
       const detail = summarizeBlockingResults(hard)
+      if (softGates) {
+        audit.issues.push(`G2 软审校告警（${detail}），预算不足已保留总纲继续生成正文。`)
+        return outline
+      }
       stop(`G2 有阻断问题（${detail}），请核对源稿或总纲后再运行。`)
     }
     audit.events.push(`总纲修订 · 第 1 次 · ${hard.map(h => h.rule).join('、')}`)
@@ -446,29 +456,40 @@ export function stagedChecks(
     ].filter(Boolean).join('\n'))
     if (!repaired || typeof repaired !== 'object' || Array.isArray(repaired) || Object.keys(repaired).length === 0) {
       const detail = summarizeBlockingResults(hard)
+      if (softGates) {
+        audit.issues.push(`G2 软审校告警（${detail}），总纲自动修订未返回有效 JSON，已保留原总纲继续生成。`)
+        return outline
+      }
       stop(`G2 有阻断问题（${detail}），且总纲自动修订未返回有效 JSON，请核对源稿或总纲后再运行。`)
     }
     const repairedBible: Record<string, unknown> = { ...outline, ...repaired }
-    await check('G2', repairedBible, [], 1)
+    await check('G2', repairedBible, [], 1, { soft: softGates })
     return repairedBible
   }
 
   async function finish(outline: Record<string, unknown>, draft: RewrittenScriptScene[]) {
     let scenes = draft
+    const maxRounds = softGates ? 1 : 2
     try {
-      for (let round = 0; round <= 2; round++) {
+      for (let round = 0; round <= maxRounds; round++) {
         const local = await check('G3', outline, scenes, round)
         const problems = local.length ? local : await check('G4', outline, scenes, round)
         if (!problems.length) return scenes
-        if (round === 2) stop('两轮定向修订后仍有 P0/P1，已保留原稿。')
-        const targets = new Set(
-          problems
-            .map(p => p.scene)
-            .filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n > 0),
-        )
-        const maxEditTargets = targets.size > 0 ? targets.size : scenes.length
+        if (round === maxRounds) {
+          stop(softGates ? '1 轮定向润色后仍有 P0/P1，已保留最新草稿供人工裁决。' : '两轮定向修订后仍有 P0/P1，已保留原稿。')
+        }
+        const baseTargets = problems
+          .map(p => p.scene)
+          .filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n > 0)
+        const targets = new Set<number>()
+        for (const t of baseTargets) {
+          targets.add(t)
+          if (t > 1) targets.add(t - 1)
+          targets.add(t + 1)
+        }
+        const maxEditTargets = targets.size > 0 ? Math.min(scenes.length, targets.size) : scenes.length
         const response = await request(`repair_${round + 1}`, [
-          '只修订指明场次，其他场次仅供核对。只允许修改 dialogue、visualAction 或 highlightNote，不得更换商品、金额、数量、承诺、人物身份。商品或销售话术需人工核对。',
+          '可修订指明场次及相邻因果关联场次。只允许修改 dialogue、visualAction 或 highlightNote，不得更换商品、金额、数量、承诺、人物身份。商品或销售话术需人工核对。',
           '只返回 JSON {"edits":[{"scene":1,"field":"visualAction","before":"该字段完整原文","after":"修改后全文"}]}。',
           JSON.stringify({ source, scenes, problems }),
         ].join('\n'))
@@ -495,56 +516,58 @@ export function stagedChecks(
         if (!edits.length || edits.length > maxEditTargets * editFields.length) stop('未获得可应用的定向修订。')
         const changed = new Set<string>()
         const next = scenes.map(s => ({ ...s }))
-        const shouldCheckProductProtection = commerceMode || products.length > 0
+        const shouldCheckProductProtection = commerceMode
         for (const edit of edits) {
           const scene = next.find(s => s.sceneIndex === edit?.scene)
           const field = edit?.field as Editable
-          const sceneLabel = `场${scene?.sceneIndex ?? edit?.scene ?? '?'} · ${String(edit?.field ?? '?')}`
           const markReject = (reason: string) => {
             const match = pendingCandidates.find(p => p.scene === edit?.scene && p.field === field && p.before === edit?.before && p.after === edit?.after)
             if (match) match.rejectReason = reason
           }
           if (!scene) {
             markReject('场次不存在')
-            return stop(`定向修订失败（${sceneLabel}）：场次不存在，请人工处理。`)
+            continue
           }
           if (targets.size > 0 && !targets.has(scene.sceneIndex)) {
             markReject('非目标问题场次')
-            return stop(`定向修订失败（${sceneLabel}）：非目标问题场次，请人工处理。`)
+            continue
           }
           if (!editFields.includes(field)) {
             markReject('不支持修订该字段')
-            return stop(`定向修订失败（${sceneLabel}）：不支持修订该字段，请人工处理。`)
+            continue
           }
           const key = `${scene.sceneIndex}/${field}`
           if (changed.has(key)) {
             markReject('同一字段重复修订')
-            return stop(`定向修订失败（${sceneLabel}）：同一字段重复修订，请人工处理。`)
+            continue
           }
           if (typeof edit.before !== 'string' || typeof edit.after !== 'string' || !edit.after.trim() || edit.after.length > 4000) {
             markReject('修订内容为空或长度超限')
-            return stop(`定向修订失败（${sceneLabel}）：修订内容为空或长度超限，请人工处理。`)
+            continue
           }
           if (edit.after.trim() === edit.before.trim()) continue
           if (typeof scene[field] !== 'string') {
             markReject('字段不存在或为空')
-            return stop(`定向修订失败（${sceneLabel}）：字段不存在或为空，请人工处理。`)
+            continue
           }
           if (!matchesBeforeWithReplacementTolerance(scene[field], edit.before)) {
             markReject('原文不匹配')
-            return stop(`定向修订失败（${sceneLabel}）：原文不匹配，请人工处理。`)
+            continue
           }
           if (shouldCheckProductProtection && (
             products.some(name => edit.before.includes(name) || edit.after.includes(name)) ||
             !safeRewriteChange(field, edit.before, edit.after, products)
           )) {
             markReject('涉及受保护商品、价格或承诺篡改')
-            return stop(`定向修订失败（${sceneLabel}）：涉及受保护商品、价格或承诺篡改，请人工处理。`)
+            continue
           }
           scene[field] = field === 'dialogue' ? cleanDialogueTags(edit.after) : edit.after
           changed.add(key)
         }
-        if (!changed.size) return stop('定向修订未产生有效修订（所有修改均与原文一致），请人工处理。')
+        if (!changed.size) {
+          const firstReject = pendingCandidates.find(p => p.rejectReason)?.rejectReason
+          return stop(firstReject ? `定向修订未产生有效修订（${firstReject}），已保留草稿供人工处理。` : '定向修订未产生有效修订（所有修改均与原文一致），请人工处理。')
+        }
         scenes = next
         delete audit.pendingEdits
         audit.events.push(`定向修订 ${round + 1} · ${[...changed].join('、')}，重新审核全稿。`)

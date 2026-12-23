@@ -159,6 +159,17 @@ export const POST = apiHandler(async (
       throw new ApiError('INVALID_PARAMS', { message: 'bibleProtectionResolution 参数无效。' })
     }
   }
+  if (override.isCommerceVideo !== undefined && typeof override.isCommerceVideo !== 'boolean') {
+    throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.isCommerceVideo 必须为布尔值。' })
+  }
+  if (
+    override.selectedSourceProducts !== undefined
+    && (!Array.isArray(override.selectedSourceProducts)
+      || override.selectedSourceProducts.length > 20
+      || override.selectedSourceProducts.some((v) => typeof v !== 'string' || !v.trim() || v.trim().length > 80))
+  ) {
+    throw new ApiError('INVALID_PARAMS', { message: 'stageParamsOverride.selectedSourceProducts 必须为最多 20 项的非空字符串数组（每项不超过 80 字）。' })
+  }
   const packageOptions = override.packageAgentV2
   const options = isPlainObject(packageOptions) ? packageOptions : {}
   if (!admin && body.stage === 'storyboard' && ['modelKey','textModelKey','videoModelKey','modelConfig','skillId','skillSlug','skillSource','systemPrompt','paths'].some(k => k in override || k in body)) {
