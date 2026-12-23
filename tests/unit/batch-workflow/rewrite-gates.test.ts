@@ -270,11 +270,14 @@ describe('staged evidence and bounded repairs', () => {
     await expect(gates.check('G3', null, [scene])).resolves.toEqual([])
     await expect(gates.check('G4', null, [scene])).resolves.toEqual([])
 
-    for (const action of ['g1_1', 'g2_1', 'g4_1']) {
+    for (const action of ['g1_1', 'g2_1']) {
       expect(prompts[action]).not.toContain('"scene":1')
       expect(prompts[action]).toContain('checks 数组必须与 rules 一一对应')
       expect(prompts[action]).toContain('每条 rule 仅输出 1 个对象，不要按场次拆分同一条 rule')
     }
+    expect(prompts.g4_1).toContain('"scene":1')
+    expect(prompts.g4_1).toContain('scene 为可选整数场号')
+    expect(prompts.g4_1).toContain('checks 数组必须与 rules 一一对应')
     expect(prompts.g3_1).toContain('"scene":1')
     expect(prompts.g3_1).not.toContain('不要按场次拆分同一条 rule')
   })
@@ -1095,5 +1098,101 @@ describe('staged evidence and bounded repairs', () => {
     await expect(badGates.check('G3', null, [scene6])).rejects.toThrow('缺证项：场6')
     expect(badReport.gates?.[0].passed).toBe(false)
     expect(badReport.gates?.[0].missing).toEqual(['场6'])
+  })
+
+  it('allows repair when G4 problems omit scene numbers (Set {} instead of Set { undefined }) and preserves pendingGateScenes/pendingEdits on repair failure', async () => {
+    const multiSource = JSON.stringify([
+      [1, '客厅', '咕噜站在桌前', '咕噜：先算清房租、吃饭、水电。'],
+      [2, '书房', '大壮低头记账', '大壮：我记下来了。'],
+    ])
+    const draftScenes = [
+      { sceneIndex: 1, durationSec: 12, location: '客厅', visualAction: '咕噜站在桌前', dialogue: '咕噜：先算清必要开支。', beat: '起' },
+      { sceneIndex: 2, durationSec: 12, location: '书房', visualAction: '大壮低头记账', dialogue: '大壮：先记一笔。', beat: '承' },
+    ]
+
+    // 1. G4 returns P1 without scene -> repair_1 edits scene 2 -> succeeds on round 2
+    const okAudit = audit()
+    const okGates = stagedChecks(okAudit, 'G1 G4', multiSource, async (action) => {
+      if (action.startsWith('g3_')) {
+        return {
+          checks: [
+            { rule: '场1', scene: 1, quote: '咕噜站在桌前', result: 'pass', severity: 'none', finding: '第1场结构完整' },
+            { rule: '场2', scene: 2, quote: '大壮低头记账', result: 'pass', severity: 'none', finding: '第2场结构完整' },
+          ],
+        }
+      }
+      if (action === 'g4_1') {
+        return {
+          checks: [
+            { rule: '源事实与授权边界', quote: '大壮低头记账', result: 'issue', severity: 'P1', finding: '场2对白未明示房租、吃饭、水电' },
+            { rule: '总纲兑现与人物动机', quote: '咕噜站在桌前', result: 'pass', severity: 'none', finding: '总纲动机一致' },
+            { rule: '跨场道具与动作', quote: '大壮低头记账', result: 'pass', severity: 'none', finding: '道具动作连贯' },
+            { rule: '对白重合与结尾重复', quote: '大壮：先记一笔。', result: 'pass', severity: 'none', finding: '对白无重合且无重复' },
+          ],
+        }
+      }
+      if (action === 'repair_1') {
+        return {
+          edits: [
+            { scene: 2, field: 'dialogue', before: '大壮：先记一笔。', after: '大壮：房租、吃饭、水电我都记下了。' },
+          ],
+        }
+      }
+      return {
+        checks: [
+          { rule: '源事实与授权边界', quote: '大壮：房租、吃饭、水电我都记下了。', result: 'pass', severity: 'none', finding: '已补齐房租吃饭水电' },
+          { rule: '总纲兑现与人物动机', quote: '咕噜站在桌前', result: 'pass', severity: 'none', finding: '总纲动机一致' },
+          { rule: '跨场道具与动作', quote: '大壮低头记账', result: 'pass', severity: 'none', finding: '道具动作连贯' },
+          { rule: '对白重合与结尾重复', quote: '大壮：房租、吃饭、水电我都记下了。', result: 'pass', severity: 'none', finding: '对白无重合且无重复' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    const finished = await okGates.finish({}, draftScenes)
+    expect(finished[1].dialogue).toBe('大壮：房租、吃饭、水电我都记下了。')
+
+    // 2. When repair_2 fails (e.g. before mismatch), pendingGateScenes retains repair_1 edits and pendingEdits captures repair_2 suggestions
+    const failAudit = audit()
+    const failGates = stagedChecks(failAudit, 'G1 G4', multiSource, async (action) => {
+      if (action.startsWith('g3_')) {
+        return {
+          checks: [
+            { rule: '场1', scene: 1, quote: '咕噜站在桌前', result: 'pass', severity: 'none', finding: '第1场结构完整' },
+            { rule: '场2', scene: 2, quote: '大壮低头记账', result: 'pass', severity: 'none', finding: '第2场结构完整' },
+          ],
+        }
+      }
+      if (action === 'g4_1' || action === 'g4_2') {
+        return {
+          checks: [
+            { rule: '源事实与授权边界', scene: 2, quote: '大壮低头记账', result: 'issue', severity: 'P1', finding: '场2需要补充细节' },
+            { rule: '总纲兑现与人物动机', quote: '咕噜站在桌前', result: 'pass', severity: 'none', finding: '总纲动机一致' },
+            { rule: '跨场道具与动作', quote: '大壮低头记账', result: 'pass', severity: 'none', finding: '道具动作连贯' },
+            { rule: '对白重合与结尾重复', quote: '大壮低头记账', result: 'pass', severity: 'none', finding: '对白无重合且无重复' },
+          ],
+        }
+      }
+      if (action === 'repair_1') {
+        return {
+          edits: [
+            { scene: 2, field: 'dialogue', before: '大壮：先记一笔。', after: '大壮：第一轮已修订对白。' },
+          ],
+        }
+      }
+      return {
+        edits: [
+          { scene: 2, field: 'dialogue', before: '不存在的旧原文', after: '大壮：第二轮建议对白。' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    await expect(failGates.finish({}, draftScenes)).rejects.toThrow('原文不匹配')
+    expect(failAudit.pendingGateScenes?.[1].dialogue).toBe('大壮：第一轮已修订对白。')
+    expect(failAudit.pendingEdits).toHaveLength(1)
+    expect(failAudit.pendingEdits?.[0]).toMatchObject({
+      scene: 2,
+      field: 'dialogue',
+      rejectReason: '原文不匹配',
+    })
   })
 })

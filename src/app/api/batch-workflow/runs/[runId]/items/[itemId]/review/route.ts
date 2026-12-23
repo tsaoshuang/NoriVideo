@@ -72,6 +72,16 @@ export const POST = apiHandler(async (
     throw new ApiError('INVALID_PARAMS', { message: 'syncFromStoryboard 必须为布尔值。' })
   }
   if (
+    body.gateResolution !== undefined
+    && body.gateResolution !== 'accepted_ai_edits'
+    && body.gateResolution !== 'manual_edited'
+    && body.gateResolution !== 'waived'
+  ) {
+    throw new ApiError('INVALID_PARAMS', {
+      message: 'gateResolution 必须为 accepted_ai_edits、manual_edited 或 waived。',
+    })
+  }
+  if (
     body.expectedRevision !== undefined
     && (typeof body.expectedRevision !== 'number'
       || !Number.isInteger(body.expectedRevision)
@@ -93,6 +103,7 @@ export const POST = apiHandler(async (
     ...(typeof body.syncFromStoryboard === 'boolean' ? { syncFromStoryboard: body.syncFromStoryboard } : {}),
     ...(typeof body.skipScriptRewrite === 'boolean' ? { skipScriptRewrite: body.skipScriptRewrite } : {}),
     ...(typeof body.expectedRevision === 'number' ? { expectedRevision: body.expectedRevision } : {}),
+    ...(body.gateResolution ? { gateResolution: body.gateResolution as 'accepted_ai_edits' | 'manual_edited' | 'waived' } : {}),
   })
 
   return workflowJson(authResult.session, {

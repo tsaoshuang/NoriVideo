@@ -33,6 +33,7 @@ import { readApiErrorMessage } from '@/lib/api/read-error-message'
 import { takeMatch, shotVersion, usableMatch, type HistorySelection } from '@/lib/batch-workflow/video-version'
 import { stageConflict } from '@/lib/batch-workflow/stage-integrity'
 import { currentBoardWarnings } from '@/lib/batch-workflow/board-direction'
+import type { GateResolutionMode } from '@/lib/batch-workflow/stage2-gate-recovery'
 import { stage3Reminder } from '@/lib/batch-workflow/rewrite-revision'
 import { confirmAction, promptText } from '@/lib/ui/feedback'
 import { toCanvasDisplayImageUrl, toVideoPosterUrl } from '@/lib/media/image-url'
@@ -2252,7 +2253,7 @@ export function BatchWorkflowClient({
     stage: WorkflowStage,
     action: 'save_draft' | 'approve' | 'skip',
     editedOutput: unknown,
-    options?: boolean | { silent?: boolean; clearStale?: boolean; syncFromStoryboard?: boolean; skipScriptRewrite?: boolean; skipStaleConflictPrompt?: boolean },
+    options?: boolean | { silent?: boolean; clearStale?: boolean; syncFromStoryboard?: boolean; skipScriptRewrite?: boolean; skipStaleConflictPrompt?: boolean; gateResolution?: GateResolutionMode },
   ): Promise<boolean> => {
     if (!activeRun || !activeItem) throw new Error('当前没有可保存的工作流条目。')
     if (stage === 'storyboard' && action === 'approve') {
@@ -2278,6 +2279,7 @@ export function BatchWorkflowClient({
     const syncFromStoryboard = typeof options === 'object' && options?.syncFromStoryboard === true
     const skipScriptRewrite = typeof options === 'object' && options?.skipScriptRewrite === true
     const skipStaleConflictPrompt = typeof options === 'object' && options?.skipStaleConflictPrompt === true
+    const gateResolution = typeof options === 'object' ? options?.gateResolution : undefined
     setSavingDraft(true)
     try {
       if (flushInFlightRef.current) await flushInFlightRef.current
@@ -2298,6 +2300,7 @@ export function BatchWorkflowClient({
             ...(clearStale ? { clearStale: true } : {}),
             ...(syncFromStoryboard ? { syncFromStoryboard: true } : {}),
             ...(skipScriptRewrite ? { skipScriptRewrite: true } : {}),
+            ...(gateResolution ? { gateResolution } : {}),
           }, revisionItem)),
         },
       )
@@ -2373,7 +2376,7 @@ export function BatchWorkflowClient({
     stage: WorkflowStage,
     action: 'save_draft' | 'approve' | 'skip',
     editedOutput: unknown,
-    options?: boolean | { silent?: boolean; clearStale?: boolean; syncFromStoryboard?: boolean; skipScriptRewrite?: boolean; skipStaleConflictPrompt?: boolean },
+    options?: boolean | { silent?: boolean; clearStale?: boolean; syncFromStoryboard?: boolean; skipScriptRewrite?: boolean; skipStaleConflictPrompt?: boolean; gateResolution?: GateResolutionMode },
   ) => {
     await reviewStageInternal(stage, action, editedOutput, options)
   }, [reviewStageInternal])
@@ -5331,7 +5334,7 @@ export function BatchWorkflowClient({
                             onFlushBeforeRun={flushDirtyDraftBeforeSwitch}
                             regenSignal={regenSignal}
                             simpleMode={false}
-                            onApproveAndNext={(edited) => reviewStageInternal('script_rewrite', 'approve', edited)}
+                            onApproveAndNext={(edited, options) => reviewStageInternal('script_rewrite', 'approve', edited, options)}
                             onRegisterGetDraft={registerS2DraftGetter}
                             onRegisterGetParams={registerS2ParamsGetter}
                             onDirtyChange={handleActiveStageDirtyChange}

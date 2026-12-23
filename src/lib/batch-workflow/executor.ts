@@ -54,6 +54,7 @@ import { fullRefinementPrompt, refineShots, startRefinement } from './refine-sho
 import { keepReviewedOutput, restoreReviewedOutput } from './package-attempt'
 import { outlineText, parseArtifact } from './skill-artifact'
 import { originalProducts, hasCommerceSignal, preservationPrompt, verifyProducts, ProductProtectionError } from './product-protection'
+import type { GateResolutionMode } from './stage2-gate-recovery'
 import {
   attachPackageUsageToError,
   auditStage,
@@ -3081,8 +3082,21 @@ async function executeStage2LongFormParallelCore(params: {
   const artifact = normalizeStage2RewrittenScript(combinedRaw, params.item, params.skill, params.stageParams)
   if (gates) {
     if (params.protectedNames) verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, rewriteSession?.audit)
-    artifact.scenes = await gates.finish(bibleRaw, artifact.scenes)
-    artifact.fullScriptText = formatRewrittenScriptTextFromScenes(artifact.title, artifact.scenes, params.s1.beats)
+    try {
+      artifact.scenes = await gates.finish(bibleRaw, artifact.scenes)
+      artifact.fullScriptText = formatRewrittenScriptTextFromScenes(artifact.title, artifact.scenes, params.s1.beats)
+    } catch (err) {
+      if (rewriteSession) {
+        const latestScenes = rewriteSession.audit.pendingGateScenes ?? artifact.scenes
+        delete rewriteSession.audit.pendingGateScenes
+        rewriteSession.audit.pendingDraft = {
+          ...artifact,
+          scenes: latestScenes,
+          fullScriptText: formatRewrittenScriptTextFromScenes(artifact.title, latestScenes, params.s1.beats),
+        }
+      }
+      throw err
+    }
   }
   if (rewriteSession) {
     const outside = artifact.scenes.filter(s => s.durationSec < 10 || s.durationSec > 60)
@@ -3094,22 +3108,29 @@ async function executeStage2LongFormParallelCore(params: {
       rewriteSession.audit.issues.push(`第 ${warning.scenes.join('、')} 场 · ${warning.message}`)
     }
   }
-  if (params.protectedNames) verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, currentPackageSession(params.skill)?.audit)
-  assertNormalizedWorkflowArtifact('script_rewrite', artifact)
-  const report = evaluateWorkflowQuality({
-    stage: 'script_rewrite',
-    artifact,
-    qcRules: params.effectiveSkillForQc.qcRules,
-    retryCount: 0,
-  })
-  if (params.executionMeta) params.executionMeta.qcReport = report
-  if (report.status === 'failed') {
-    throw new ApiError('QC_FAILED', {
-      message: `质量检查未通过：${report.violations.map((v) => v.message).join('；')}`,
-      qc: report as unknown as Record<string, unknown>,
+  try {
+    if (params.protectedNames) verifyProducts(params.protectedNames, '终稿', { scenes: artifact.scenes }, currentPackageSession(params.skill)?.audit)
+    assertNormalizedWorkflowArtifact('script_rewrite', artifact)
+    const report = evaluateWorkflowQuality({
+      stage: 'script_rewrite',
+      artifact,
+      qcRules: params.effectiveSkillForQc.qcRules,
+      retryCount: 0,
     })
+    if (params.executionMeta) params.executionMeta.qcReport = report
+    if (report.status === 'failed') {
+      throw new ApiError('QC_FAILED', {
+        message: `质量检查未通过：${report.violations.map((v) => v.message).join('；')}`,
+        qc: report as unknown as Record<string, unknown>,
+      })
+    }
+    return { ...artifact, qc: report }
+  } catch (err) {
+    if (rewriteSession && !rewriteSession.audit.pendingDraft) {
+      rewriteSession.audit.pendingDraft = artifact
+    }
+    throw err
   }
-  return { ...artifact, qc: report }
 }
 
 async function executeStage2ScriptRewriteCore(params: {
@@ -10004,6 +10025,7 @@ export async function reviewBatchItemStage(params: {
   syncFromStoryboard?: boolean
   skipScriptRewrite?: boolean
   expectedRevision?: number
+  gateResolution?: GateResolutionMode
 }): Promise<{ item: BatchItemDTO; run: BatchRunDTO }> {
   if (!isWorkflowStage(params.stage)) {
     throw new ApiError('INVALID_PARAMS', { message: `无效的审核阶段：${String(params.stage)}` })
@@ -10032,9 +10054,26 @@ export async function reviewBatchItemStage(params: {
   if (!item) {
     throw new ApiError('NOT_FOUND', { message: '工作流条目不存在。' })
   }
-  if (params.action === 'approve' && params.stage === 'script_rewrite' && item.stageOutputs.packageReports?.script_rewrite?.stagedReview &&
-    item.stageStates.script_rewrite.status === 'failed') {
-    throw new ApiError('INVALID_PARAMS', { message: '本次分阶段审核未完成，无法批准失败的任务。' })
+  if (params.action === 'approve' && params.stage === 'script_rewrite' && item.stageStates.script_rewrite.status === 'failed') {
+    if (!params.gateResolution) {
+      if (item.stageOutputs.packageReports?.script_rewrite?.stagedReview) {
+        throw new ApiError('INVALID_PARAMS', { message: '本次分阶段审核未完成，无法批准失败的任务。' })
+      }
+    } else {
+      const candidate = (params.editedOutput || item.stageOutputs.script_rewrite) as RewrittenScriptArtifact | null | undefined
+      if (!candidate || !Array.isArray(candidate.scenes) || candidate.scenes.length === 0) {
+        throw new ApiError('INVALID_PARAMS', { message: '缺少可定稿的有效剧本场次，无法人工裁决放行。' })
+      }
+      const sourceForProtection =
+        item.stageOutputs.script_analysis?.editedScriptText
+        || item.stageOutputs.script_analysis?.fullScriptText
+        || item.inputPayload.pastedScript
+        || ''
+      const protectedNames = originalProducts(sourceForProtection)
+      if (protectedNames.length > 0) {
+        verifyProducts(protectedNames, '终稿', { scenes: candidate.scenes })
+      }
+    }
   }
   if (params.action === 'approve' && item.stageOutputs.packageReports?.[params.stage]?.question && item.stageStates[params.stage].status === 'pending') {
     throw new ApiError('INVALID_PARAMS', { message: '请先答复当前安装包的问题，不能直接批准未完成的成果。' })
@@ -10406,6 +10445,26 @@ export async function reviewBatchItemStage(params: {
   // Keep existing S5 video_gen.shots synchronized when S4 shots are added, inserted,
   // reordered, edited, or deleted while preserving takes[] & selectedTakeIndex on untouched shots.
   let finalStageOutputs = transition.stageOutputs
+  if (params.stage === 'script_rewrite' && params.action === 'approve' && params.gateResolution) {
+    const prevReport = finalStageOutputs.packageReports?.script_rewrite
+    if (prevReport) {
+      finalStageOutputs = {
+        ...finalStageOutputs,
+        packageReports: {
+          ...finalStageOutputs.packageReports,
+          script_rewrite: {
+            ...prevReport,
+            gateResolution: {
+              mode: params.gateResolution,
+              resolvedAt: new Date().toISOString(),
+              ...(params.actorId ? { resolvedBy: params.actorId } : {}),
+              ...(cleanText(params.reviewNote) ? { note: cleanText(params.reviewNote) } : {}),
+            },
+          },
+        },
+      }
+    }
+  }
   if (params.stage === 'script_rewrite' && item.stageOutputs.script_rewrite && finalStageOutputs.script_rewrite &&
       (item.stageOutputs.packageReports?.script_rewrite || item.stageOutputs.rewriteReview) &&
       reviewKey('',item.stageOutputs.script_rewrite) !== reviewKey('',finalStageOutputs.script_rewrite)) {

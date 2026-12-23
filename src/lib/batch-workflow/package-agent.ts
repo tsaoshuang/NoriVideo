@@ -9,7 +9,8 @@ import { nativePackagePrompt, skillGuide } from './skill-guide'
 import { adaptStageRows, PackageFormatError } from './skill-output'
 import { repairCandidates } from './board-repair'
 import { artifactBody, parseArtifact } from './skill-artifact'
-import type { WorkflowSkillDTO, BatchItemDTO, WorkflowStage } from './types'
+import type { WorkflowSkillDTO, BatchItemDTO, WorkflowStage, RewrittenScriptArtifact, RewrittenScriptScene } from './types'
+import type { GateResolutionAudit, PendingGateEdit } from './stage2-gate-recovery'
 
 export type PackageQuestion = { id: string; text: string; action: string; inputHash: string }
 export type PackageAudit = {
@@ -38,6 +39,10 @@ export type PackageAudit = {
   routePaths?: string[]
   stagedReview?: boolean
   gates?: import('./rewrite-gates').GateRecord[]
+  pendingDraft?: RewrittenScriptArtifact
+  pendingEdits?: PendingGateEdit[]
+  pendingGateScenes?: RewrittenScriptScene[]
+  gateResolution?: GateResolutionAudit
   events: string[]
   issues: string[]
   turns: { action: string; text: string; inputHash: string; modelKey: string; truncated?: boolean }[]

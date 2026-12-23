@@ -2238,4 +2238,104 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
       vi.unstubAllEnvs()
     }
   })
+
+  it('allows manual gateResolution approval on failed S2 stagedReview item, marks downstream stale, and still blocks without gateResolution or on protected product violation', async () => {
+    const { reviewBatchItemStage } = await import('@/lib/batch-workflow/executor')
+    const draftArtifact = {
+      title: '人工裁决剧本',
+      estimatedDurationSec: 20,
+      fullScriptText: '第1场 客厅\n甲：原台词',
+      scenes: [
+        { sceneIndex: 1, location: '客厅', beat: '起', visualAction: '甲坐在沙发上', dialogue: '甲：原台词', durationSec: 10 },
+        { sceneIndex: 2, location: '书房', beat: '承', visualAction: '乙翻开账本', dialogue: '乙：补充开支', durationSec: 10 },
+      ],
+    }
+
+    const makeFailedS2Item = (pastedScript = '纯剧情对白测试') =>
+      itemRow(0, {
+        currentStage: 'script_rewrite',
+        status: 'failed',
+        inputPayload: { pastedScript },
+        stageStates: {
+          script_analysis: { status: 'approved', executionKey: null, error: null },
+          script_rewrite: { status: 'failed', executionKey: null, error: '两轮定向修订后仍有 P0/P1' },
+          asset_extraction: { status: 'approved', executionKey: null, error: null, stale: false },
+          storyboard: { status: 'waiting_review', executionKey: null, error: null, stale: false },
+          video_gen: { status: 'pending', executionKey: null, error: null, stale: false },
+        },
+        stageOutputs: {
+          script_analysis: { title: '原剧本', beats: [], fullScriptText: pastedScript, estimatedDurationSec: 20 },
+          asset_extraction: { items: [{ id: 'a1', kind: 'character', name: '甲', prompt: 'p' }] },
+          storyboard: { shots: [] },
+          packageReports: {
+            script_rewrite: {
+              skillId: 'skill-1',
+              version: 3,
+              hash: 'h',
+              preloaded: [],
+              stagedReview: true,
+              events: [],
+              issues: [],
+              turns: [],
+              requests: 6,
+              limit: 16,
+              instruction: '',
+              pendingDraft: draftArtifact,
+              pendingEdits: [{ scene: 2, field: 'dialogue', before: '乙：补充开支', after: '乙：房租水电已补充' }],
+            },
+          },
+        },
+      })
+
+    // 1. Without gateResolution -> still strictly rejected
+    db.items = [makeFailedS2Item()]
+    await expect(
+      reviewBatchItemStage({
+        workspaceOwnerId: 'ws-1',
+        actorId: 'actor-1',
+        batchRunId: 'run-1',
+        itemId: 'item-0',
+        stage: 'script_rewrite',
+        action: 'approve',
+        editedOutput: draftArtifact as unknown as Record<string, unknown>,
+      }),
+    ).rejects.toThrow('本次分阶段审核未完成，无法批准失败的任务。')
+
+    // 2. With gateResolution='accepted_ai_edits' -> approves, writes script_rewrite, marks S3/S4 stale, records gateResolution
+    db.items = [makeFailedS2Item()]
+    const approved = await reviewBatchItemStage({
+      workspaceOwnerId: 'ws-1',
+      actorId: 'actor-1',
+      batchRunId: 'run-1',
+      itemId: 'item-0',
+      stage: 'script_rewrite',
+      action: 'approve',
+      editedOutput: draftArtifact as unknown as Record<string, unknown>,
+      gateResolution: 'accepted_ai_edits',
+    })
+    expect(approved.item.stageStates.script_rewrite.status).toBe('approved')
+    expect(approved.item.currentStage).toBe('asset_extraction')
+    expect(approved.item.stageOutputs.script_rewrite?.scenes).toHaveLength(2)
+    expect(approved.item.stageStates.asset_extraction.stale).toBe(true)
+    expect(approved.item.stageStates.storyboard.stale).toBe(true)
+    expect(approved.item.stageOutputs.packageReports?.script_rewrite?.gateResolution).toMatchObject({
+      mode: 'accepted_ai_edits',
+      resolvedBy: 'actor-1',
+    })
+
+    // 3. Commerce mode with protected product removed -> still rejected even with gateResolution
+    db.items = [makeFailedS2Item('主播小黄车推荐：这款星辰蛋白肽真不错，手拿星辰蛋白肽展示，今天下单星辰蛋白肽只要99元包邮。')]
+    await expect(
+      reviewBatchItemStage({
+        workspaceOwnerId: 'ws-1',
+        actorId: 'actor-1',
+        batchRunId: 'run-1',
+        itemId: 'item-0',
+        stage: 'script_rewrite',
+        action: 'approve',
+        editedOutput: draftArtifact as unknown as Record<string, unknown>,
+        gateResolution: 'waived',
+      }),
+    ).rejects.toThrow(/星辰蛋白肽/)
+  })
 })

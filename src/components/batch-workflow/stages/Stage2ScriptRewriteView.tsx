@@ -3,6 +3,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppIcon } from '@/components/ui/icons'
 import { applyRevision, type RevisionRequest } from '@/lib/batch-workflow/rewrite-revision'
+import {
+  applyPendingEditsToDraft,
+  canApplyPendingEdit,
+  recoverPendingGateState,
+  type GateResolutionMode,
+  type PendingGateEdit,
+} from '@/lib/batch-workflow/stage2-gate-recovery'
 import { RewriteReviewPanel } from '../RewriteReviewPanel'
 import { confirmAction } from '@/lib/ui/feedback'
 import {
@@ -47,7 +54,7 @@ export interface Stage2ScriptRewriteViewProps {
   canReviewSaved?: boolean
   onRunStage: (paramsOverride: ScriptRewriteStageParams & { reviewSavedRewrite?: string; reviseSavedRewrite?: RevisionRequest }, forceRerun?: boolean) => Promise<void>
   onSaveDraft: (edited: RewrittenScriptArtifact) => Promise<void>
-  onApproveAndNext: (edited: RewrittenScriptArtifact) => Promise<void | boolean>
+  onApproveAndNext: (edited: RewrittenScriptArtifact, options?: { gateResolution?: GateResolutionMode }) => Promise<void | boolean>
   onRegisterGetDraft?: (getter: (() => RewrittenScriptArtifact | null) | null) => void
   onRegisterGetParams?: (getter: (() => ScriptRewriteStageParams | null) | null) => void
   onDirtyChange?: (dirty: boolean) => void
@@ -250,6 +257,24 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
   const [showDiff, setShowDiff] = useState(true)
   const [arcExpanded, setArcExpanded] = useState(false)
   const [regenOpen, setRegenOpen] = useState(false)
+  const [gateResolving, setGateResolving] = useState(false)
+  const pendingGateState = useMemo(
+    () => (stageState.status === 'failed' ? recoverPendingGateState(item) : { pendingDraft: null, pendingEdits: [] }),
+    [item, stageState.status],
+  )
+  const [selectedGateEditIndices, setSelectedGateEditIndices] = useState<number[]>([])
+  useEffect(() => {
+    const draftCandidate = pendingGateState.pendingDraft
+    if (!draftCandidate || !pendingGateState.pendingEdits.length) {
+      setSelectedGateEditIndices([])
+      return
+    }
+    setSelectedGateEditIndices(
+      pendingGateState.pendingEdits
+        .map((edit, idx) => (canApplyPendingEdit(draftCandidate, edit) ? idx : -1))
+        .filter((idx) => idx >= 0),
+    )
+  }, [item.id, pendingGateState.pendingDraft, pendingGateState.pendingEdits])
   useRegenSignal(regenSignal, () => { setRegenOpen(true); scrollParamsBarIntoView() })
   const [toolbarRef, toolbarStuck] = useStuckToolbar()
 
@@ -638,7 +663,8 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
     if (!payload) return
     const version = draftVersionRef.current
     let cancelled = false
-    const res = await trySave(async edited => { cancelled = await onApproveAndNext(edited) === false }, payload)
+    const gateOptions = stageState.status === 'failed' ? { gateResolution: 'manual_edited' as const } : undefined
+    const res = await trySave(async edited => { cancelled = await onApproveAndNext(edited, gateOptions) === false }, payload)
     if (cancelled) return
     if (res.ok) {
       commitDirtySuccess(version)
@@ -647,7 +673,75 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
       setSaveError(res.error)
       onNotify?.(res.error, 'error')
     }
-  }, [buildPayload, commitDirtySuccess, onApproveAndNext, onNotify])
+  }, [buildPayload, commitDirtySuccess, onApproveAndNext, onNotify, stageState.status])
+
+  const handleAcceptAiGateEdits = useCallback(async () => {
+    const baseDraft = pendingGateState.pendingDraft
+    if (!baseDraft) return
+    const chosenEdits = pendingGateState.pendingEdits.filter((_, idx) => selectedGateEditIndices.includes(idx))
+    if (!chosenEdits.length) {
+      onNotify?.('请至少勾选 1 条可应用的 AI 建议。', 'info')
+      return
+    }
+    const resolved = applyPendingEditsToDraft(baseDraft, chosenEdits)
+    setGateResolving(true)
+    try {
+      const cancelled = (await onApproveAndNext(resolved, { gateResolution: 'accepted_ai_edits' })) === false
+      if (!cancelled) {
+        setDirty(false)
+        setSaveError(null)
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '采纳建议并定稿失败'
+      setSaveError(msg)
+      onNotify?.(msg, 'error')
+    } finally {
+      setGateResolving(false)
+    }
+  }, [onApproveAndNext, onNotify, pendingGateState.pendingDraft, pendingGateState.pendingEdits, selectedGateEditIndices])
+
+  const handleLoadPendingDraftToEditor = useCallback(() => {
+    const baseDraft = pendingGateState.pendingDraft
+    if (!baseDraft) return
+    const chosenEdits = pendingGateState.pendingEdits.filter((_, idx) => selectedGateEditIndices.includes(idx))
+    const loaded = chosenEdits.length > 0 ? applyPendingEditsToDraft(baseDraft, chosenEdits) : baseDraft
+    draftVersionRef.current += 1
+    setDraft(loaded)
+    setScriptText(resolveInitialRewrittenScriptText(loaded, originalArtifact))
+    setDirty(true)
+    setSaveError(null)
+    onNotify?.(
+      chosenEdits.length > 0
+        ? `已将草稿及 ${chosenEdits.length} 条选中建议载入编辑器，修改后请点击「保存并批准进入 S3」。`
+        : '已将已生成草稿载入编辑器，修改后请点击「保存并批准进入 S3」。',
+      'success',
+    )
+  }, [onNotify, originalArtifact, pendingGateState.pendingDraft, pendingGateState.pendingEdits, selectedGateEditIndices])
+
+  const handleWaiveGateAndApprove = useCallback(async () => {
+    const baseDraft = pendingGateState.pendingDraft
+    if (!baseDraft) return
+    const confirmed = await confirmAction({
+      title: '保留当前写法并人工豁免继续？',
+      message: '确认忽略本次门控告警，直接以当前已生成草稿定稿并进入配图（S3）？',
+      confirmLabel: '确认豁免并进入 S3',
+    })
+    if (!confirmed) return
+    setGateResolving(true)
+    try {
+      const cancelled = (await onApproveAndNext(baseDraft, { gateResolution: 'waived' })) === false
+      if (!cancelled) {
+        setDirty(false)
+        setSaveError(null)
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '人工豁免定稿失败'
+      setSaveError(msg)
+      onNotify?.(msg, 'error')
+    } finally {
+      setGateResolving(false)
+    }
+  }, [onApproveAndNext, onNotify, pendingGateState.pendingDraft])
 
   const handleRerunRequest = useCallback(async () => {
     if (replaceProduct && !replacementProductName.trim()) {
@@ -1068,6 +1162,99 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
               ) : null}
             </div>
           </div>
+        )
+      })() : null}
+
+      {stageState.status === 'failed' && pendingGateState.pendingDraft && !isTrialView ? (() => {
+        const edits = pendingGateState.pendingEdits
+        const fieldLabel = (field: PendingGateEdit['field']) =>
+          field === 'dialogue' ? '对白' : field === 'visualAction' ? '画面' : '亮点备注'
+        const applicableCount = selectedGateEditIndices.filter((idx) => {
+          const edit = edits[idx]
+          return Boolean(edit && pendingGateState.pendingDraft && canApplyPendingEdit(pendingGateState.pendingDraft, edit))
+        }).length
+        return (
+          <section className="wf-card p-4 space-y-3" data-testid="wf-s2-gate-resolution-panel" aria-label="门控待人工裁决">
+            <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="text-sm font-semibold">门控待人工裁决（已保留 {pendingGateState.pendingDraft.scenes.length} 场草稿）</h3>
+                <p className="text-xs opacity-80">你可以直接采纳 AI 修订建议、将草稿载入编辑器自行修改，或保留当前写法人工豁免后进入 S3。</p>
+              </div>
+            </div>
+            {edits.length > 0 ? (
+              <div className="space-y-2">
+                {edits.map((edit, idx) => {
+                  const applicable = canApplyPendingEdit(pendingGateState.pendingDraft!, edit)
+                  const checked = selectedGateEditIndices.includes(idx)
+                  return (
+                    <div key={`${edit.scene}-${edit.field}-${idx}`} className="rounded-md border border-current/15 p-3 text-xs space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="flex items-center gap-2 font-medium cursor-pointer">
+                          <input
+                            type="checkbox"
+                            className="wf-agent-check"
+                            disabled={!applicable || gateResolving || saving || running}
+                            checked={checked}
+                            onChange={(e) => {
+                              setSelectedGateEditIndices((prev) =>
+                                e.target.checked ? [...new Set([...prev, idx])] : prev.filter((n) => n !== idx),
+                              )
+                            }}
+                          />
+                          <span>第 {edit.scene} 场 · {fieldLabel(edit.field)}</span>
+                        </label>
+                        {edit.rejectReason ? (
+                          <span className="wf-badge is-warning">{edit.rejectReason}</span>
+                        ) : null}
+                      </div>
+                      {edit.reason ? <p className="opacity-80">依据：{edit.reason}</p> : null}
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div className="rounded bg-black/5 p-2 break-words">
+                          <div className="font-medium opacity-70 mb-0.5">原文</div>
+                          <div>{edit.before}</div>
+                        </div>
+                        <div className="rounded bg-emerald-500/10 p-2 break-words">
+                          <div className="font-medium opacity-70 mb-0.5">AI 建议</div>
+                          <div>{edit.after}</div>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            ) : null}
+            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+              {edits.length > 0 ? (
+                <button
+                  type="button"
+                  className="wf-btn wf-btn-primary w-full sm:w-auto"
+                  data-testid="wf-s2-accept-ai-edits"
+                  disabled={applicableCount === 0 || gateResolving || saving || running}
+                  onClick={() => void handleAcceptAiGateEdits()}
+                >
+                  <AppIcon name="check" className="h-3.5 w-3.5" />采纳选中 AI 建议并定稿进入 S3（{applicableCount}）
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="wf-btn wf-btn-subtle w-full sm:w-auto"
+                data-testid="wf-s2-load-pending-draft"
+                disabled={gateResolving || saving || running}
+                onClick={handleLoadPendingDraftToEditor}
+              >
+                <AppIcon name="editSquare" className="h-3.5 w-3.5" />载入草稿到编辑器自行修改
+              </button>
+              <button
+                type="button"
+                className="wf-btn wf-btn-ghost w-full sm:w-auto"
+                data-testid="wf-s2-waive-gate"
+                disabled={gateResolving || saving || running}
+                onClick={() => void handleWaiveGateAndApprove()}
+              >
+                <AppIcon name="arrowRight" className="h-3.5 w-3.5" />保留当前写法并人工豁免继续
+              </button>
+            </div>
+          </section>
         )
       })() : null}
 
