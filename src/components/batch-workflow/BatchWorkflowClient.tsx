@@ -121,6 +121,7 @@ import {
   mergeBatchRunWithRevisionGuard,
   performWithDraftFlush,
   readWorkflowMutationError,
+  findMatchingVideoModel,
   resolveVideoModelMeta,
   resolveVideoSupportGenerateAudio,
   shouldAcceptWorkflowResponse,
@@ -210,6 +211,7 @@ interface GenerationConfigState {
   rawTextModels: RawGenerationModel[]
   rawImageModels: RawGenerationModel[]
   modelDisplayNames: Record<string, string>
+  modelAliases: Record<string, string>
 }
 
 const FALLBACK_VIDEO_UNDERSTANDING_OPTIONS: GenerationConfigOption[] = VIDEO_UNDERSTANDING_MODEL_OPTIONS.map((opt) => ({
@@ -304,10 +306,9 @@ function resolveModelDisplayLabel(
 export function extractVideoCapabilities(
   videoModelKey: string,
   rawVideoModels: RawGenerationModel[],
+  modelAliases?: Readonly<Record<string, string>> | null,
 ): ResolvedVideoCapabilities {
-  const matched = rawVideoModels.find(
-    (model) => model.modelKey === videoModelKey || model.value === videoModelKey,
-  ) ?? null
+  const matched = findMatchingVideoModel(videoModelKey, rawVideoModels, modelAliases)
   return resolveVideoModelMeta(matched, videoModelKey)
 }
 
@@ -546,6 +547,7 @@ const EMPTY_GEN_CONFIG: GenerationConfigState = {
   rawImageModels: [],
   rawVideoModels: [],
   modelDisplayNames: {},
+  modelAliases: {},
 }
 
 const FALLBACK_VIEWER_SESSION_CTX = createContext<
@@ -1095,6 +1097,7 @@ export function BatchWorkflowClient({
           imageModels?: RawGenerationModel[]
           videoModels?: RawGenerationModel[]
           modelDisplayNames?: Record<string, unknown>
+          modelAliases?: Record<string, unknown>
         }
         const rawVu = Array.isArray(gp.videoUnderstandingModels) && gp.videoUnderstandingModels.length > 0
           ? gp.videoUnderstandingModels.map(mapRawToOption)
@@ -1113,6 +1116,14 @@ export function BatchWorkflowClient({
             }
           }
         }
+        const rawAliases: Record<string, string> = {}
+        if (gp.modelAliases && typeof gp.modelAliases === 'object' && !Array.isArray(gp.modelAliases)) {
+          for (const [k, v] of Object.entries(gp.modelAliases)) {
+            if (typeof v === 'string' && v.trim()) {
+              rawAliases[k] = v.trim()
+            }
+          }
+        }
         setGenConfig({
           workflowDefaults: gp.workflowDefaults,
           videoUnderstandingModels: rawVu,
@@ -1123,6 +1134,7 @@ export function BatchWorkflowClient({
           rawImageModels: rawImg,
           rawVideoModels: rawVid,
           modelDisplayNames: rawDisplayNames,
+          modelAliases: rawAliases,
         })
         if (mappedImage.length > 0) {
           setNewRunImageModelKey((cur) => cur || gp.workflowDefaults?.imageModel || pickCreateWorkflowDefaultImageModelKey(mappedImage))
@@ -1469,17 +1481,21 @@ export function BatchWorkflowClient({
   }, [activeStage, activeStageSkill, stageSkillsByStage])
 
   const videoCapabilities = useMemo(() => {
-    const matched = genConfig.videoModels.find(
-      (model) => model.modelKey === modelConfig.videoModelKey,
-    ) ?? genConfig.rawVideoModels.find(
-      (model) => model.modelKey === modelConfig.videoModelKey,
-    ) ?? null
+    const matched = findMatchingVideoModel(
+      modelConfig.videoModelKey,
+      genConfig.videoModels,
+      genConfig.modelAliases,
+    ) ?? findMatchingVideoModel(
+      modelConfig.videoModelKey,
+      genConfig.rawVideoModels,
+      genConfig.modelAliases,
+    )
     const resolved = resolveVideoModelMeta(matched, modelConfig.videoModelKey)
     return {
       ...resolved,
       supportGenerateAudio: resolveVideoSupportGenerateAudio(matched, modelConfig.videoModelKey),
     }
-  }, [genConfig.rawVideoModels, genConfig.videoModels, modelConfig.videoModelKey])
+  }, [genConfig.modelAliases, genConfig.rawVideoModels, genConfig.videoModels, modelConfig.videoModelKey])
   const effectiveNewRunImageModelKey = newRunImageModelKey
     || pickCreateWorkflowDefaultImageModelKey(genConfig.imageModels, modelConfig.imageModelKey)
   const effectiveNewRunImageModel = useMemo(

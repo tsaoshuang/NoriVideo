@@ -25,7 +25,11 @@ export const POST=apiHandler(async(request:NextRequest,context:{params:Promise<{
     Object.keys(body).some(k=>!['action','expectedRevision','key','ids','historyId'].includes(k)) ||
     !Number.isInteger(body.expectedRevision) || body.expectedRevision!==(item.revision??0)) throw new ApiError('INVALID_PARAMS',{message:'分镜版本已变化，请刷新后重新分析。'})
   const board=item.stageOutputs.storyboard, p=run.templateSnapshot.stageParams?.storyboard??{}
-  const caps=resolveVideoCapabilitiesSummary(board.videoModelKey)
+  const caps=resolveVideoCapabilitiesSummary(board.videoModelKey, {
+    userId: actor.actorId,
+    actorId: actor.actorId,
+    workspaceOwnerId: actor.workspaceOwnerId,
+  })
   const ceiling=p.enforceMaxShotDurationSec!==false && p.maxShotDurationSec ? p.maxShotDurationSec : board.allowedDurationRange?.max??caps.durationRange.max
   const options={allowed:caps.durationRange.allowed.filter(d=>d<=ceiling),maxAssets:caps.maxImages,maxAudios:caps.maxAudios,strict:modeFor(item,p.boardMode)==='strict'}
   try {

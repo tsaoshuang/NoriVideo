@@ -1460,7 +1460,7 @@ describe('Long-form S1 pasted-script parsing and S2 12-minute rewrite fidelity',
     expect(db.items[0].stageOutputs.storyboard.allowedDurationRange).toEqual({ min: 4, max: 20 })
   })
 
-  it('enforces saved S4 maxShotDurationSec on manual review save while clamping > modelMax to modelMax', async () => {
+  it('preserves manual S4 shot durations up to real video model ceiling while clamping > modelMax to modelMax', async () => {
     serviceMock.resolveWorkflowSkill.mockResolvedValue(makeSkill('storyboard'))
     db.items = [
       makeItemRow({
@@ -1485,9 +1485,9 @@ describe('Long-form S1 pasted-script parsing and S2 12-minute rewrite fidelity',
         },
       }),
     ]
-    // When maxShotDurationSec is unset/null on a 30s model, manual review save defaults ceiling to 15s
+    // Even when stageParams.maxShotDurationSec is unset/null on a 30s model, manual S4 slider edits up to 30s are preserved (never truncated to 15s)
     db.runs = [makeRunRow({ storyboard: {} })]
-    const savedDefault15 = await reviewBatchItemStage({
+    const savedUnset = await reviewBatchItemStage({
       workspaceOwnerId: 'ws-1',
       batchRunId: 'run-1',
       itemId: 'item-1',
@@ -1502,19 +1502,18 @@ describe('Long-form S1 pasted-script parsing and S2 12-minute rewrite fidelity',
         ],
       },
     })
-    expect(savedDefault15.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 4, max: 15 })
-    expect(savedDefault15.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(15)
+    expect(savedUnset.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 4, max: 30 })
+    expect(savedUnset.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(25)
 
-    // Explicit maxShotDurationSec: 12 enforces 12s ceiling
+    // Even when generation cap maxShotDurationSec is 12, manual shot edits remain free up to the real model max (30s)
     db.runs = [makeRunRow({ storyboard: { maxShotDurationSec: 12 } })]
-
-    const saved12 = await reviewBatchItemStage({
+    const savedWithGenCap12 = await reviewBatchItemStage({
       workspaceOwnerId: 'ws-1',
       batchRunId: 'run-1',
       itemId: 'item-1',
       stage: 'storyboard',
       action: 'save_draft',
-      expectedRevision: savedDefault15.item.revision,
+      expectedRevision: savedUnset.item.revision,
       editedOutput: {
         aspectRatio: '9:16',
         pacingStyle: '标准',
@@ -1523,30 +1522,10 @@ describe('Long-form S1 pasted-script parsing and S2 12-minute rewrite fidelity',
         ],
       },
     })
-    expect(saved12.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 4, max: 12 })
-    expect(saved12.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(12)
+    expect(savedWithGenCap12.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 4, max: 30 })
+    expect(savedWithGenCap12.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(25)
 
-    // Explicit maxShotDurationSec: 30 unlocks 30s ceiling on a 30s-capable model
-    db.runs = [makeRunRow({ storyboard: { maxShotDurationSec: 30 } })]
-    const savedExplicit30 = await reviewBatchItemStage({
-      workspaceOwnerId: 'ws-1',
-      batchRunId: 'run-1',
-      itemId: 'item-1',
-      stage: 'storyboard',
-      action: 'save_draft',
-      expectedRevision: saved12.item.revision,
-      editedOutput: {
-        aspectRatio: '9:16',
-        pacingStyle: '标准',
-        shots: [
-          { shotId: 's1', sceneIndex: 1, title: '镜1', durationSec: 30, shotType: '中景', cameraMovement: '固定', visualDescription: '1', videoPrompt: '动作1', referencedAssetIds: [], inputMode: 'text', negativeConstraints: '' },
-        ],
-      },
-    })
-    expect(savedExplicit30.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 4, max: 30 })
-    expect(savedExplicit30.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(30)
-
-    // Even if run config has maxShotDurationSec: 45, server clamps to model native max (30s)
+    // Values exceeding model native max (30s) are strictly clamped to 30s
     db.runs = [makeRunRow({ storyboard: { maxShotDurationSec: 45 } })]
     const savedClamped = await reviewBatchItemStage({
       workspaceOwnerId: 'ws-1',
@@ -1554,23 +1533,24 @@ describe('Long-form S1 pasted-script parsing and S2 12-minute rewrite fidelity',
       itemId: 'item-1',
       stage: 'storyboard',
       action: 'save_draft',
-      expectedRevision: savedExplicit30.item.revision,
+      expectedRevision: savedWithGenCap12.item.revision,
       editedOutput: {
         aspectRatio: '9:16',
         pacingStyle: '标准',
         shots: [
-          { shotId: 's1', sceneIndex: 1, title: '镜1', durationSec: 30, shotType: '中景', cameraMovement: '固定', visualDescription: '1', videoPrompt: '动作1', referencedAssetIds: [], inputMode: 'text', negativeConstraints: '' },
+          { shotId: 's1', sceneIndex: 1, title: '镜1', durationSec: 42, shotType: '中景', cameraMovement: '固定', visualDescription: '1', videoPrompt: '动作1', referencedAssetIds: [], inputMode: 'text', negativeConstraints: '' },
         ],
       },
     })
     expect(savedClamped.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 4, max: 30 })
     expect(savedClamped.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(30)
 
-    // Draft-save fallback when video model lookup fails and no prior allowedDurationRange exists defaults max duration to 15s (not 12s)
+    // Draft-save offline fallback infers known model bounds (2-30s for default Wan 3.0, 4-45s for HappyWan) instead of truncating to 15s,
+    // and only falls back to 15s for truly unknown models without prior allowedDurationRange.
     db.runs = [makeRunRow({ storyboard: {} })]
     delete db.items[0].stageOutputs.storyboard
     modelSelectionMock.resolveModelSelection.mockRejectedValueOnce(new Error('model lookup offline'))
-    const savedOfflineFallback = await reviewBatchItemStage({
+    const savedOfflineKnown = await reviewBatchItemStage({
       workspaceOwnerId: 'ws-1',
       batchRunId: 'run-1',
       itemId: 'item-1',
@@ -1585,8 +1565,66 @@ describe('Long-form S1 pasted-script parsing and S2 12-minute rewrite fidelity',
         ],
       },
     })
-    expect(savedOfflineFallback.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 4, max: 15 })
-    expect(savedOfflineFallback.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(15)
+    expect(savedOfflineKnown.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 2, max: 30 })
+    expect(savedOfflineKnown.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(25)
+
+    const baseHappywanRun = makeRunRow({ storyboard: {} })
+    const happywanRun = {
+      ...baseHappywanRun,
+      templateSnapshot: {
+        ...baseHappywanRun.templateSnapshot,
+        modelConfig: { videoModelKey: 'bopbop::happywan-nv' },
+      },
+    }
+    db.runs = [happywanRun]
+    delete db.items[0].stageOutputs.storyboard
+    modelSelectionMock.resolveModelSelection.mockRejectedValueOnce(new Error('model lookup offline'))
+    const savedOfflineHappywan = await reviewBatchItemStage({
+      workspaceOwnerId: 'ws-1',
+      batchRunId: 'run-1',
+      itemId: 'item-1',
+      stage: 'storyboard',
+      action: 'save_draft',
+      expectedRevision: savedOfflineKnown.item.revision,
+      editedOutput: {
+        aspectRatio: '9:16',
+        pacingStyle: '标准',
+        shots: [
+          { shotId: 's1', sceneIndex: 1, title: '镜1', durationSec: 42, shotType: '中景', cameraMovement: '固定', visualDescription: '1', videoPrompt: '动作1', referencedAssetIds: [], inputMode: 'text', negativeConstraints: '' },
+        ],
+      },
+    })
+    expect(savedOfflineHappywan.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 4, max: 45 })
+    expect(savedOfflineHappywan.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(42)
+
+    const baseUnknownRun = makeRunRow({ storyboard: {} })
+    const unknownModelRun = {
+      ...baseUnknownRun,
+      templateSnapshot: {
+        ...baseUnknownRun.templateSnapshot,
+        modelConfig: { videoModelKey: 'custom::unknown-video' },
+      },
+    }
+    db.runs = [unknownModelRun]
+    delete db.items[0].stageOutputs.storyboard
+    modelSelectionMock.resolveModelSelection.mockRejectedValueOnce(new Error('model lookup offline'))
+    const savedOfflineUnknown = await reviewBatchItemStage({
+      workspaceOwnerId: 'ws-1',
+      batchRunId: 'run-1',
+      itemId: 'item-1',
+      stage: 'storyboard',
+      action: 'save_draft',
+      expectedRevision: savedOfflineHappywan.item.revision,
+      editedOutput: {
+        aspectRatio: '9:16',
+        pacingStyle: '标准',
+        shots: [
+          { shotId: 's1', sceneIndex: 1, title: '镜1', durationSec: 25, shotType: '中景', cameraMovement: '固定', visualDescription: '1', videoPrompt: '动作1', referencedAssetIds: [], inputMode: 'text', negativeConstraints: '' },
+        ],
+      },
+    })
+    expect(savedOfflineUnknown.item.stageOutputs.storyboard?.allowedDurationRange).toEqual({ min: 4, max: 15 })
+    expect(savedOfflineUnknown.item.stageOutputs.storyboard?.shots[0].durationSec).toBe(15)
   })
 
   it('S4 parallel storyboard respects S1 3–6s beat durations and edited s1.estimatedDurationSec when S2 is skipped', async () => {

@@ -22,6 +22,105 @@ export const CANVAS_VIDEO_DURATION_MAX = 45
 export const CANVAS_VIDEO_FPS_MIN = 1
 export const CANVAS_VIDEO_FPS_MAX = 120
 
+function buildIntegerRange(min: number, max: number): number[] {
+  const start = Math.max(1, Math.round(min))
+  const end = Math.max(start, Math.round(max))
+  return Array.from({ length: end - start + 1 }, (_, idx) => start + idx)
+}
+
+/**
+ * Infers official integer/discrete duration options for known video model families
+ * when catalog capability metadata is unavailable (e.g. unmatched alias or offline fallback).
+ * Returns null for unrecognized model keys so callers can apply their own generic default.
+ */
+export function inferKnownVideoDurationOptions(modelKey: unknown): number[] | null {
+  const normalized = normalizeModelKeyText(modelKey)
+  if (!normalized) return null
+
+  if (normalized.includes('happywan')) {
+    if (isBytestreamHappywanVideoModelKey(normalized) || normalized.includes('prime')) {
+      return buildIntegerRange(2, 45)
+    }
+    return buildIntegerRange(4, 45)
+  }
+
+  if (/(?:^|::|[-_])wan3(?:\.0)?(?:$|[-_.])/.test(normalized)) {
+    return buildIntegerRange(2, 30)
+  }
+
+  if (
+    isSeedance25VideoModelKey(normalized)
+    || normalized === 'bopbop::seedance2.5'
+    || normalized === 'bopbop::seedance2.5-flash'
+    || normalized === 'nori::seedance2.5-flash'
+    || /(?:seedance|norivideo)[\s._-]*2[._-]5/.test(normalized)
+  ) {
+    return buildIntegerRange(4, 30)
+  }
+
+  if (/(?:seedance)[\s._-]*2[._-]0/.test(normalized)) {
+    return buildIntegerRange(4, 15)
+  }
+
+  if (/(?:seedance)[\s._-]*1[._-]5/.test(normalized)) {
+    return buildIntegerRange(4, 12)
+  }
+
+  if (/(?:seedance)[\s._-]*1[._-]0/.test(normalized)) {
+    return buildIntegerRange(2, 12)
+  }
+
+  if (/kling[-_/](?:video\/)?v3(?:$|[-_/])/.test(normalized)) {
+    return buildIntegerRange(3, 15)
+  }
+
+  if (/kling[-_/](?:video\/)?v2\.5/.test(normalized)) {
+    return [5, 10]
+  }
+
+  if (/veo-3(?:\.\d+)?/.test(normalized)) {
+    return [4, 6, 8]
+  }
+
+  if (/veo-2(?:\.\d+)?/.test(normalized)) {
+    return [5, 6, 8]
+  }
+
+  if (/minimax-hailuo/.test(normalized)) {
+    return [6, 10]
+  }
+
+  if (/minimax-h3/.test(normalized)) {
+    return buildIntegerRange(4, 15)
+  }
+
+  if (/(?:^|::)t2v-01(?:-director)?$/.test(normalized)) {
+    return [6]
+  }
+
+  if (/happyhorse-1\.1/.test(normalized)) {
+    return buildIntegerRange(3, 15)
+  }
+
+  if (/viduq3-pro/.test(normalized)) {
+    return buildIntegerRange(1, 16)
+  }
+
+  if (/viduq2/.test(normalized)) {
+    return buildIntegerRange(1, 10)
+  }
+
+  if (/viduq1/.test(normalized)) {
+    return [5]
+  }
+
+  if (/vidu2\.0/.test(normalized)) {
+    return [4, 8]
+  }
+
+  return null
+}
+
 export const CANVAS_VIDEO_SUPERRESOLVE_TARGETS = ['720p', '1080p', '4k'] as const
 
 export type CanvasVideoSuperresolveTarget = (typeof CANVAS_VIDEO_SUPERRESOLVE_TARGETS)[number]

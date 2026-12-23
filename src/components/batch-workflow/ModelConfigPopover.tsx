@@ -22,7 +22,7 @@ import {
   resolveImageAspectRatioOptions,
   type VideoModelCapabilities,
 } from './model-config-normalize'
-import { resolveVideoModelMeta } from './workflow-client-utils'
+import { findMatchingVideoModel, resolveVideoModelMeta } from './workflow-client-utils'
 
 export type ModelSlotKind = 'video_understanding' | 'text' | 'image' | 'video'
 
@@ -325,7 +325,7 @@ export function ModelConfigPopover({
     if (dirtyRef.current) return
     let nextDraft = modelConfig
     if (kind === 'video') {
-      const matched = models.find((m) => m.modelKey === modelConfig.videoModelKey) || null
+      const matched = findMatchingVideoModel(modelConfig.videoModelKey, models)
       if (matched) {
         const meta = getOptionMeta(matched, modelConfig.videoModelKey)
         const prevSynced = prevSyncedVideoRef.current
@@ -366,8 +366,10 @@ export function ModelConfigPopover({
         : draft.videoModelKey
 
   const selectedModel = useMemo(
-    () => models.find((m) => m.modelKey === selectedModelKey) || null,
-    [models, selectedModelKey],
+    () => (kind === 'video'
+      ? findMatchingVideoModel(selectedModelKey, models)
+      : (models.find((m) => m.modelKey === selectedModelKey) || null)),
+    [kind, models, selectedModelKey],
   )
   const selectedMeta = useMemo(() => getOptionMeta(selectedModel, selectedModelKey), [selectedModel, selectedModelKey])
 

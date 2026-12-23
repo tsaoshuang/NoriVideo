@@ -84,12 +84,6 @@ function setInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: string
   el.dispatchEvent(new Event('change', { bubbles: true }))
 }
 
-function setSelectValue(el: HTMLSelectElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!
-  setter.call(el, value)
-  el.dispatchEvent(new Event('change', { bubbles: true }))
-}
-
 describe('S3 Asset & S4 Storyboard full CRUD + Insert-Between-Shots', () => {
   let root: Root
   let container: HTMLDivElement
@@ -727,13 +721,14 @@ describe('S3 Asset & S4 Storyboard full CRUD + Insert-Between-Shots', () => {
 
       const modalTitle = modal.querySelector<HTMLInputElement>('input[aria-label="弹窗镜头标题"]')!
       const modalPrompt = modal.querySelector<HTMLTextAreaElement>('textarea')!
-      const modalDuration = modal.querySelector<HTMLSelectElement>('select[aria-label="弹窗镜头时长"]')!
+      const modalDuration = modal.querySelector<HTMLInputElement>('input[type="range"][aria-label="弹窗镜头时长"]')!
+      expect(modalDuration).not.toBeNull()
       expect(modalPrompt.value).toBe('旧提示词2')
 
       await act(async () => {
         setInputValue(modalTitle, '镜二放大更新')
         setInputValue(modalPrompt, '@林小满 推开 @便利店门口 玻璃门。')
-        setSelectValue(modalDuration, '10')
+        setInputValue(modalDuration, '10')
       })
 
       const modalSaveBtn = modal.querySelector<HTMLButtonElement>('[data-testid="wf-s4-prompt-modal-save"]')!

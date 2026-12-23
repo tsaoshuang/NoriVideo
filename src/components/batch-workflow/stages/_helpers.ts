@@ -330,11 +330,24 @@ export function durationOptions(
 
 /**
  * S4: preset ceiling options for the "单镜上限" parameter, dynamically bounded by the
- * selected video model's native max duration (e.g. 10/15/20/30s for Seedance 2.5 / Wan 3.0).
+ * selected video model's native max duration (e.g. 10/15/20/30s for Seedance 2.5 / Wan 3.0,
+ * 10/15/20/30/40/45s for HappyWan, or exact discrete options like 4/6/8s for Veo 3.x).
  */
-export function buildMaxShotDurationCapOptions(bounds: { min: number; max: number }): number[] {
+export function buildMaxShotDurationCapOptions(
+  bounds: { min: number; max: number },
+  modelDurationOptions?: readonly number[] | null,
+): number[] {
   const min = Math.max(1, Math.round(bounds.min))
   const max = Math.max(min, Math.round(bounds.max))
+  if (modelDurationOptions && modelDurationOptions.length > 0) {
+    const valid = Array.from(
+      new Set(modelDurationOptions.filter((v) => Number.isFinite(v) && v >= min && v <= max).map((v) => Math.round(v))),
+    ).sort((a, b) => a - b)
+    const isDiscrete = valid.length === 1 || valid.some((val, idx) => idx > 0 && val - valid[idx - 1] !== 1)
+    if (isDiscrete && valid.length > 0) {
+      return valid
+    }
+  }
   const candidates = max <= 12 ? [8, 10, 12] : [10, 15, 20, 30, 40, 45]
   const set = new Set<number>()
   for (const val of candidates) {

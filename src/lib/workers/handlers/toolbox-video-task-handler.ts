@@ -31,6 +31,7 @@ import { pickVideoResultMetadata, type VideoResultMetadata } from '@/lib/video-r
 import { parseModelKeyStrict } from '@/lib/model-config-contract'
 import { resolveRuntimeModelKey } from '@/lib/nori-model-catalog'
 import {
+  inferKnownVideoDurationOptions,
   isBopbopModelKey,
   isBopbopSeedanceVideoModelKey,
   isBytestreamHappywanVideoModelKey,
@@ -424,9 +425,20 @@ export async function handleToolboxVideoTask(job: Job<TaskJobData>) {
         const capabilityDurations = (videoCapabilities?.video?.durationOptions || [])
           .map(Number)
           .filter((value) => Number.isInteger(value) && value > 0)
-        const fallbackMaxDuration = runtimeVideoModelKey.toLowerCase().includes('2.5') ? 30 : 15
-        const isAllowedDuration = capabilityDurations.length > 0
-          ? capabilityDurations.includes(payloadDuration)
+        const inferredDurations = capabilityDurations.length === 0
+          ? inferKnownVideoDurationOptions(runtimeVideoModelKey)
+          : null
+        const effectiveDurations = capabilityDurations.length > 0
+          ? capabilityDurations
+          : (inferredDurations ?? [])
+        const lowerRuntimeKey = runtimeVideoModelKey.toLowerCase()
+        const fallbackMaxDuration = lowerRuntimeKey.includes('happywan')
+          ? 45
+          : lowerRuntimeKey.includes('2.5') || lowerRuntimeKey.includes('wan3')
+            ? 30
+            : 15
+        const isAllowedDuration = effectiveDurations.length > 0
+          ? effectiveDurations.includes(payloadDuration)
           : (payloadDuration >= 4 && payloadDuration <= fallbackMaxDuration)
         if (!Number.isInteger(payloadDuration) || payloadDuration === -1 || !isAllowedDuration) {
           throw new Error(`BOPBOP_VIDEO_DURATION_UNSUPPORTED: ${payloadDuration}`)

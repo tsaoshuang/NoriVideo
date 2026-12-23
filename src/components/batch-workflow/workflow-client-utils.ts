@@ -1,5 +1,9 @@
 import { readApiErrorMessage } from '@/lib/api/read-error-message'
-import { isBopbopModelKey, supportsFirstFrameForVideoModel } from '@/lib/canvas/generator-options'
+import {
+  inferKnownVideoDurationOptions,
+  isBopbopModelKey,
+  supportsFirstFrameForVideoModel,
+} from '@/lib/canvas/generator-options'
 import {
   hasBatchRunPendingAsyncTasks,
   stageUsesWorkflowSkill,
@@ -146,9 +150,16 @@ export function resolveVideoModelMeta(
     : generateAudioBoolOptions.includes(true)
   )
 
-  const discreteDurations = readModelNumericOptions(options, ['durationOptions', 'duration'])
+  const explicitDiscreteDurations = readModelNumericOptions(options, ['durationOptions', 'duration'])
   const explicitMin = readPositiveNumber(options?.minDurationSeconds ?? options?.minDuration)
   const explicitMax = readPositiveNumber(options?.maxDurationSeconds ?? options?.maxDuration)
+  const inferredDurations =
+    explicitDiscreteDurations.length === 0 && explicitMin === null && explicitMax === null
+      ? inferKnownVideoDurationOptions(effectiveModelKey)
+      : null
+  const discreteDurations = explicitDiscreteDurations.length > 0
+    ? explicitDiscreteDurations
+    : (inferredDurations ?? [])
 
   let minDurationSec = discreteDurations.length > 0 ? discreteDurations[0] : 4
   if (explicitMin !== null) {
@@ -247,13 +258,42 @@ export function resolveVideoSupportGenerateAudio(
   return !isBopbopModelKey(effectiveKey)
 }
 
+export function findMatchingVideoModel<T extends VideoCapabilityModel>(
+  videoModelKey: string | null | undefined,
+  models: readonly T[],
+  modelAliases?: Readonly<Record<string, string>> | null,
+): T | null {
+  const key = (videoModelKey || '').trim()
+  if (!key || models.length === 0) return null
+  const exact = models.find((model) => model.modelKey === key || model.value === key)
+  if (exact) return exact
+  const aliasTarget = modelAliases?.[key]?.trim()
+  if (aliasTarget) {
+    const byAlias = models.find(
+      (model) => model.modelKey === aliasTarget || model.value === aliasTarget,
+    )
+    if (byAlias) return byAlias
+  }
+  const byRuntime = models.find(
+    (model) => model.runtimeModelKey === key || model.raw?.runtimeModelKey === key,
+  )
+  if (byRuntime) return byRuntime
+  const lowerKey = key.toLowerCase()
+  const lowerAlias = aliasTarget?.toLowerCase()
+  return models.find((model) => {
+    const candidates = [model.modelKey, model.value, model.runtimeModelKey, model.raw?.runtimeModelKey]
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => v.trim().toLowerCase())
+    return candidates.includes(lowerKey) || (lowerAlias ? candidates.includes(lowerAlias) : false)
+  }) ?? null
+}
+
 export function resolveVideoCapabilities(
   videoModelKey: string,
   rawVideoModels: VideoCapabilityModel[],
+  modelAliases?: Readonly<Record<string, string>> | null,
 ): ResolvedVideoCapabilities {
-  const hit = rawVideoModels.find(
-    (model) => model.modelKey === videoModelKey || model.value === videoModelKey,
-  ) ?? null
+  const hit = findMatchingVideoModel(videoModelKey, rawVideoModels, modelAliases)
   return resolveVideoModelMeta(hit, videoModelKey)
 }
 

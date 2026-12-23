@@ -19,6 +19,8 @@ interface CatalogCache {
   entries: BuiltinCapabilityCatalogEntry[]
   exact: Map<string, BuiltinCapabilityCatalogEntry>
   byProviderKey: Map<string, BuiltinCapabilityCatalogEntry>
+  lowerExact: Map<string, BuiltinCapabilityCatalogEntry>
+  lowerByProviderKey: Map<string, BuiltinCapabilityCatalogEntry>
 }
 
 const CATALOG_DIR = path.resolve(process.cwd(), 'standards/capabilities')
@@ -88,6 +90,8 @@ function normalizeEntry(raw: unknown, filePath: string, index: number): BuiltinC
 function buildCache(entries: BuiltinCapabilityCatalogEntry[], signature: string): CatalogCache {
   const exact = new Map<string, BuiltinCapabilityCatalogEntry>()
   const byProviderKey = new Map<string, BuiltinCapabilityCatalogEntry>()
+  const lowerExact = new Map<string, BuiltinCapabilityCatalogEntry>()
+  const lowerByProviderKey = new Map<string, BuiltinCapabilityCatalogEntry>()
 
   for (const entry of entries) {
     const modelKey = composeModelKey(entry.provider, entry.modelId)
@@ -98,15 +102,23 @@ function buildCache(entries: BuiltinCapabilityCatalogEntry[], signature: string)
       throw new Error(`CAPABILITY_CATALOG_DUPLICATE: ${exactKey}`)
     }
     exact.set(exactKey, entry)
+    const lowerExactKey = exactKey.toLowerCase()
+    if (!lowerExact.has(lowerExactKey)) {
+      lowerExact.set(lowerExactKey, entry)
+    }
 
     const providerKey = getProviderKey(entry.provider)
     const fallbackKey = `${entry.modelType}::${providerKey}::${entry.modelId}`
     if (!byProviderKey.has(fallbackKey)) {
       byProviderKey.set(fallbackKey, entry)
     }
+    const lowerFallbackKey = fallbackKey.toLowerCase()
+    if (!lowerByProviderKey.has(lowerFallbackKey)) {
+      lowerByProviderKey.set(lowerFallbackKey, entry)
+    }
   }
 
-  return { signature, entries, exact, byProviderKey }
+  return { signature, entries, exact, byProviderKey, lowerExact, lowerByProviderKey }
 }
 
 function resolveCatalogFiles(): string[] {
@@ -198,12 +210,22 @@ export function findBuiltinCapabilityCatalogEntry(
   const aliasTarget = CAPABILITY_PROVIDER_ALIASES[providerKey]
   if (aliasTarget) {
     const aliasKey = `${modelType}::${aliasTarget}::${modelId}`
-    const aliasMatch = loaded.byProviderKey.get(aliasKey)
+    const aliasMatch = loaded.byProviderKey.get(aliasKey) ?? loaded.lowerByProviderKey.get(aliasKey.toLowerCase())
     if (aliasMatch) {
       return {
         ...aliasMatch,
         capabilities: cloneCapabilities(aliasMatch.capabilities),
       }
+    }
+  }
+
+  // Case-insensitive fallback (e.g. bytestream::happywan -> bytestream::Happywan)
+  const lowerMatch = loaded.lowerExact.get(exactKey.toLowerCase())
+    ?? loaded.lowerByProviderKey.get(fallbackKey.toLowerCase())
+  if (lowerMatch) {
+    return {
+      ...lowerMatch,
+      capabilities: cloneCapabilities(lowerMatch.capabilities),
     }
   }
 

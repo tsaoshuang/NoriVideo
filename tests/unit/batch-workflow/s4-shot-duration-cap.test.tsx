@@ -379,4 +379,133 @@ describe('Stage4 custom single-shot duration cap bounded by video model limit', 
   it('includes custom bounds max in shot duration options when not a preset integer', () => {
     expect(durationOptions({ min: 4, max: 18 }, 10)).toEqual([4, 5, 6, 8, 10, 12, 15, 18])
   })
+
+  it('shows HappyWan 45s model limit, renders ShotDurationSlider in list/filmstrip/modal up to 45s, and dynamically rebinds on model switch', async () => {
+    const onSaveDraft = vi.fn(async () => {})
+    const onUpdateStageParams = vi.fn(async () => {})
+    const happywanDurations = Array.from({ length: 42 }, (_, idx) => idx + 4)
+
+    const renderWithModel = async (
+      videoCapabilities: { supportsFirstLastFrame: boolean; minDurationSec: number; maxDurationSec: number; durationOptions?: number[] },
+      artifact: StoryboardArtifact | null = makeStoryboard([10, 22]),
+      stageParams?: { maxShotDurationSec?: number | null },
+    ) => {
+      await act(async () => {
+        root!.render(
+          <Stage4StoryboardView
+            item={makeItem()}
+            assetsArtifact={makeAssets()}
+            hasUpstreamScript
+            artifact={artifact}
+            modelConfig={{ ...DEFAULT_WORKFLOW_MODEL_CONFIG, videoModelKey: 'nori::happywan-nv' }}
+            videoModels={[{ modelKey: 'nori::happywan-nv', name: 'HappyWan 特价版' }]}
+            videoCapabilities={videoCapabilities}
+            isTrialView={false}
+            stageState={waitingStageState}
+            stageParams={stageParams}
+            running={false}
+            saving={false}
+            canManageSkills={false}
+            onRunStage={vi.fn(async () => {})}
+            onUpdateModelConfig={vi.fn(async () => {})}
+            onUpdateStageParams={onUpdateStageParams}
+            onSaveDraft={onSaveDraft}
+            onApproveAndNext={vi.fn(async () => {})}
+          />,
+        )
+      })
+    }
+
+    root = createRoot(container)
+    // 1. HappyWan (4-45s) with unset stageParams: chip shows 15s / 45s (NOT 15s（模型上限）)
+    await renderWithModel({
+      supportsFirstLastFrame: false,
+      minDurationSec: 4,
+      maxDurationSec: 45,
+      durationOptions: happywanDurations,
+    })
+
+    const chip = container.querySelector('[data-testid="wf-s4-max-duration-chip"]') as HTMLButtonElement
+    expect(chip.textContent).toContain('单镜上限 15s / 45s')
+    expect(chip.textContent).not.toContain('15s（模型上限）')
+
+    // Open generation params: verify 45s preset, 4-45s hint, and custom input max=45
+    await act(async () => {
+      chip.click()
+    })
+    const pills = container.querySelector('[data-testid="wf-s4-max-duration-pills"]') as HTMLElement
+    expect(pills.textContent).toContain('45s · 模型上限')
+    expect(container.textContent).toContain('可选 4–45s（最高不超过当前模型上限 45s）')
+
+    const btn45 = Array.from(pills.querySelectorAll('button')).find((b) => b.textContent?.includes('45s · 模型上限')) as HTMLButtonElement
+    await act(async () => {
+      btn45.click()
+    })
+    expect(onUpdateStageParams).toHaveBeenLastCalledWith({ maxShotDurationSec: 45 })
+    expect(chip.textContent).toContain('单镜上限 45s（模型上限）')
+
+    // 2. Shot duration control is a Slider (no <select> dropdown with 搜索镜头 X 时长) bound to 4..45
+    expect(container.querySelector('select[aria-label="镜头 1 时长"]')).toBeNull()
+    const slider1 = container.querySelector<HTMLInputElement>('input[type="range"][aria-label="镜头 1 时长"]')!
+    const numInput1 = container.querySelector<HTMLInputElement>('[data-testid="wf-shot-duration-slider-1-input"]')!
+    expect(slider1).not.toBeNull()
+    expect(slider1.min).toBe('4')
+    expect(slider1.max).toBe('45')
+    expect(slider1.value).toBe('10')
+    expect(numInput1.value).toBe('10')
+
+    // Drag slider to 38s -> updates draft & total duration in real time
+    await act(async () => {
+      setNativeInputValue(slider1, '38')
+    })
+    expect(slider1.value).toBe('38')
+    expect(numInput1.value).toBe('38')
+    expect(container.querySelector('[data-testid="wf-s4-toolbar-meta"]')?.textContent).toContain('总计 60s')
+
+    // Switch to filmstrip view (胶片墙) -> slider still present & functional up to 45s
+    const filmstripBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '胶片墙') as HTMLButtonElement
+    await act(async () => {
+      filmstripBtn.click()
+    })
+    expect(container.querySelector('.wf-shot-list.is-filmstrip')).not.toBeNull()
+    const filmstripSlider2 = container.querySelector<HTMLInputElement>('input[type="range"][aria-label="镜头 2 时长"]')!
+    expect(filmstripSlider2.max).toBe('45')
+    await act(async () => {
+      setNativeInputValue(filmstripSlider2, '45')
+    })
+    expect(filmstripSlider2.value).toBe('45')
+
+    // Save draft -> preserves 38s and 45s (never truncates to 15s!)
+    const saveBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('保存')) as HTMLButtonElement
+    await act(async () => {
+      saveBtn.click()
+    })
+    expect(onSaveDraft).toHaveBeenCalledTimes(1)
+    const savedHappywan = (onSaveDraft.mock.calls as unknown[][])[0]?.[0] as StoryboardArtifact
+    expect(savedHappywan.allowedDurationRange).toEqual({ min: 4, max: 45 })
+    expect(savedHappywan.shots.map((s) => s.durationSec)).toEqual([38, 45])
+
+    // 3. Switch to discrete model Veo 3.1 ([4, 6, 8]) -> slider snaps across discrete steps & flags out-of-range
+    await renderWithModel(
+      {
+        supportsFirstLastFrame: true,
+        minDurationSec: 4,
+        maxDurationSec: 8,
+        durationOptions: [4, 6, 8],
+      },
+      makeStoryboard([10, 6]),
+    )
+    const veoSlider1 = container.querySelector<HTMLInputElement>('input[type="range"][aria-label="镜头 1 时长"]')!
+    expect(veoSlider1.getAttribute('data-min-sec')).toBe('4')
+    expect(veoSlider1.getAttribute('data-max-sec')).toBe('8')
+    expect(veoSlider1.getAttribute('aria-invalid')).toBe('true')
+    expect(container.querySelector('[data-testid="wf-shot-duration-slider-1-warn"]')?.textContent).toBe('超上限')
+
+    // Drag Veo discrete slider to index 1 -> snaps to 6s
+    await act(async () => {
+      setNativeInputValue(veoSlider1, '1')
+    })
+    expect(container.querySelector<HTMLInputElement>('[data-testid="wf-shot-duration-slider-1-input"]')?.value).toBe('6')
+    expect(veoSlider1.getAttribute('aria-invalid')).toBeNull()
+  })
 })

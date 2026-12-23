@@ -763,13 +763,28 @@ export function listSelectableModelAliasesForViewer(
   const selectableImage = listSelectableModelsForViewer(config, 'image', viewer)
   const selectableLlm = listSelectableModelsForViewer(config, 'llm', viewer)
   const selectableKeys = new Set([...selectableVideo, ...selectableImage, ...selectableLlm].map((model) => model.modelKey))
-  return Object.fromEntries(getEffectiveCatalogRoutes(config)
-    .filter((route) => route.type === 'video' || route.type === 'image' || route.type === 'llm')
-    .map((route) => {
-      const target = route.targetModelKey || ''
-      return [route.key, selectableKeys.has(target) ? target : '']
-    })
-    .filter(([key, value]) => Boolean(value) && key !== value))
+  const aliases: Record<string, string> = {}
+  for (const route of getEffectiveCatalogRoutes(config)) {
+    if (route.type !== 'video' && route.type !== 'image' && route.type !== 'llm') continue
+    const effective = resolveEffectiveRoute(config, route.key, viewer)
+    const target = effective?.targetModelKey || route.targetModelKey || ''
+    if (target && selectableKeys.has(target) && route.key !== target) {
+      aliases[route.key] = target
+    }
+  }
+  const ownerId = viewer?.workspaceOwnerId?.trim() || viewer?.actorId?.trim() || viewer?.userId?.trim() || ''
+  const workspaceMapping = ownerId ? config.teamModelMappings?.[ownerId] : undefined
+  if (workspaceMapping?.entries?.length) {
+    for (const entry of workspaceMapping.entries) {
+      if (!entry.aliasId || !entry.targetModelKey) continue
+      const aliasKey = `team::${entry.aliasId}`
+      const resolvedTarget = aliases[entry.targetModelKey] || entry.targetModelKey
+      if (selectableKeys.has(resolvedTarget) && aliasKey !== resolvedTarget) {
+        aliases[aliasKey] = resolvedTarget
+      }
+    }
+  }
+  return aliases
 }
 
 export function resolveModelKeyForViewer(

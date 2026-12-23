@@ -39,7 +39,6 @@ import {
 import {
   adaptStoryboardArtifactToCapabilities,
   analyzeStoryboardModelCompatibility,
-  buildShotDurationOptionsForCapabilities,
   clampShotDurationForCapabilities,
   isDiscreteDurationOptions,
   normalizeStoryboardInputMode,
@@ -47,6 +46,7 @@ import {
   VIDEO_INPUT_MODE_OPTIONS,
   type NamedVideoModelLike,
 } from './video-model-helpers'
+import { ShotDurationSlider } from './ShotDurationSlider'
 import { useStuckToolbar } from './useStuckToolbar'
 import { scrollParamsBarIntoView, useRegenSignal } from './useRegenSignal'
 import { LlmStageProgress, SaveState, StageCostMeta, type StageCostInfo } from './StageProgress'
@@ -256,8 +256,12 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
   )
 
   const presetCapOptions = useMemo(
-    () => buildMaxShotDurationCapOptions(modelDurationBounds),
-    [modelDurationBounds],
+    () => buildMaxShotDurationCapOptions(modelDurationBounds, videoCapabilities.durationOptions),
+    [modelDurationBounds, videoCapabilities.durationOptions],
+  )
+  const isDiscreteDurationModel = useMemo(
+    () => isDiscreteDurationOptions(videoCapabilities.durationOptions),
+    [videoCapabilities.durationOptions],
   )
   const presetCapSet = useMemo(() => new Set(presetCapOptions), [presetCapOptions])
 
@@ -267,7 +271,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
   const [customCapInput, setCustomCapInput] = useState<string>(initialCapState.inputValue)
   const customCapInputRef = useRef<HTMLInputElement | null>(null)
   const prevPropCapRef = useRef<number | null | undefined>(stageParams?.maxShotDurationSec)
-  const prevModelMaxRef = useRef<number>(modelDurationBounds.max)
+  const prevModelBoundsKeyRef = useRef<string>(`${modelDurationBounds.min}:${modelDurationBounds.max}`)
 
   const effectiveMaxShotDurationSec = useMemo(() => {
     if (customCapOpen) {
@@ -366,15 +370,16 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
   }, [modelDurationBounds, presetCapSet, stageParams?.customInstruction, stageParams?.maxShotDurationSec])
 
   useEffect(() => {
-    if (prevModelMaxRef.current === modelDurationBounds.max) return
-    prevModelMaxRef.current = modelDurationBounds.max
+    const nextBoundsKey = `${modelDurationBounds.min}:${modelDurationBounds.max}`
+    if (prevModelBoundsKeyRef.current === nextBoundsKey) return
+    prevModelBoundsKeyRef.current = nextBoundsKey
     setSavedCapSec((prev) => {
       if (prev === null) return null
       return clampDurationSec(prev, modelDurationBounds)
     })
     if (customCapOpen) {
       const parsed = Number(customCapInput.trim())
-      if (Number.isFinite(parsed) && parsed > modelDurationBounds.max) {
+      if (Number.isFinite(parsed) && (parsed > modelDurationBounds.max || parsed < modelDurationBounds.min)) {
         const clamped = clampDurationSec(Math.round(parsed), modelDurationBounds)
         setSavedCapSec(clamped)
         if (presetCapSet.has(clamped)) {
@@ -565,12 +570,12 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
       aspectRatio: modelConfig.videoAspectRatio || source.aspectRatio,
       videoModelKey: modelConfig.videoModelKey || source.videoModelKey,
       supportsFirstLastFrame,
-      allowedDurationRange: durationBounds,
+      allowedDurationRange: modelDurationBounds,
       shots: source.shots.map((shot) => ({
         ...shot,
         durationSec: clampShotDurationForCapabilities(
           shot.durationSec,
-          durationBounds,
+          modelDurationBounds,
           videoCapabilities.durationOptions,
         ),
         inputMode: normalizeStoryboardInputMode(shot.inputMode, {
@@ -580,9 +585,9 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
       })),
     })
   ), [
-    durationBounds,
     modelConfig.videoAspectRatio,
     modelConfig.videoModelKey,
+    modelDurationBounds,
     supportsFirstFrame,
     supportsFirstLastFrame,
     videoCapabilities.durationOptions,
@@ -694,7 +699,7 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
     pacingStyle: '手动编排',
     videoModelKey: modelConfig.videoModelKey,
     supportsFirstLastFrame,
-    allowedDurationRange: durationBounds,
+    allowedDurationRange: modelDurationBounds,
     shots: [],
   })
 
@@ -1008,23 +1013,25 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
                     </button>
                   )
                 })}
-                <button
-                  type="button"
-                  disabled={running || isTrialView}
-                  data-testid="wf-s4-max-duration-custom-btn"
-                  className={`wf-param-pill${isUsingCustomCap ? ' is-active' : ''}`}
-                  title={`自定义单镜时长上限（${modelDurationBounds.min}–${modelDurationBounds.max} 秒，不超过模型上限）`}
-                  onClick={() => {
-                    setCustomCapOpen(true)
-                    setCustomCapInput(String(effectiveMaxShotDurationSec))
-                    requestAnimationFrame(() => {
-                      customCapInputRef.current?.focus()
-                      customCapInputRef.current?.select()
-                    })
-                  }}
-                >
-                  自定义
-                </button>
+                {!isDiscreteDurationModel ? (
+                  <button
+                    type="button"
+                    disabled={running || isTrialView}
+                    data-testid="wf-s4-max-duration-custom-btn"
+                    className={`wf-param-pill${isUsingCustomCap ? ' is-active' : ''}`}
+                    title={`自定义单镜时长上限（${modelDurationBounds.min}–${modelDurationBounds.max} 秒，不超过模型上限）`}
+                    onClick={() => {
+                      setCustomCapOpen(true)
+                      setCustomCapInput(String(effectiveMaxShotDurationSec))
+                      requestAnimationFrame(() => {
+                        customCapInputRef.current?.focus()
+                        customCapInputRef.current?.select()
+                      })
+                    }}
+                  >
+                    自定义
+                  </button>
+                ) : null}
               </div>
               {isUsingCustomCap ? (
                 <div className="wf-duration-custom">
@@ -1349,17 +1356,6 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
             {draft.shots.map((shot, idx) => {
               const isSelected = selectedShotId === shot.shotId
               const isAdvOpen = expandedAdvancedShotId === shot.shotId
-              const allowedDurationList = videoCapabilities.durationOptions ?? Array.from({length:durationBounds.max-durationBounds.min+1},(_,i)=>durationBounds.min+i)
-              const selectDurationOptions = buildShotDurationOptionsForCapabilities(
-                durationBounds,
-                shot.durationSec,
-                videoCapabilities.durationOptions,
-              )
-              const durationOutOfRange = Number.isFinite(shot.durationSec) && (
-                shot.durationSec > durationBounds.max
-                || shot.durationSec < durationBounds.min
-                || !allowedDurationList.includes(shot.durationSec)
-              )
               const adjOpen = adjustOpenIds.has(shot.shotId)
               const hideMeta = simpleMode && !adjOpen
               const metaSummary = [shot.shotType, shot.cameraMovement, shot.durationSec ? `${shot.durationSec} 秒` : ''].filter(Boolean).join(' · ')
@@ -1405,23 +1401,18 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
                           </button>
                         </>
                       ) : null}
-                      <select
-                        data-expert-only={hideMeta || undefined}
-                        className="wf-select wf-select-sm wf-input-quiet wf-num"
-                        style={{ width: 124 }}
-                        aria-invalid={durationOutOfRange}
-                        title={durationOutOfRange ? '当前模型不支持这个时长，请重新选择' : '镜头时长'}
-                        aria-label={`镜头 ${idx + 1} 时长`}
-                        disabled={isTrialView}
+                      <ShotDurationSlider
+                        dataExpertOnly={hideMeta}
                         value={shot.durationSec}
-                        onChange={(e) => updateShot(idx, { durationSec: Number(e.target.value) || durationBounds.min })}
-                      >
-                        {selectDurationOptions.map((sec) => (
-                          <option key={sec} value={sec}>
-                            {sec}s{durationOutOfRange && sec === shot.durationSec ? (sec > durationBounds.max ? '（超上限）' : '（不兼容）') : ''}
-                          </option>
-                        ))}
-                      </select>
+                        min={modelDurationBounds.min}
+                        max={modelDurationBounds.max}
+                        allowedDurations={videoCapabilities.durationOptions}
+                        disabled={isTrialView}
+                        compact={filmstripMode}
+                        ariaLabel={`镜头 ${idx + 1} 时长`}
+                        testId={`wf-shot-duration-slider-${idx + 1}`}
+                        onChange={(nextSec) => updateShot(idx, { durationSec: nextSec })}
+                      />
 
                       <input
                         data-expert-only={hideMeta || undefined}
@@ -1888,17 +1879,6 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
             const modalIdx = draft.shots.findIndex((s) => s.shotId === promptModalShotId)
             const modalShot = modalIdx >= 0 ? draft.shots[modalIdx] : null
             if (!modalShot) return null
-            const modalAllowedDurationList = videoCapabilities.durationOptions ?? Array.from({length:durationBounds.max-durationBounds.min+1},(_,i)=>durationBounds.min+i)
-            const modalSelectDurationOptions = buildShotDurationOptionsForCapabilities(
-              durationBounds,
-              modalShot.durationSec,
-              videoCapabilities.durationOptions,
-            )
-            const modalDurationOutOfRange = Number.isFinite(modalShot.durationSec) && (
-              modalShot.durationSec > durationBounds.max
-              || modalShot.durationSec < durationBounds.min
-              || !modalAllowedDurationList.includes(modalShot.durationSec)
-            )
             return (
               <ViewportDialogLayer>
                 <div
@@ -1996,20 +1976,16 @@ export const Stage4StoryboardView = memo(function Stage4StoryboardView({
                     <div className="wf-modal-foot">
                       <div className="inline-flex items-center gap-2">
                         <span className="wf-param-label">时长</span>
-                        <select
-                          className="wf-select wf-select-sm wf-num"
-                          aria-label="弹窗镜头时长"
-                          style={{ width: 'auto', minWidth: 78 }}
-                          disabled={isTrialView}
+                        <ShotDurationSlider
                           value={modalShot.durationSec}
-                          onChange={(e) => updateShot(modalIdx, { durationSec: Number(e.target.value) || durationBounds.min })}
-                        >
-                          {modalSelectDurationOptions.map((sec) => (
-                            <option key={sec} value={sec}>
-                              {sec}s{modalDurationOutOfRange && sec === modalShot.durationSec ? (sec > durationBounds.max ? '（超上限）' : '（不兼容）') : ''}
-                            </option>
-                          ))}
-                        </select>
+                          min={modelDurationBounds.min}
+                          max={modelDurationBounds.max}
+                          allowedDurations={videoCapabilities.durationOptions}
+                          disabled={isTrialView}
+                          ariaLabel="弹窗镜头时长"
+                          testId="wf-s4-modal-duration-slider"
+                          onChange={(nextSec) => updateShot(modalIdx, { durationSec: nextSec })}
+                        />
                       </div>
                       <div className="flex items-center gap-2">
                         <button

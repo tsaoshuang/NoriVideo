@@ -97,6 +97,7 @@ import {
   type CanvasReferenceMediaSummary,
 } from '@/lib/canvas/generation-input-schema'
 import {
+  inferKnownVideoDurationOptions,
   isBopbopModelKey,
   isBopbopSeedanceVideoModelKey,
   isOpenLuxImageModelKey,
@@ -582,9 +583,12 @@ export interface VideoCapabilitiesSummary {
   maxAudios: number
 }
 
-export function resolveVideoCapabilitiesSummary(actualVideoModelKey: string): VideoCapabilitiesSummary {
-  const runtimeKey = resolveRuntimeModelKey(actualVideoModelKey) || actualVideoModelKey
-  const capabilities = resolveBuiltinCapabilitiesByModelKey('video', runtimeKey)
+export function resolveVideoCapabilitiesSummary(
+  actualVideoModelKey: string,
+  viewer?: ModelViewerContext | null,
+): VideoCapabilitiesSummary {
+  const runtimeKey = resolveRuntimeModelKey(actualVideoModelKey, viewer) || actualVideoModelKey
+  const capabilities = resolveBuiltinCapabilitiesByModelKey('video', runtimeKey, viewer)
   const fields = getCapabilityOptionFields('video', capabilities)
   const inputSchema = resolveCanvasGenerationInputSchema('video', capabilities)
   const surfaceFlags = resolveVideoModelSurfaceFlags(runtimeKey)
@@ -595,7 +599,13 @@ export function resolveVideoCapabilitiesSummary(actualVideoModelKey: string): Vi
         .filter((n) => Number.isFinite(n) && n > 0)
         .sort((a, b) => a - b)
     : []
-  const allowed = durationNums.length > 0 ? durationNums : [4, 5, 6, 7, 8, 9, 10, 11, 12, 15]
+  const allowed = durationNums.length > 0
+    ? durationNums
+    : (
+        inferKnownVideoDurationOptions(runtimeKey)
+        ?? inferKnownVideoDurationOptions(actualVideoModelKey)
+        ?? [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+      )
   const resolutionOptions = Array.isArray(fields.resolution)
     ? fields.resolution.filter((v): v is string => typeof v === 'string')
     : ['480p', '720p', '1080p']
@@ -5628,7 +5638,11 @@ async function executeStage4StoryboardCore(params: {
     actorId: params.actorId,
     workspaceOwnerId: params.workspaceOwnerId,
   })
-  const videoCaps = resolveVideoCapabilitiesSummary(effectiveRuntimeVideoKey)
+  const videoCaps = resolveVideoCapabilitiesSummary(effectiveRuntimeVideoKey, {
+    userId: params.actorId,
+    actorId: params.actorId,
+    workspaceOwnerId: params.workspaceOwnerId,
+  })
 
   const session = currentPackageSession(params.skill)
   const { selected, config, cast } = resolveReuse(params.item,session?.audit.reuse)
@@ -8926,7 +8940,7 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
     if(src?.beats?.some(b=>b.cuts?.length) || pacingParams.clipStrategy==='range' || pacingParams.boardTargetSec != null) {
       const viewer={workspaceOwnerId:params.workspaceOwnerId,actorId:params.actorId,userId:params.actorId}
       const resolved=await resolveValidatedModelForStage({...viewer,requestedModelKey:run.modelConfig.videoModelKey,type:'video'})
-      const caps=resolveVideoCapabilitiesSummary(resolveEffectiveRuntimeVideoModelKey(resolved,viewer))
+      const caps=resolveVideoCapabilitiesSummary(resolveEffectiveRuntimeVideoModelKey(resolved,viewer), viewer)
       const ceiling=resolveSkillAwareStage4MaxShotDuration(caps,mergedStageParams as StoryboardStageParams,skill)
       const available=caps.durationRange.allowed.filter(d=>d<=ceiling)
       const conflict=pacingError({...pacingParams,boardMode:modeFor(item,pacingParams.boardMode)},available) || (modeFor(item,pacingParams.boardMode)==='strict' && groupedConflict(src,Math.max(0,...available)))
@@ -10842,11 +10856,6 @@ export async function reviewBatchItemStage(params: {
     let supportsFirstLastFrame = Boolean((normalizedEditedOutput as { supportsFirstLastFrame?: boolean }).supportsFirstLastFrame)
     let supportsFirstFrame = (normalizedEditedOutput as { supportsFirstFrame?: boolean }).supportsFirstFrame !== false
     let resolvedVideoModelKey = cleanText((normalizedEditedOutput as { videoModelKey?: string }).videoModelKey) || run.modelConfig.videoModelKey
-    const storyboardStageConfig = run.templateSnapshot.stages.find((stg) => stg.stage === 'storyboard')
-    const mergedStoryboardParams: StoryboardStageParams = {
-      ...(asRecord(storyboardStageConfig?.options) as StoryboardStageParams),
-      ...(asRecord(run.templateSnapshot.stageParams?.storyboard) as StoryboardStageParams),
-    }
     try {
       const videoViewer: ModelViewerContext = {
         userId: params.actorId || params.workspaceOwnerId,
@@ -10860,11 +10869,11 @@ export async function reviewBatchItemStage(params: {
         type: 'video',
       })
       const effectiveRuntimeVideoKey = resolveEffectiveRuntimeVideoModelKey(videoResolved, videoViewer)
-      const videoCaps = resolveVideoCapabilitiesSummary(effectiveRuntimeVideoKey)
-      const effectiveMaxDur = resolveEffectiveStage4MaxShotDuration(videoCaps, mergedStoryboardParams)
-      const cappedAllowed = videoCaps.durationRange.allowed.filter((d) => d <= effectiveMaxDur)
-      allowedDurations = cappedAllowed.length > 0 ? cappedAllowed : [effectiveMaxDur]
-      allowedDurationRange = { min: videoCaps.durationRange.min, max: effectiveMaxDur }
+      const videoCaps = resolveVideoCapabilitiesSummary(effectiveRuntimeVideoKey, videoViewer)
+      allowedDurations = videoCaps.durationRange.allowed.length > 0
+        ? videoCaps.durationRange.allowed
+        : [videoCaps.durationRange.max]
+      allowedDurationRange = { min: videoCaps.durationRange.min, max: videoCaps.durationRange.max }
       supportsFirstLastFrame = videoCaps.supportsFirstLastFrame
       supportsFirstFrame = videoCaps.supportsFirstFrame
       resolvedVideoModelKey = videoResolved.modelKey
@@ -10874,17 +10883,19 @@ export async function reviewBatchItemStage(params: {
       }
       const existingRange = (normalizedEditedOutput as { allowedDurationRange?: { min?: number; max?: number } }).allowedDurationRange
         || item.stageOutputs.storyboard?.allowedDurationRange
-      const minDur = typeof existingRange?.min === 'number' && existingRange.min > 0 ? Math.floor(existingRange.min) : 4
+      const inferredDurations = inferKnownVideoDurationOptions(run.modelConfig.videoModelKey)
+      const inferredMin = inferredDurations?.[0]
+      const inferredMax = inferredDurations?.[inferredDurations.length - 1]
+      const minDur = typeof existingRange?.min === 'number' && existingRange.min > 0
+        ? Math.floor(existingRange.min)
+        : (inferredMin ?? 4)
       const maxDur = typeof existingRange?.max === 'number' && existingRange.max >= minDur
         ? Math.floor(existingRange.max)
-        : Math.max(minDur, DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC)
-      const configuredCap = mergedStoryboardParams.maxShotDurationSec
-      const effectiveFallbackMax =
-        typeof configuredCap === 'number' && Number.isFinite(configuredCap) && configuredCap > 0
-          ? Math.min(maxDur, Math.max(minDur, Math.round(configuredCap)))
-          : maxDur
-      allowedDurations = Array.from({ length: effectiveFallbackMax - minDur + 1 }, (_, i) => minDur + i)
-      allowedDurationRange = { min: minDur, max: effectiveFallbackMax }
+        : Math.max(minDur, inferredMax ?? DEFAULT_WORKFLOW_MAX_SHOT_DURATION_SEC)
+      allowedDurations = inferredDurations && !existingRange
+        ? inferredDurations
+        : Array.from({ length: maxDur - minDur + 1 }, (_, i) => minDur + i)
+      allowedDurationRange = { min: minDur, max: maxDur }
     }
     const rawShots = normalizedEditedOutput.shots as StoryboardShotItem[]
     normalizedEditedOutput = {
@@ -11230,7 +11241,7 @@ export async function runStageSkillTrial(params: {
       type: 'video',
     })
     const effectiveRuntimeTrialVideoKey = resolveEffectiveRuntimeVideoModelKey(resolved, trialViewer)
-    const caps = resolveVideoCapabilitiesSummary(effectiveRuntimeTrialVideoKey)
+    const caps = resolveVideoCapabilitiesSummary(effectiveRuntimeTrialVideoKey, trialViewer)
     const rawTrialAspectRatio = normalizeVideoAspectRatio(
       explicitTrialOverride.aspectRatio
         || run.modelConfig.videoAspectRatio
