@@ -86,7 +86,7 @@ export function ExecutionBar({
       </small>
       {report && report.skillId === skill.id && report.version === skill.version && (
         <small>
-          最近执行 · 预载 {report.preloadCount ?? report.preloaded?.length ?? 0} 份 · 请求 {report.requests} 次
+          最近执行 · 预载 {report.preloadCount ?? report.injectedPaths?.length ?? report.preloaded?.length ?? 0} 份 · 请求 {report.requests} 次
         </small>
       )}
       {notices.length > 0 && (

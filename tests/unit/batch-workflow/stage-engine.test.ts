@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { originalProducts, verifyProducts } from '@/lib/batch-workflow/product-protection'
-import { stageEngine, requiredReferences } from '@/lib/batch-workflow/stage-engine'
+import {
+  classifyScriptRewriteAction,
+  requiredReferences,
+  selectReferencesForScriptRewriteStep,
+  stageEngine,
+} from '@/lib/batch-workflow/stage-engine'
 import type { WorkflowSkillDTO } from '@/lib/batch-workflow/types'
 
 const skill = { stage: 'script_rewrite', persistedPackage: true, packageOrigin: 'stored',
@@ -17,6 +22,24 @@ describe('manual package execution', () => {
   })
   it('keeps reading order and leaves optional files on demand', () => {
     expect(requiredReferences('强制先读取 `references/z.md`，再读取 `references/a.md`。按需 references/b.md；必读 references/a.md')).toEqual(['references/z.md','references/a.md'])
+  })
+  it('classifies bible_structure_repair and bible_product_repair as lightweight json_repair with zero injected references', () => {
+    expect(classifyScriptRewriteAction('batch-workflow.script_rewrite.bible')).toBe('bible')
+    expect(classifyScriptRewriteAction('batch-workflow.script_rewrite.bible_structure_repair')).toBe('json_repair')
+    expect(classifyScriptRewriteAction('batch-workflow.script_rewrite.bible_product_repair')).toBe('json_repair')
+    expect(classifyScriptRewriteAction('batch-workflow.script_rewrite.g1_1')).toBe('review')
+    expect(classifyScriptRewriteAction('batch-workflow.script_rewrite.chunk_1')).toBe('chunk')
+
+    const paths = [
+      'SKILL.md',
+      'references/logical-continuity-and-causality.md',
+      'references/story-product-integration.md',
+      'references/duration-and-pacing.md',
+      'references/quality-review.md',
+    ]
+    expect(selectReferencesForScriptRewriteStep(paths, 'json_repair', true)).toEqual([])
+    expect(selectReferencesForScriptRewriteStep(paths.slice(0, 2), 'json_repair', false)).toEqual([])
+    expect(selectReferencesForScriptRewriteStep(paths, 'bible', true)).toContain('references/story-product-integration.md')
   })
 })
 

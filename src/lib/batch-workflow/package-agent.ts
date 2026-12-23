@@ -5,7 +5,7 @@ import { resolveReuse, shotWarnings, stageConflict, type AssetReuse } from './st
 import { calls, digest, inspect } from '../skill-agent/runtime.mjs'
 import { convert } from '../skill-agent/artifacts.mjs'
 import { inspectRequiredReferences, selectReferencesForScriptRewriteStep, classifyScriptRewriteAction } from './stage-engine'
-import { nativePackagePrompt, skillGuide } from './skill-guide'
+import { filterSkillGuide, nativePackagePrompt, skillGuide } from './skill-guide'
 import { adaptStageRows, PackageFormatError } from './skill-output'
 import { repairCandidates } from './board-repair'
 import { artifactBody, parseArtifact } from './skill-artifact'
@@ -21,6 +21,9 @@ export type PackageAudit = {
   // Summary-only fields. Never used to authorize a replay.
   freeAssembly?: boolean
   preloadCount?: number
+  declaredPreloadCount?: number
+  injectedPaths?: string[]
+  stepPreloads?: { action: string; paths: string[] }[]
   deliveryCount?: number
   segments?: { index:number; key:string; shots:Record<string,unknown>[]; pacingStyle:string }[]
   durationExceptions?: number[]
@@ -72,6 +75,7 @@ export type PackageSession = {
   audit: PackageAudit
   prompt: string
   guide?: ReturnType<typeof skillGuide>
+  fullGuide?: ReturnType<typeof skillGuide>
   files: Record<string, string>
   stopped: boolean
   paused: boolean
@@ -218,7 +222,8 @@ export function preparePackageSession(
     }
   }
   const contractVersion = continuing ? previous?.contractVersion : 2
-  const guide = contractVersion ? skillGuide(instructions,files,preloaded,contractVersion === 2) : undefined
+  const fullGuide = contractVersion ? skillGuide(instructions, files, [], contractVersion === 2) : undefined
+  const guide = fullGuide ? filterSkillGuide(fullGuide, preloaded) : undefined
   const evidence = contractVersion === 2 ? {required,missing,responses:[...(continuing ? previous?.guide?.responses ?? [] : [])]} : {}
   const audit: PackageAudit = {
     ...(guide ? {contractVersion,guide:{...evidence,steps:guide.steps,linked:guide.linked,deliveries:[...(continuing ? previous?.guide?.deliveries ?? [] : [])]}} : {}),
@@ -233,6 +238,9 @@ export function preparePackageSession(
     fingerprintVersion: options.resume || options.replyTo ? previous?.fingerprintVersion : 2,
     hash: inspect(files).hash,
     preloaded,
+    declaredPreloadCount: preloaded.length,
+    ...(continuing && previous?.injectedPaths ? { injectedPaths: [...previous.injectedPaths], preloadCount: previous.injectedPaths.length } : {}),
+    ...(continuing && previous?.stepPreloads ? { stepPreloads: previous.stepPreloads.map((row) => ({ action: row.action, paths: [...row.paths] })) } : {}),
     ...(stage === 'script_rewrite' ? { routePaths: routed, stagedReview } : {}),
     events: routed.length ? [`洗稿路径 · ${routed.filter(p => preloaded.includes(p)).length}/${routed.length} 份正文预载，含条件资料`] : [],
     issues: missing.length
@@ -326,6 +334,7 @@ export function preparePackageSession(
     stopped: false,
     paused: false,
     ...(guide ? { guide } : {}),
+    ...(fullGuide ? { fullGuide } : {}),
     prompt: guide ? nativePackagePrompt(stage,body,guide,audit.instruction) : `${body}\n可用资料 ${JSON.stringify(Object.keys(files))}\n只允许只读工具。需要时单独输出 {"tool":"read_skill_file","args":{"path":"资料路径"}} 或 list_skill_files、search_skill_files(query)。禁止执行脚本。请遵照本批场次、输出契约和确认稿。需要确认时用 ask_user(question)。\n人工补充要求：${audit.instruction}`,
   }
   sessions.set(skill, session)
@@ -337,8 +346,49 @@ export function packageContextKey(value:unknown) {
     ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v))
 }
 
-export function packagePrompt(session: PackageSession, system: string, action?: string) {
+export function truncateSkillMarkdown(raw: string, cap: number): string {
+  if (raw.length <= cap) return raw
+  const notice = '\n\n[... SKILL.md 其余内容已按本步上下文预算安全截断，如需查阅完整原文请使用 read_skill_file("SKILL.md") ...]'
+  const budget = Math.max(1, cap - notice.length)
+  const slice = raw.slice(0, budget)
+  const lastNewline = slice.lastIndexOf('\n')
+  const cut = lastNewline > 0 ? slice.slice(0, lastNewline) : slice
+  return `${cut}${notice}`
+}
+
+function recordStepPreload(audit: PackageAudit, action: string, loadedPaths: readonly string[]): void {
+  audit.declaredPreloadCount = audit.preloaded.length
+  const injected = new Set(audit.injectedPaths ?? [])
+  for (const path of loadedPaths) injected.add(path)
+  audit.injectedPaths = [...injected]
+  audit.preloadCount = audit.injectedPaths.length
+  audit.stepPreloads ??= []
+  const existingIdx = audit.stepPreloads.findIndex((row) => row.action === action)
+  const entry = { action, paths: [...loadedPaths] }
+  if (existingIdx >= 0) audit.stepPreloads[existingIdx] = entry
+  else audit.stepPreloads.push(entry)
+}
+
+export function packagePrompt(
+  session: PackageSession,
+  system: string,
+  action?: string,
+  options?: { recordAudit?: boolean },
+) {
+  const shouldRecord = options?.recordAudit !== false
   const step = session.stage === 'script_rewrite' ? classifyScriptRewriteAction(action) : 'other'
+
+  if (step === 'json_repair') {
+    if (shouldRecord) recordStepPreload(session.audit, action || step, [])
+    return [
+      system,
+      `【安装包轻量修补 · ${session.stage}】当前为纯 JSON 结构/字段修补步骤，不预载创作参考文档；严格遵守上方修补模板与硬约束，只输出合法 JSON 对象，禁止执行脚本。`,
+      session.audit.instruction.trim() ? `人工补充要求：${session.audit.instruction}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  }
+
   if (step !== 'other' && session.audit.preloaded.length > 4) {
     const selectedPaths = selectReferencesForScriptRewriteStep(
       session.audit.preloaded,
@@ -349,17 +399,25 @@ export function packagePrompt(session: PackageSession, system: string, action?: 
     const skillCap = step === 'chunk' ? 12000 : 18000
     let usedChars = 0
     const sections: string[] = []
+    const loadedPaths: string[] = []
     for (const path of selectedPaths) {
       const raw = session.files[path]
       if (typeof raw !== 'string' || !raw.trim()) continue
-      const content = path === 'SKILL.md' && raw.length > skillCap ? raw.slice(0, skillCap) : raw
+      const content = path === 'SKILL.md' && raw.length > skillCap ? truncateSkillMarkdown(raw, skillCap) : raw
       if (usedChars + content.length > maxTotalChars && sections.length > 0) break
       sections.push(`【${path}】\n${content}`)
+      loadedPaths.push(path)
       usedChars += content.length
     }
+    if (shouldRecord) recordStepPreload(session.audit, action || step, loadedPaths)
     const stepBody = sections.join('\n')
-    if (session.audit.contractVersion && session.guide) {
-      return system + '\n' + nativePackagePrompt(session.stage, stepBody, session.guide, session.audit.instruction)
+    const stepGuide = session.fullGuide
+      ? filterSkillGuide(session.fullGuide, loadedPaths)
+      : session.guide
+        ? skillGuide(session.files['SKILL.md'] || '', session.files, loadedPaths, session.audit.contractVersion === 2)
+        : undefined
+    if (session.audit.contractVersion && stepGuide) {
+      return system + '\n' + nativePackagePrompt(session.stage, stepBody, stepGuide, session.audit.instruction)
     }
     const main = session.files['SKILL.md']
     const instructions = main.replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, '').trim()
@@ -371,6 +429,7 @@ export function packagePrompt(session: PackageSession, system: string, action?: 
     return baseSystem + '\n' + toolSuffix
   }
 
+  if (shouldRecord) recordStepPreload(session.audit, action || session.stage, session.audit.preloaded)
   if (session.audit.contractVersion) return system + '\n' + session.prompt
   const main = session.files['SKILL.md']
   const instructions = main.replace(/^---\r?\n[\s\S]*?\r?\n---\s*/, '').trim()

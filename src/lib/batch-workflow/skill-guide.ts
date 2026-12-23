@@ -23,6 +23,18 @@ export function skillGuide(instructions: string, files: Record<string, string>, 
   return { steps: discoverSteps(instructions), linked, index }
 }
 
+export function filterSkillGuide(
+  fullGuide: ReturnType<typeof skillGuide>,
+  loadedPaths: readonly string[],
+): ReturnType<typeof skillGuide> {
+  const loaded = new Set(loadedPaths)
+  return {
+    steps: fullGuide.steps,
+    linked: fullGuide.linked.filter((p) => !loaded.has(p)),
+    index: fullGuide.index.filter((row) => !loaded.has(row.path)),
+  }
+}
+
 export function nativePackagePrompt(
   stage: WorkflowStage,
   body: string,

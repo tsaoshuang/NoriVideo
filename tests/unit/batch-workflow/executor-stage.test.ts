@@ -2936,6 +2936,168 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
       expect(structureRepairCalls).toBe(1)
       expect(r2.outcome).toBe('failed')
       expect(r2.item.errorMessage).toContain('stagingPlan')
+
+      // 3. Complete stagingPlan without handoffs (f66154ba/a5bd505a pattern) -> synthesizes handoffs at 0 LLM cost
+      db.items = [makeItem()]
+      db.tasks = []
+      structureRepairCalls = 0
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const sys = String(messages[0]?.content || '')
+        const usr = String(messages.at(-1)?.content || '')
+        if (sys.includes('总纲结构补正')) {
+          structureRepairCalls += 1
+        }
+        const match = usr.match(/rule 必须逐字对应 (\[.*?\])。/)
+        const gate = usr.match(/(G[1-4]) 第 (\d+) 次审核/)
+        if (match && gate) {
+          const rules = JSON.parse(match[1]) as string[]
+          return {
+            content: JSON.stringify({
+              checks: rules.map((rule, i) => ({
+                rule,
+                scene: gate[1] === 'G3' ? i + 1 : 1,
+                result: 'pass',
+                severity: 'none',
+                finding: `${rule}核验通过`,
+              })),
+            }),
+          }
+        }
+        if (usr.includes('原剧本总览')) {
+          return {
+            content: JSON.stringify({
+              title: '改编',
+              stagingPlan: [
+                {
+                  part: 1,
+                  sceneRange: '1-10',
+                  targetSec: 120,
+                  causalChain: '林小川带着保温杯登门拜访并被冷遇',
+                  knowledgeScope: '众人尚不知保温杯里装的是秘制老汤',
+                  props: '保温杯放在厨房台面',
+                  directorPrevis: '冷色调中景交代隔阂',
+                },
+                {
+                  part: 2,
+                  sceneRange: '11-20',
+                  targetSec: 120,
+                  causalChain: '老汤飘香化解误会并完成最终和解',
+                  knowledgeScope: '全员得知真相',
+                  props: '保温杯端上餐桌中央',
+                  directorPrevis: '暖光近景收尾',
+                },
+              ],
+            }),
+          }
+        }
+        return {
+          content: JSON.stringify({
+            scenes: [{ ...scene('林小川拿起保温杯'), dialogue: '林小川：进屋坐坐吧' }],
+          }),
+        }
+      })
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          isCommerceVideo: false,
+          targetDurationSec: 240,
+          packageAgentV2: option,
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const t3 = db.tasks.at(-1)!
+      const r3 = await runBatchItemStage({
+        ...args,
+        taskId: t3.id,
+        executionKey: t3.payload.executionKey,
+        stageParamsOverride: t3.payload.stageParamsOverride,
+      })
+      expect(r3.item.errorMessage).toBeFalsy()
+      expect(r3.outcome).toBe('waiting_review')
+      expect(structureRepairCalls).toBe(0)
+      expect(r3.item.stageOutputs.packageReports?.script_rewrite?.events.some((e) => e.includes('总纲跨段交接已从 stagingPlan 自动合成兜底'))).toBe(true)
+
+      // 4. When bible_structure_repair IS triggered: prompt carries strict handoffs schema, omits reference docs, and accepts carryOver + handoffNotes
+      db.items = [makeItem()]
+      db.tasks = []
+      structureRepairCalls = 0
+      let capturedRepairSystemPrompt = ''
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const sys = String(messages[0]?.content || '')
+        const usr = String(messages.at(-1)?.content || '')
+        if (sys.includes('总纲结构补正')) {
+          structureRepairCalls += 1
+          capturedRepairSystemPrompt = sys
+          return {
+            content: JSON.stringify({
+              stagingPlan: [
+                { part: 1, sceneRange: '1-10', causalChain: '第一段因果' },
+                { part: 2, sceneRange: '11-20', causalChain: '第二段因果' },
+              ],
+              handoffs: [
+                {
+                  afterPart: 1,
+                  toPart: 2,
+                  sceneRange: '1-10 → 11-20',
+                  carryOver: {
+                    timePlace: '客厅傍晚',
+                    positions: '林小川站门边',
+                    knowledgeState: '众人未察觉真相',
+                    propsState: '保温杯在桌上',
+                    openThreads: ['揭晓老汤来历'],
+                  },
+                  handoffNotes: '第2段从林小川打开保温杯盖切入，保持桌上道具位置一致。',
+                },
+              ],
+            }),
+          }
+        }
+        const match = usr.match(/rule 必须逐字对应 (\[.*?\])。/)
+        const gate = usr.match(/(G[1-4]) 第 (\d+) 次审核/)
+        if (match && gate) {
+          const rules = JSON.parse(match[1]) as string[]
+          return {
+            content: JSON.stringify({
+              checks: rules.map((rule, i) => ({
+                rule,
+                scene: gate[1] === 'G3' ? i + 1 : 1,
+                result: 'pass',
+                severity: 'none',
+                finding: `${rule}核验通过`,
+              })),
+            }),
+          }
+        }
+        if (usr.includes('原剧本总览')) {
+          return { content: JSON.stringify({ title: '改编' }) }
+        }
+        return {
+          content: JSON.stringify({
+            scenes: [{ ...scene('林小川拿起保温杯'), dialogue: '林小川：进屋坐坐吧' }],
+          }),
+        }
+      })
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          isCommerceVideo: false,
+          targetDurationSec: 240,
+          packageAgentV2: option,
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const t4 = db.tasks.at(-1)!
+      const r4 = await runBatchItemStage({
+        ...args,
+        taskId: t4.id,
+        executionKey: t4.payload.executionKey,
+        stageParamsOverride: t4.payload.stageParamsOverride,
+      })
+      expect(structureRepairCalls).toBe(1)
+      expect(capturedRepairSystemPrompt).toContain('"handoffs":[{"afterPart":1,"state":"单段纯文本字符串（8-1200字）')
+      expect(capturedRepairSystemPrompt).toContain('禁止将 state 写成嵌套子对象')
+      expect(capturedRepairSystemPrompt).toContain('stagingPlan 精确 JSON 模板')
+      expect(capturedRepairSystemPrompt).not.toContain('审核资料')
+      expect(r4.item.errorMessage).toBeFalsy()
+      expect(r4.outcome).toBe('waiting_review')
     } finally {
       vi.unstubAllEnvs()
     }

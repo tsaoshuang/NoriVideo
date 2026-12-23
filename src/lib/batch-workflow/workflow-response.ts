@@ -22,6 +22,12 @@ function summaries(reports: BatchItemDTO['stageOutputs']['packageReports'], item
         !!segmentCount &&
         !!report.segmentPlanKey &&
         (report.segments?.length === segmentCount || Boolean(repairCandidates(report, item)))
+      const actualPreloadCount = Array.isArray(report.injectedPaths)
+        ? new Set(report.injectedPaths).size
+        : typeof report.preloadCount === 'number'
+          ? report.preloadCount
+          : report.preloaded?.length ?? 0
+      const declaredPreloadCount = report.declaredPreloadCount ?? report.preloaded?.length ?? 0
       return [
         [
           stage,
@@ -34,7 +40,8 @@ function summaries(reports: BatchItemDTO['stageOutputs']['packageReports'], item
             failureCostCny,
             segmentCount,
             freeAssembly,
-            preloadCount: report.preloaded?.length ?? 0,
+            preloadCount: actualPreloadCount,
+            declaredPreloadCount,
             deliveryCount: new Set(report.guide?.deliveries?.flatMap((row) => row.paths)).size,
             ...(failed ? { failure: '上次执行未完成' } : {}),
             ...(question ? { question: { id: question.id, text: question.text } } : {}),

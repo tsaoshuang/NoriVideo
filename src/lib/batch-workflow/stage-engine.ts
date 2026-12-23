@@ -64,11 +64,12 @@ export function requiredReferences(instructions: string, files?: Record<string, 
   return inspectRequiredReferences(instructions, files, stage).required
 }
 
-export type ScriptRewriteStep = 'bible' | 'chunk' | 'review' | 'other'
+export type ScriptRewriteStep = 'bible' | 'chunk' | 'review' | 'json_repair' | 'other'
 
 export function classifyScriptRewriteAction(action?: string): ScriptRewriteStep {
   if (!action) return 'other'
-  if (/\.(?:bible|bible_product_repair|bible_structure_repair)$/.test(action)) return 'bible'
+  if (/\.(?:bible_product_repair|bible_structure_repair)$/.test(action)) return 'json_repair'
+  if (/\.bible$/.test(action)) return 'bible'
   if (/\.(?:chunk_\d+|rewrite_overlap_guard)$/.test(action)) return 'chunk'
   if (/\.(?:g[1-4]_\d+|g[1-4]_missing_retry|repair_\d+|bible_repair)$/.test(action)) return 'review'
   return 'other'
@@ -79,6 +80,7 @@ export function selectReferencesForScriptRewriteStep(
   step: ScriptRewriteStep,
   commerceMode = true,
 ): string[] {
+  if (step === 'json_repair') return []
   if (step === 'other' || paths.length <= 4) {
     return commerceMode
       ? paths

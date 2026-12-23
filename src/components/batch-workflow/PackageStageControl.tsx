@@ -312,17 +312,21 @@ export function PackageStageControl({
                   {warning && <p>{warning}</p>}
                   {currentShotWarnings.map(line=><p className="break-words" key={line}>{line}</p>)}
                 </details>}
-                {report && (
+                {report && (() => {
+                  const actualPreloadPaths = report.injectedPaths ?? report.preloaded
+                  const actualPreloadCount = report.preloadCount ?? report.injectedPaths?.length ?? report.preloaded.length
+                  const declaredPreloadCount = report.declaredPreloadCount ?? report.preloaded.length
+                  return (
                   <section className="space-y-2">
                     <strong>
-                      {report.resumedFrom ? `安装包 Agent · 累计 ${report.requests} 次请求，本次新增 ${report.requests-report.resumedFrom} 次` : report.requests ? `安装包 Agent · ${report.requests} 次请求 · ${report.preloaded.length} 个预载文件` : '历史回放 · 无请求记录'}
+                      {report.resumedFrom ? `安装包 Agent · 累计 ${report.requests} 次请求，本次新增 ${report.requests-report.resumedFrom} 次` : report.requests ? `安装包 Agent · ${report.requests} 次请求 · ${actualPreloadCount} 个预载文件` : '历史回放 · 无请求记录'}
                     </strong>
                     <p>预载表示资料已加入上下文。文件调用和程序检查以记录为准，不代表已完成独立专业审核。</p>
                     {report.requests > 0 && <div className="wf-engine-summary">
                       <strong>执行步骤</strong>
                       {[...new Set(report.turns.map(turn => turn.action))].map(action => <p key={action}>{action} · {report.turns.filter(turn => turn.action === action).length} 次返回</p>)}
                       {report.guide ? <details>
-                        <summary>资料记录 · 预载 {report.preloaded.length} 份 · 按需送达 {new Set(report.guide.deliveries.flatMap(row=>row.paths)).size} 份</summary>
+                        <summary>资料记录 · 预载 {actualPreloadCount} 份 · 按需送达 {new Set(report.guide.deliveries.flatMap(row=>row.paths)).size} 份</summary>
                         <p>仅记录已加入模型请求并收到返回的文件，不代表模型采纳了其中的规则。</p>
                         {report.guide.responses && <>
                           <p>累计收到模型返回 {report.guide.responses.length} 次，覆盖 {new Set(report.guide.responses).size} 个执行环节。缓存复用不重复计数，收到返回不代表已采纳资料。</p>
@@ -330,11 +334,11 @@ export function PackageStageControl({
                           {!!report.guide.missing?.length && <p className="break-all">声明缺失 · {report.guide.missing.join('、')}</p>}
                           <p className="break-all">返回记录 · {report.guide.responses.join('、') || '暂无'}</p>
                         </>}
-                        <p className="break-all">预载文件 · {report.preloaded.join('、')}</p>
+                        <p className="break-all">预载文件 · {actualPreloadPaths.join('、') || '无'}{declaredPreloadCount > actualPreloadCount ? `（按步裁剪，声明池 ${declaredPreloadCount} 份）` : ''}</p>
                         {report.guide.deliveries.map((row,i)=><p key={i}>{row.action} · {row.paths.join('、')}</p>)}
                         {report.guide.linked.filter(path=>!report.guide?.deliveries.some(row=>row.paths.includes(path))).map(path=><p key={path}>主文件引用，未见全文送达记录 · {path}</p>)}
                         {!!report.guide.steps.length && <p>主文件流程线索（仅供核对） · {report.guide.steps.join(' / ')}</p>}
-                      </details> : <p>预载 {report.preloaded.length} 份文件 · 工具读取 {report.events.filter(e=>e.includes(' · read_skill_file ')).length} 次。预载仅表示已提供给模型。</p>}
+                      </details> : <p>预载 {actualPreloadCount} 份文件 · 工具读取 {report.events.filter(e=>e.includes(' · read_skill_file ')).length} 次。预载仅表示已提供给模型。</p>}
                       {report.events.map((event, index) => <p key={index}>{event}</p>)}
                       {report.gates?.length ? <>
                         <p>同一模型分次审核，摘录已与相应输入文本核对。结论仍需人工判断。</p>
@@ -367,7 +371,8 @@ export function PackageStageControl({
                       ))}
                     </details>
                   </section>
-                )}
+                  )
+                })()}
                 {question ? (
                   <div className="space-y-1">
                     <p>等待答复 · {question.text}（沿用已预载的资料，请求上限需要大于已用次数）</p>

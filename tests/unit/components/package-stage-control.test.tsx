@@ -10,6 +10,7 @@ vi.mock('@/components/frameos/ViewportDialogLayer', () => ({
   ViewportDialogLayer: ({ children }: { children: ReactNode }) => <div>{children}</div>,
 }))
 
+import { ExecutionBar } from '@/components/batch-workflow/ExecutionBar'
 import { PackageStageControl } from '@/components/batch-workflow/PackageStageControl'
 
 function makeSkill(overrides: Partial<WorkflowSkillDTO> = {}): WorkflowSkillDTO {
@@ -230,5 +231,56 @@ describe('PackageStageControl state reset & missing required reference handling'
     const dialogText = container.querySelector('[role="dialog"]')?.textContent || ''
     expect(dialogText).toContain('第1段是否保留原品牌？')
     expect(dialogText).toContain('第2段角色称呼是否统一？')
+  })
+
+  it('displays real step-injected preload count instead of full declared preloaded pool in ExecutionBar and PackageStageControl', async () => {
+    const skill = makeSkill()
+    const declared = Array.from({ length: 34 }, (_, i) => (i === 0 ? 'SKILL.md' : `references/doc-${i}.md`))
+    const injected = ['SKILL.md', 'references/doc-1.md', 'references/doc-2.md', 'references/doc-3.md']
+    const item = makeItem({
+      stageOutputs: {
+        packageReports: {
+          script_rewrite: {
+            skillId: 'sk-pkg-1',
+            version: 1,
+            hash: 'h',
+            preloaded: declared,
+            declaredPreloadCount: 34,
+            injectedPaths: injected,
+            preloadCount: 4,
+            events: [],
+            issues: [],
+            turns: [{ action: 'batch-workflow.script_rewrite.g1_1', text: '{}', inputHash: 'h1', modelKey: 'm' }],
+            requests: 3,
+            limit: 16,
+            instruction: '',
+            guide: { steps: [], linked: [], deliveries: [] },
+          },
+        },
+      },
+    })
+
+    await act(async () => {
+      root.render(
+        <div>
+          <ExecutionBar
+            skill={skill}
+            item={item}
+            control={{ value: { smart: true, stagedReview: false, planBoard: false, limit: 16 }, change: vi.fn() }}
+          />
+          <PackageStageControl skill={skill} item={item} manual onRun={vi.fn(async () => {})} />
+        </div>,
+      )
+    })
+    expect(container.textContent).toContain('最近执行 · 预载 4 份 · 请求 3 次')
+    expect(container.textContent).not.toContain('预载 34 份')
+
+    await act(async () => {
+      ;(container.querySelector('.is-package-report') as HTMLButtonElement).click()
+    })
+    const dialogText = container.querySelector('[role="dialog"]')?.textContent || ''
+    expect(dialogText).toContain('3 次请求 · 4 个预载文件')
+    expect(dialogText).toContain('资料记录 · 预载 4 份')
+    expect(dialogText).toContain('按步裁剪，声明池 34 份')
   })
 })

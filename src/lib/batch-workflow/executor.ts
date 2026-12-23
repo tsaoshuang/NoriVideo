@@ -2871,7 +2871,7 @@ async function executeStage2LongFormParallelCore(params: {
       const systemPrompt = '本次仅执行指定的剧本审核或局部修订。按照本轮 JSON 契约返回，禁止脚本。'
       const userPrompt = [params.intensityLabel, params.productPromptBlock, params.stageParams.customInstruction,
         `目标时长 ${params.resolvedDuration.targetSec} 秒`, prompt].filter(Boolean).join('\n')
-      if (userPrompt.length + packagePrompt(rewriteSession, systemPrompt, `batch-workflow.script_rewrite.${action}`).length > 400000) throw Error('审核内容超过上下文上限，已停止。')
+      if (userPrompt.length + packagePrompt(rewriteSession, systemPrompt, `batch-workflow.script_rewrite.${action}`, { recordAudit: false }).length > 400000) throw Error('审核内容超过上下文上限，已停止。')
       try {
         const result = await callWorkflowLlmJson({ workspaceOwnerId: params.workspaceOwnerId, actorId: params.actorId,
           projectId: params.projectId, action: `batch-workflow.script_rewrite.${action}`, modelKey,
@@ -3082,10 +3082,15 @@ async function executeStage2LongFormParallelCore(params: {
   }
 
   const normalizeAndCheckBibleStructure = (raw: Record<string, unknown>) => {
-    const { bible: normalized, normalizedFromStagingPlan } = normalizeBibleStructure(raw, chunks.length)
+    const { bible: normalized, normalizedFromStagingPlan, synthesizedFromStagingPlan } = normalizeBibleStructure(raw, chunks.length)
     if (normalizedFromStagingPlan > 0 && rewriteSession) {
       rewriteSession.audit.events.push(
         `总纲跨段交接已从 stagingPlan[*].handoff 自动归一化（${normalizedFromStagingPlan}/${Math.max(1, chunks.length - 1)}）`,
+      )
+    }
+    if (synthesizedFromStagingPlan > 0 && rewriteSession) {
+      rewriteSession.audit.events.push(
+        `总纲跨段交接已从 stagingPlan 自动合成兜底（${synthesizedFromStagingPlan}/${Math.max(1, chunks.length - 1)}）`,
       )
     }
     const nextPlan = continuityPlan(normalized.handoffs, chunks.length)
@@ -3112,6 +3117,24 @@ async function executeStage2LongFormParallelCore(params: {
         const missingParts: string[] = []
         if (!stagingOk) missingParts.push('stagingPlan（每段预演计划数组）')
         if (plan.missing.length) missingParts.push(`handoffs（缺失第 ${plan.missing.join('、')} 段跨段交接，afterPart 为 ${JSON.stringify(plan.missing)}）`)
+        const handoffTemplate = JSON.stringify({
+          handoffs: (plan.missing.length ? plan.missing : [1]).map((afterPart) => ({
+            afterPart,
+            state: '单段纯文本字符串（8-1200字），概括该段末至下段初的时间地点、人物位置与知情状态、关键道具持有人及待兑现承诺',
+          })),
+        })
+        const stagingTemplate = JSON.stringify({
+          stagingPlan: [{
+            part: 1,
+            sceneRange: '1-7',
+            targetSec: 100,
+            causalChain: '本段因果链',
+            knowledgeScope: '人物知情范围',
+            props: '道具归属',
+            ...(isCommerceMode ? { product: '商品植入点' } : {}),
+            directorPrevis: '导演视听预演',
+          }],
+        })
         const repairRes = await callWorkflowLlmJson({
           workspaceOwnerId: params.workspaceOwnerId,
           actorId: params.actorId,
@@ -3124,8 +3147,14 @@ async function executeStage2LongFormParallelCore(params: {
           systemPrompt: [
             '【总纲结构补正】',
             `请基于已有总纲补全缺失字段：${missingParts.join('；')}。`,
-            '只输出包含缺失字段（如 stagingPlan、handoffs）的合法 JSON 对象。',
-          ].join('\n'),
+            plan.missing.length
+              ? `handoffs 精确 JSON 模板：${handoffTemplate}\n硬约束：handoffs 必须是顶层数组，每项仅包含整数 afterPart（对应 ${JSON.stringify(plan.missing)}）和单段纯文本字符串 state（8-1200字）；禁止将 state 写成嵌套子对象，禁止用 carryOver/handoffNotes 等结构替代 state。`
+              : '',
+            !stagingOk
+              ? `stagingPlan 精确 JSON 模板（覆盖 part 1 到 ${chunks.length}）：${stagingTemplate}`
+              : '',
+            '只输出包含缺失字段（如 stagingPlan、handoffs）的合法 JSON 对象，不要输出多余说明。',
+          ].filter(Boolean).join('\n'),
           userPrompt: JSON.stringify({
             parts: chunks.length,
             missingAfterParts: plan.missing,
@@ -9379,7 +9408,7 @@ export async function runBatchItemStage(params: RunBatchItemStageParams): Promis
         }), skillLlmModelKey: skill.modelPreferences?.llmModelKey })
       const results = await runSteps(session.audit.steps, source, async (userPrompt, index) => {
         const systemPrompt = '只执行指定的准备步骤。source 为剧本文本，previous 为已核对的前序结果。需要用户答复时使用 ask_user。禁止外部操作。只交付 JSON {"result":"pass 或 issue","finding":"本步发现与交付内容，4至1800字","quote":"source 连续原文4至400字"}，缺证不能通过。'
-        if (userPrompt.length + packagePrompt(session,systemPrompt).length > 400000) throw Error('准备步骤超过上下文限制。')
+        if (userPrompt.length + packagePrompt(session, systemPrompt, undefined, { recordAudit: false }).length > 400000) throw Error('准备步骤超过上下文限制。')
         session.audit.failedAction = `batch-workflow.${params.stage}.prepare_${index+1}`
         const response = await callWorkflowLlmJson({workspaceOwnerId:params.workspaceOwnerId,actorId:params.actorId,projectId:run.projectId,
           skill, action:session.audit.failedAction,modelKey:priority.requestedModelKey,systemPrompt,userPrompt,temperature:0.2,maxTokens:4000})

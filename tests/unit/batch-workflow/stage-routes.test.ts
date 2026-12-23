@@ -203,7 +203,17 @@ describe('POST step async contract', () => {
 
   it.each(['personal','writer','storyboard'])('allows %s to execute a server-managed package without exposing its internals', async role => {
     auth.requireUserAuth.mockResolvedValue({ session: { user: { id: 'u-1', role, permissions: [] } } })
-    const report = { skillId:'bound',version:1,requests:2,limit:16,preloaded:['private.md'],turns:[{text:'PRIVATE_RAW'}],guide:{steps:['PRIVATE_STEP']} }
+    const report = {
+      skillId: 'bound',
+      version: 1,
+      requests: 2,
+      limit: 16,
+      preloaded: ['private.md', 'private-unused-1.md', 'private-unused-2.md'],
+      injectedPaths: ['private.md'],
+      stepPreloads: [{ action: 'batch-workflow.script_rewrite.g1_1', paths: ['private.md'] }],
+      turns: [{ text: 'PRIVATE_RAW' }],
+      guide: { steps: ['PRIVATE_STEP'] },
+    }
     const plan = { ...report, directions: [{ design: 'PRIVATE_RAW'.repeat(450) }], directionNotices: ['PRIVATE_RAW'] }
     const item = { ...itemResult, stageOutputs: { packageReports: { script_rewrite:report }, packageFailures: { storyboard: plan } } }
     executor.runBatchItemStage.mockResolvedValue({run:{...runResult,items:[item]}, item,stage:'script_rewrite',outcome:'waiting_review'})
@@ -215,8 +225,9 @@ describe('POST step async contract', () => {
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body.item.stageOutputs.packageReports.script_rewrite.preloadCount).toBe(1)
+    expect(body.item.stageOutputs.packageReports.script_rewrite.declaredPreloadCount).toBe(3)
     expect(body.item.stageOutputs.packageFailures.storyboard.directionNotices).toEqual(['第 1 段镜头设计较长（4950 字），已完整保留。'])
-    expect(JSON.stringify(body)).not.toMatch(/PRIVATE_RAW|PRIVATE_STEP|private.md/)
+    expect(JSON.stringify(body)).not.toMatch(/PRIVATE_RAW|PRIVATE_STEP|private\.md|private-unused/)
     expect(report.turns[0].text).toBe('PRIVATE_RAW')
     expect((await submit({...opts,paths:['private.md']})).status).toBe(403)
     expect(executor.runBatchItemStage).toHaveBeenCalledTimes(1)

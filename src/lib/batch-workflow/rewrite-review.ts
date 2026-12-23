@@ -94,18 +94,303 @@ function parsePartNumber(raw: unknown): number | null {
   return null
 }
 
-function extractHandoffText(entry: Record<string, unknown>): string | null {
-  for (const key of ['state', 'handoff', 'handoffState', 'nextHandoff', 'transition', 'summary', 'content', 'description']) {
+const HANDOFF_MAX_CHARS = 1150
+
+const HANDOFF_STRING_KEYS = [
+  'state',
+  'handoff',
+  'handoffState',
+  'nextHandoff',
+  'transition',
+  'summary',
+  'content',
+  'description',
+  'handoffNotes',
+  'notes',
+  'continuity',
+  'boundaryState',
+  'endState',
+  'carryOverText',
+  'carryOver',
+] as const
+
+const HANDOFF_OBJECT_CONTAINER_KEYS = [
+  'state',
+  'carryOver',
+  'handoff',
+  'handoffState',
+  'nextHandoff',
+  'boundaryState',
+] as const
+
+const HANDOFF_STRUCTURED_KEYS = [
+  'carryOver',
+  'timePlace',
+  'presentCharacters',
+  'positions',
+  'knowledgeState',
+  'propsState',
+  'openThreads',
+  'productState',
+  'nextPartEntry',
+] as const
+
+const HANDOFF_PRIORITY_KEYS = [
+  'handoffNotes',
+  'sceneRange',
+  'timePlace',
+  'endState',
+  'boundaryState',
+  'continuity',
+  'carryOverText',
+  'presentCharacters',
+  'positions',
+  'knowledgeState',
+  'propsState',
+  'openThreads',
+  'productState',
+  'nextPartEntry',
+  'notes',
+  'transition',
+  'summary',
+  'content',
+  'description',
+] as const
+
+const HANDOFF_FIELD_LABELS: Record<string, string> = {
+  handoffNotes: '交接要点',
+  sceneRange: '场次衔接',
+  timePlace: '时间地点',
+  endState: '段末状态',
+  boundaryState: '边界状态',
+  continuity: '连续性',
+  carryOverText: '承接说明',
+  carryOver: '承接说明',
+  presentCharacters: '在场人物',
+  positions: '人物位置',
+  knowledgeState: '知情状态',
+  propsState: '道具状态',
+  openThreads: '未竟线索',
+  productState: '商品状态',
+  nextPartEntry: '下段起势',
+  notes: '备注',
+  state: '状态',
+  handoff: '交接',
+  handoffState: '交接状态',
+  nextHandoff: '下段交接',
+  transition: '转场衔接',
+  summary: '摘要',
+  content: '内容',
+  description: '说明',
+}
+
+const HANDOFF_IGNORED_KEYS = new Set([
+  'afterPart',
+  'toPart',
+  'part',
+  'partIndex',
+  'chunkIndex',
+  'fromPart',
+  'boundary',
+  'targetSec',
+  'causalChain',
+  'knowledgeScope',
+  'props',
+  'product',
+  'directorPrevis',
+  'sourceBeatIds',
+])
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function stripTrailingPunctuation(text: string): string {
+  return text.replace(/[。；;，,、：:\s]+$/u, '').trim()
+}
+
+function truncateHandoffText(raw: string, maxLen = HANDOFF_MAX_CHARS): string {
+  const cleaned = raw.replace(/\r?\n+/g, '；').replace(/\s{2,}/g, ' ').trim()
+  if (cleaned.length <= maxLen) return cleaned
+  const budget = Math.max(8, maxLen - 1)
+  let slice = cleaned.slice(0, budget)
+  const searchFloor = Math.max(8, budget - 140)
+  let breakAt = -1
+  for (let i = slice.length - 1; i >= searchFloor; i--) {
+    const ch = slice[i]
+    if (ch === '。' || ch === '；' || ch === '，' || ch === '、' || ch === ' ') {
+      breakAt = i
+      break
+    }
+  }
+  if (breakAt >= searchFloor) {
+    slice = slice.slice(0, breakAt)
+  }
+  const trimmed = slice.replace(/[，、；：:\s]+$/u, '').trim()
+  return `${trimmed || cleaned.slice(0, budget)}…`
+}
+
+function formatHandoffValue(value: unknown, depth = 0): string {
+  if (typeof value === 'string') {
+    return value.replace(/\r?\n+/g, '；').replace(/\s{2,}/g, ' ').trim()
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value)
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) => formatHandoffValue(item, depth + 1)).filter(Boolean)
+    if (!items.length) return ''
+    if (items.every((item) => item.length <= 24 && !/[。；;]/.test(item))) {
+      return items.join('、')
+    }
+    return items.map(stripTrailingPunctuation).filter(Boolean).join('；')
+  }
+  if (isPlainObject(value)) {
+    if (depth >= 3) {
+      return JSON.stringify(value)
+    }
+    const entries: string[] = []
+    const seen = new Set<string>()
+    for (const key of HANDOFF_PRIORITY_KEYS) {
+      if (!Object.hasOwn(value, key) || HANDOFF_IGNORED_KEYS.has(key)) continue
+      seen.add(key)
+      const text = stripTrailingPunctuation(formatHandoffValue(value[key], depth + 1))
+      if (!text) continue
+      entries.push(`${HANDOFF_FIELD_LABELS[key] ?? key}：${text}`)
+    }
+    for (const [key, val] of Object.entries(value)) {
+      if (seen.has(key) || HANDOFF_IGNORED_KEYS.has(key)) continue
+      const text = stripTrailingPunctuation(formatHandoffValue(val, depth + 1))
+      if (!text) continue
+      entries.push(`${HANDOFF_FIELD_LABELS[key] ?? key}：${text}`)
+    }
+    return entries.join(depth === 0 ? '。' : '；')
+  }
+  return ''
+}
+
+export function extractHandoffText(entry: Record<string, unknown>): string | null {
+  if (typeof entry.state === 'string' && entry.state.trim().length >= 8) {
+    const trimmed = entry.state.trim()
+    return trimmed.length <= 1200 ? trimmed : truncateHandoffText(trimmed)
+  }
+
+  const objectContainers = HANDOFF_OBJECT_CONTAINER_KEYS
+    .map((key) => entry[key])
+    .filter((val): val is Record<string, unknown> => isPlainObject(val))
+
+  const hasStructuredField = HANDOFF_STRUCTURED_KEYS.some(
+    (key) => key !== 'carryOver' && entry[key] !== undefined && entry[key] !== null && formatHandoffValue(entry[key]).length > 0,
+  )
+
+  const stringFieldHits = HANDOFF_STRING_KEYS.filter(
+    (key) => typeof entry[key] === 'string' && entry[key].trim().length > 0,
+  )
+  const hasMultipleRichFields = stringFieldHits.length > 1 || (stringFieldHits.length >= 1 && typeof entry.sceneRange === 'string' && entry.sceneRange.trim().length > 0 && !Object.hasOwn(entry, 'causalChain') && !Object.hasOwn(entry, 'directorPrevis'))
+
+  if (objectContainers.length > 0 || hasStructuredField || hasMultipleRichFields) {
+    const collected = new Map<string, string>()
+    const put = (key: string, val: unknown) => {
+      if (HANDOFF_IGNORED_KEYS.has(key)) return
+      if (isPlainObject(val) && HANDOFF_OBJECT_CONTAINER_KEYS.includes(key as (typeof HANDOFF_OBJECT_CONTAINER_KEYS)[number])) return
+      const formatted = stripTrailingPunctuation(formatHandoffValue(val, 1))
+      if (!formatted || collected.has(key)) return
+      collected.set(key, formatted)
+    }
+
+    for (const [key, val] of Object.entries(entry)) {
+      put(key, val)
+    }
+    for (const container of objectContainers) {
+      for (const [key, val] of Object.entries(container)) {
+        put(key, val)
+      }
+    }
+
+    const segments: string[] = []
+    const emitted = new Set<string>()
+    for (const key of HANDOFF_PRIORITY_KEYS) {
+      const val = collected.get(key)
+      if (!val) continue
+      emitted.add(key)
+      segments.push(`${HANDOFF_FIELD_LABELS[key] ?? key}：${val}`)
+    }
+    for (const [key, val] of collected.entries()) {
+      if (emitted.has(key)) continue
+      segments.push(`${HANDOFF_FIELD_LABELS[key] ?? key}：${val}`)
+    }
+
+    if (segments.length > 0) {
+      const flattened = truncateHandoffText(segments.join('。'), HANDOFF_MAX_CHARS)
+      if (flattened.length >= 8) return flattened
+    }
+  }
+
+  for (const key of HANDOFF_STRING_KEYS) {
     const val = entry[key]
-    if (typeof val === 'string' && val.trim().length >= 8 && val.length <= 1200) return val.trim()
+    if (typeof val === 'string' && val.trim().length >= 8) {
+      const trimmed = val.trim()
+      return trimmed.length <= 1200 ? trimmed : truncateHandoffText(trimmed)
+    }
   }
   return null
+}
+
+function findStagingPart(planArr: unknown[], targetPart: number): Record<string, unknown> | null {
+  for (const item of planArr) {
+    if (!isPlainObject(item)) continue
+    const p = parsePartNumber(item.part ?? item.partIndex ?? item.chunkIndex)
+    if (p === targetPart) return item
+  }
+  const fallback = planArr[targetPart - 1]
+  if (isPlainObject(fallback)) {
+    const p = parsePartNumber(fallback.part ?? fallback.partIndex ?? fallback.chunkIndex)
+    if (p === null || p === targetPart) return fallback
+  }
+  return null
+}
+
+function synthesizeHandoffFromStagingPlan(
+  prev: Record<string, unknown>,
+  next: Record<string, unknown> | null,
+  afterPart: number,
+): string | null {
+  const prevRange = stripTrailingPunctuation(formatHandoffValue(prev.sceneRange, 1))
+  const nextRange = next ? stripTrailingPunctuation(formatHandoffValue(next.sceneRange, 1)) : ''
+  const causalChain = stripTrailingPunctuation(formatHandoffValue(prev.causalChain, 1))
+  const knowledgeScope = stripTrailingPunctuation(formatHandoffValue(prev.knowledgeScope, 1))
+  const props = stripTrailingPunctuation(formatHandoffValue(prev.props, 1))
+  const product = stripTrailingPunctuation(formatHandoffValue(prev.product, 1))
+  const directorPrevis = stripTrailingPunctuation(formatHandoffValue(prev.directorPrevis, 1))
+  const nextCausal = next ? stripTrailingPunctuation(formatHandoffValue(next.causalChain, 1)) : ''
+
+  if (!prevRange && !causalChain && !knowledgeScope && !props && !product && !directorPrevis) {
+    return null
+  }
+
+  const header = prevRange && nextRange
+    ? `【第${afterPart}段(${prevRange})末→第${afterPart + 1}段(${nextRange})交接】`
+    : prevRange
+      ? `【第${afterPart}段(${prevRange})末→第${afterPart + 1}段交接】`
+      : `【第${afterPart}段末→第${afterPart + 1}段交接】`
+
+  const body: string[] = []
+  if (causalChain) body.push(`剧情承接：${causalChain}`)
+  if (knowledgeScope) body.push(`人物知情：${knowledgeScope}`)
+  if (props) body.push(`道具位置：${props}`)
+  if (product) body.push(`商品进度：${product}`)
+  if (directorPrevis) body.push(`导演预演：${directorPrevis}`)
+  if (nextCausal) body.push(`下段起势：${nextCausal}`)
+
+  const combined = body.length > 0 ? `${header}${body.join('。')}` : header
+  const text = truncateHandoffText(combined, HANDOFF_MAX_CHARS)
+  return text.length >= 8 ? text : null
 }
 
 export function normalizeBibleStructure(
   bibleRaw: Record<string, unknown>,
   parts: number,
-): { bible: Record<string, unknown>; normalizedFromStagingPlan: number } {
+): { bible: Record<string, unknown>; normalizedFromStagingPlan: number; synthesizedFromStagingPlan: number } {
   const next: Record<string, unknown> = { ...bibleRaw }
   if (!hasValidStagingPlan(next.stagingPlan)) {
     for (const alias of ['staging_plan', 'stagePlan']) {
@@ -120,48 +405,46 @@ export function normalizeBibleStructure(
   const rawHandoffs = next.handoffs
   if (Array.isArray(rawHandoffs)) {
     for (const item of rawHandoffs) {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-      const rec = item as Record<string, unknown>
-      const n = parsePartNumber(rec.afterPart ?? rec.part ?? rec.fromPart ?? rec.boundary)
-      const text = extractHandoffText(rec)
+      if (!isPlainObject(item)) continue
+      const n = parsePartNumber(item.afterPart ?? item.part ?? item.fromPart ?? item.boundary)
+      const text = extractHandoffText(item)
       if (n !== null && n >= 1 && n < parts && text && !byPart.has(n)) {
         byPart.set(n, text)
       }
     }
-  } else if (rawHandoffs && typeof rawHandoffs === 'object') {
-    for (const [k, v] of Object.entries(rawHandoffs as Record<string, unknown>)) {
+  } else if (isPlainObject(rawHandoffs)) {
+    for (const [k, v] of Object.entries(rawHandoffs)) {
       const n = parsePartNumber(k)
-      if (n !== null && n >= 1 && n < parts && typeof v === 'string' && v.trim().length >= 8 && v.length <= 1200) {
-        byPart.set(n, v.trim())
+      if (n === null || n < 1 || n >= parts || byPart.has(n)) continue
+      if (typeof v === 'string' && v.trim().length >= 8) {
+        const trimmed = v.trim()
+        byPart.set(n, trimmed.length <= 1200 ? trimmed : truncateHandoffText(trimmed))
+      } else if (isPlainObject(v)) {
+        const text = extractHandoffText(v)
+        if (text) byPart.set(n, text)
       }
     }
   }
 
   let normalizedFromStagingPlan = 0
+  let synthesizedFromStagingPlan = 0
   if (parts > 1 && Array.isArray(next.stagingPlan)) {
     const planArr = next.stagingPlan
     for (let n = 1; n < parts; n++) {
       if (byPart.has(n)) continue
-      let candidate: Record<string, unknown> | null = null
-      for (const item of planArr) {
-        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
-        const rec = item as Record<string, unknown>
-        const p = parsePartNumber(rec.part ?? rec.partIndex ?? rec.chunkIndex)
-        if (p === n) {
-          candidate = rec
-          break
-        }
-      }
-      if (!candidate && planArr[n - 1] && typeof planArr[n - 1] === 'object' && !Array.isArray(planArr[n - 1])) {
-        const fallback = planArr[n - 1] as Record<string, unknown>
-        const p = parsePartNumber(fallback.part ?? fallback.partIndex ?? fallback.chunkIndex)
-        if (p === null || p === n) candidate = fallback
-      }
+      const candidate = findStagingPart(planArr, n)
       if (!candidate) continue
-      const text = extractHandoffText(candidate)
-      if (text) {
-        byPart.set(n, text)
+      const explicitText = extractHandoffText(candidate)
+      if (explicitText) {
+        byPart.set(n, explicitText)
         normalizedFromStagingPlan += 1
+        continue
+      }
+      const nextCandidate = findStagingPart(planArr, n + 1)
+      const synthesized = synthesizeHandoffFromStagingPlan(candidate, nextCandidate, n)
+      if (synthesized) {
+        byPart.set(n, synthesized)
+        synthesizedFromStagingPlan += 1
       }
     }
   }
@@ -172,7 +455,7 @@ export function normalizeBibleStructure(
       .map(([afterPart, state]) => ({ afterPart, state }))
   }
 
-  return { bible: next, normalizedFromStagingPlan }
+  return { bible: next, normalizedFromStagingPlan, synthesizedFromStagingPlan }
 }
 
 // One shared boundary per pair. Both parallel writers receive exactly the same state.
