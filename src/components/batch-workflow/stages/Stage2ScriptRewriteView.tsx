@@ -6,6 +6,7 @@ import { applyRevision, type RevisionRequest } from '@/lib/batch-workflow/rewrit
 import {
   applyPendingEditsToDraft,
   canApplyPendingEdit,
+  recoverPendingBibleProtection,
   recoverPendingGateState,
   type GateResolutionMode,
   type PendingGateEdit,
@@ -262,6 +263,26 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
     () => (stageState.status === 'failed' ? recoverPendingGateState(item) : { pendingDraft: null, pendingEdits: [] }),
     [item, stageState.status],
   )
+  const pendingBibleProtection = useMemo(
+    () => (stageState.status === 'failed' ? recoverPendingBibleProtection(item) : null),
+    [item, stageState.status],
+  )
+  const [exemptBibleNames, setExemptBibleNames] = useState<string[]>([])
+  useEffect(() => {
+    if (!pendingBibleProtection) {
+      setExemptBibleNames([])
+      return
+    }
+    setExemptBibleNames(
+      Array.from(
+        new Set(
+          pendingBibleProtection.violations
+            .map((v) => v.matchedName || v.from)
+            .filter(Boolean),
+        ),
+      ),
+    )
+  }, [item.id, pendingBibleProtection])
   const [selectedGateEditIndices, setSelectedGateEditIndices] = useState<number[]>([])
   useEffect(() => {
     const draftCandidate = pendingGateState.pendingDraft
@@ -1164,6 +1185,84 @@ export const Stage2ScriptRewriteView = memo(function Stage2ScriptRewriteView({
           </div>
         )
       })() : null}
+
+      {stageState.status === 'failed' && pendingBibleProtection && !isTrialView ? (
+        <section className="wf-card p-4 space-y-3" data-testid="wf-s2-bible-protection-panel" aria-label="总纲商品保护待人工核对">
+          <div>
+            <h3 className="text-sm font-semibold">总纲商品保护待人工核对</h3>
+            <p className="text-xs opacity-80">
+              总纲阶段检测到以下受保护名称发生改写。你可以一键按原名还原并继续生成后续正文，或勾选确认非商品/允许别名的词条豁免后继续（跳过重复 G1 与总纲生成）。
+            </p>
+          </div>
+          <div className="space-y-2">
+            {pendingBibleProtection.violations.map((v, idx) => {
+              const targetName = v.matchedName || v.from
+              const checked = exemptBibleNames.includes(targetName)
+              return (
+                <div key={`${v.from}-${v.to}-${idx}`} className="rounded-md border border-current/15 p-3 text-xs space-y-1.5">
+                  <label className="flex flex-wrap items-center gap-2 font-medium cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className="wf-agent-check"
+                      disabled={running || saving || gateResolving}
+                      checked={checked}
+                      onChange={(e) => {
+                        setExemptBibleNames((prev) =>
+                          e.target.checked
+                            ? Array.from(new Set([...prev, targetName]))
+                            : prev.filter((n) => n !== targetName),
+                        )
+                      }}
+                    />
+                    <span>原词：{v.from}</span>
+                    <span className="opacity-60">→</span>
+                    <span>总纲词：{v.to || '（空）'}</span>
+                    {v.matchedName && v.matchedName !== v.from ? (
+                      <span className="wf-badge is-muted">命中词：{v.matchedName}</span>
+                    ) : null}
+                  </label>
+                </div>
+              )
+            })}
+          </div>
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+            <button
+              type="button"
+              className="wf-btn wf-btn-primary w-full sm:w-auto"
+              data-testid="wf-s2-restore-bible-products"
+              disabled={running || saving || gateResolving}
+              onClick={() =>
+                void onRunStage(
+                  { ...currentParams, bibleProtectionResolution: { mode: 'restore' } },
+                  true,
+                )
+              }
+            >
+              <AppIcon name="refresh" className="h-3.5 w-3.5" />按原名还原并继续洗稿
+            </button>
+            <button
+              type="button"
+              className="wf-btn wf-btn-subtle w-full sm:w-auto"
+              data-testid="wf-s2-waive-bible-products"
+              disabled={exemptBibleNames.length === 0 || running || saving || gateResolving}
+              onClick={() =>
+                void onRunStage(
+                  {
+                    ...currentParams,
+                    bibleProtectionResolution: {
+                      mode: 'waive',
+                      exemptProtectedNames: exemptBibleNames,
+                    },
+                  },
+                  true,
+                )
+              }
+            >
+              <AppIcon name="check" className="h-3.5 w-3.5" />豁免所选词条并继续洗稿（{exemptBibleNames.length}）
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       {stageState.status === 'failed' && pendingGateState.pendingDraft && !isTrialView ? (() => {
         const edits = pendingGateState.pendingEdits

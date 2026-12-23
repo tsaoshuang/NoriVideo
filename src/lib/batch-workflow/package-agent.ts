@@ -10,7 +10,11 @@ import { adaptStageRows, PackageFormatError } from './skill-output'
 import { repairCandidates } from './board-repair'
 import { artifactBody, parseArtifact } from './skill-artifact'
 import type { WorkflowSkillDTO, BatchItemDTO, WorkflowStage, RewrittenScriptArtifact, RewrittenScriptScene } from './types'
-import type { GateResolutionAudit, PendingGateEdit } from './stage2-gate-recovery'
+import type {
+  GateResolutionAudit,
+  PendingBibleProtection,
+  PendingGateEdit,
+} from './stage2-gate-recovery'
 
 export type PackageQuestion = { id: string; text: string; action: string; inputHash: string }
 export type PackageAudit = {
@@ -42,6 +46,7 @@ export type PackageAudit = {
   pendingDraft?: RewrittenScriptArtifact
   pendingEdits?: PendingGateEdit[]
   pendingGateScenes?: RewrittenScriptScene[]
+  pendingBibleProtection?: PendingBibleProtection
   gateResolution?: GateResolutionAudit
   events: string[]
   issues: string[]

@@ -137,4 +137,94 @@ describe('Stage2ScriptRewriteView gate resolution panel visibility with historic
     })
     expect(onNotify).toHaveBeenCalledWith(expect.stringContaining('已将已生成草稿载入编辑器'), 'success')
   })
+
+  it('renders bible product protection panel when failed at bible stage and triggers restore/waive onRunStage', () => {
+    const onRunStage = vi.fn(async () => {})
+    const failedState: BatchStageState = {
+      status: 'failed',
+      error: '总纲商品保护未通过：白棕保温壶 → 保温壶；紫菜虾皮汤料罐 → 紫菜虾米汤料罐。已停止本次改编，请核对原商品。',
+    } as BatchStageState
+    const item = {
+      id: 'item-bible',
+      inputPayload: { pastedScript: '原剧本' },
+      stageStates: { script_rewrite: failedState },
+      stageOutputs: {
+        script_rewrite: oldSavedDraft,
+        packageReports: {
+          script_rewrite: {
+            skillId: 'sk-1',
+            version: 1,
+            hash: 'h',
+            preloaded: [],
+            events: [],
+            issues: [],
+            turns: [],
+            requests: 2,
+            limit: 16,
+            instruction: '',
+            pendingBibleProtection: {
+              bibleRaw: { title: '新剧', propRenameMap: { 白棕保温壶: '保温壶', 紫菜虾皮汤料罐: '紫菜虾米汤料罐' } },
+              violations: [
+                { from: '白棕保温壶', to: '保温壶', matchedName: '白棕保温壶' },
+                { from: '紫菜虾皮汤料罐', to: '紫菜虾米汤料罐', matchedName: '紫菜虾皮汤料罐' },
+              ],
+              protectedNames: ['白棕保温壶', '紫菜虾皮汤料罐'],
+              errorMessage: '总纲商品保护未通过',
+            },
+          },
+        },
+      },
+    } as unknown as BatchItemDTO
+
+    act(() => {
+      root.render(
+        <Stage2ScriptRewriteView
+          item={item}
+          originalArtifact={null}
+          artifact={oldSavedDraft}
+          stageState={failedState}
+          running={false}
+          saving={false}
+          isTrialView={false}
+          canManageSkills={false}
+          onJumpToStage1={vi.fn()}
+          onRunStage={onRunStage}
+          onSaveDraft={vi.fn(async () => {})}
+          onApproveAndNext={vi.fn(async () => true)}
+          onNotify={vi.fn()}
+        />,
+      )
+    })
+
+    const biblePanel = host.querySelector('[data-testid="wf-s2-bible-protection-panel"]')
+    expect(biblePanel).not.toBeNull()
+    expect(biblePanel?.textContent).toContain('白棕保温壶')
+    expect(biblePanel?.textContent).toContain('紫菜虾皮汤料罐')
+
+    const restoreBtn = host.querySelector('[data-testid="wf-s2-restore-bible-products"]') as HTMLButtonElement
+    act(() => {
+      restoreBtn.click()
+    })
+    expect(onRunStage).toHaveBeenCalledWith(
+      expect.objectContaining({ bibleProtectionResolution: { mode: 'restore' } }),
+      true,
+    )
+
+    const checkboxes = Array.from(biblePanel!.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[]
+    expect(checkboxes).toHaveLength(2)
+    // Uncheck second item (紫菜虾皮汤料罐), keep 白棕保温壶 checked
+    act(() => {
+      checkboxes[1].click()
+    })
+    const waiveBtn = host.querySelector('[data-testid="wf-s2-waive-bible-products"]') as HTMLButtonElement
+    act(() => {
+      waiveBtn.click()
+    })
+    expect(onRunStage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bibleProtectionResolution: { mode: 'waive', exemptProtectedNames: ['白棕保温壶'] },
+      }),
+      true,
+    )
+  })
 })

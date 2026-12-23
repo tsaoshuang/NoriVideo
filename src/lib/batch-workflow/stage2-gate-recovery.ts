@@ -245,3 +245,84 @@ export function recoverPendingGateState(
 
   return { pendingDraft, pendingEdits }
 }
+
+export type PendingBibleViolation = {
+  from: string
+  to: string
+  matchedName?: string
+}
+
+export type PendingBibleProtection = {
+  bibleRaw: Record<string, unknown>
+  violations: PendingBibleViolation[]
+  protectedNames: string[]
+  errorMessage: string
+}
+
+export type BibleProtectionResolution = {
+  mode: 'restore' | 'waive'
+  exemptProtectedNames?: string[]
+}
+
+export function restoreBibleProtectedPropMap(
+  bibleRaw: Record<string, unknown>,
+  protectedNames: string[],
+): Record<string, unknown> {
+  const rawMap = bibleRaw.propRenameMap
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return { ...bibleRaw }
+  const nextMap: Record<string, unknown> = { ...(rawMap as Record<string, unknown>) }
+  for (const [from, to] of Object.entries(nextMap)) {
+    if (typeof to !== 'string' || to.trim() === from.trim()) continue
+    const matchedName = protectedNames.find((name) => from.includes(name) || (from.length >= 3 && name.includes(from)))
+    if (matchedName) {
+      nextMap[from] = from
+    } else if (/原商品|产品名称|商品名|商品包装|商品品牌/.test(from)) {
+      delete nextMap[from]
+    }
+  }
+  return {
+    ...bibleRaw,
+    propRenameMap: nextMap,
+  }
+}
+
+export function recoverPendingBibleProtection(
+  item: Pick<BatchItemDTO, 'stageOutputs'>,
+): PendingBibleProtection | null {
+  const report = item.stageOutputs.packageReports?.script_rewrite
+  if (!report) return null
+  if (report.pendingBibleProtection && report.pendingBibleProtection.bibleRaw) {
+    return report.pendingBibleProtection
+  }
+  const failure = typeof report.failure === 'string' ? report.failure : ''
+  if (!failure.includes('总纲商品保护未通过')) return null
+  const turns = Array.isArray(report.turns) ? report.turns : []
+  const bibleTurn = [...turns].reverse().find(
+    (t) => t.action.endsWith('.bible') || t.action.endsWith('.bible_product_repair'),
+  )
+  if (!bibleTurn) return null
+  const bibleRaw = tryParseJsonObject(bibleTurn.text)
+  if (!bibleRaw) return null
+
+  const body = failure.replace(/^总纲商品保护未通过[：:]\s*/, '').replace(/。已停止本次改编.*$/, '')
+  const violations: PendingBibleViolation[] = body
+    .split('；')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const [fromRaw, toRaw] = part.split(/\s*→\s*/)
+      const from = (fromRaw || '').trim()
+      const to = (toRaw || '').trim()
+      return { from, to, ...(from ? { matchedName: from } : {}) }
+    })
+    .filter((v) => Boolean(v.from))
+
+  const protectedNames = Array.from(new Set(violations.map((v) => v.matchedName || v.from).filter(Boolean)))
+  if (!violations.length) return null
+  return {
+    bibleRaw,
+    violations,
+    protectedNames,
+    errorMessage: failure,
+  }
+}

@@ -145,6 +145,20 @@ export const POST = apiHandler(async (
     throw new ApiError('FORBIDDEN', { message: '仅管理员可临时覆盖单阶段 Skill 配方。' })
   }
   const override = isPlainObject(body.stageParamsOverride) ? body.stageParamsOverride : {}
+  if (override.bibleProtectionResolution !== undefined) {
+    const resObj = override.bibleProtectionResolution
+    const validExempt = !isPlainObject(resObj)
+      || resObj.exemptProtectedNames === undefined
+      || (Array.isArray(resObj.exemptProtectedNames) && resObj.exemptProtectedNames.every((v) => typeof v === 'string' && v.trim().length > 0))
+    if (
+      body.stage !== 'script_rewrite'
+      || !isPlainObject(resObj)
+      || (resObj.mode !== 'restore' && resObj.mode !== 'waive')
+      || !validExempt
+    ) {
+      throw new ApiError('INVALID_PARAMS', { message: 'bibleProtectionResolution 参数无效。' })
+    }
+  }
   const packageOptions = override.packageAgentV2
   const options = isPlainObject(packageOptions) ? packageOptions : {}
   if (!admin && body.stage === 'storyboard' && ['modelKey','textModelKey','videoModelKey','modelConfig','skillId','skillSlug','skillSource','systemPrompt','paths'].some(k => k in override || k in body)) {

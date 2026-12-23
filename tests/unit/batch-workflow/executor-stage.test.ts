@@ -830,7 +830,7 @@ describe('workflow execution queue and recovery', () => {
       expect(done.item.stageStates.script_rewrite.qcStatus).toBe('failed')
       expect(done.item.stageOutputs.packageReports?.script_rewrite?.issues[0]).toContain('清香蒸炒酱')
       expect(done.item.stageOutputs.script_rewrite?.title).toBe('保留旧稿')
-      expect(llmMock.runModelGatewayTextCompletion).toHaveBeenCalledTimes(long ? 1 : 2)
+      expect(llmMock.runModelGatewayTextCompletion).toHaveBeenCalledTimes(2)
       expect(llmMock.runModelGatewayTextCompletion.mock.calls[0][0].messages[1].content).toContain('replaceProduct=false')
     } finally { vi.unstubAllEnvs() }
   })
@@ -2402,7 +2402,7 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
             }),
           }
         }
-        if (usr.includes('阶段一：全剧总纲')) {
+        if (sys.includes('阶段一：全剧总纲')) {
           return {
             content: JSON.stringify({
               title: '新剧',
@@ -2483,6 +2483,205 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
       })
       expect(res2.outcome).toBe('waiting_review')
       expect(guardCalled).toBe(0)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('auto-retries bible_product_repair once, saves pendingBibleProtection on failure, and resumes via restore or waive skipping G1/bible', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const commerceLine = '主角拿起这款紫菜虾皮汤料罐，手拿紫菜虾皮汤料罐展示，直播间小黄车下单紫菜虾皮汤料罐只要12块9包邮！'
+      const makeCommerceS2Item = () =>
+        itemRow(0, {
+          currentStage: 'script_rewrite',
+          stageStates: {
+            script_analysis: { status: 'approved' },
+            script_rewrite: { status: 'pending' },
+          },
+          stageOutputs: {
+            script_analysis: {
+              title: '一碗清汤',
+              summary: '带货摘要',
+              fullScriptText: commerceLine,
+              estimatedDurationSec: 200,
+              beats: Array.from({ length: 16 }, (_, idx) => ({
+                beatIndex: idx + 1,
+                sceneHeading: '客厅',
+                visualAction: '展示汤料',
+                dialogue: idx === 0 ? commerceLine : `甲：第${idx + 1}段台词`,
+                startSec: idx * 12,
+                endSec: (idx + 1) * 12,
+              })),
+            },
+          },
+        })
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({
+        ...skill('script_rewrite'),
+        version: 2,
+        persistedPackage: true,
+        packageOrigin: 'stored',
+        skillPackage: { files: { 'SKILL.md': 'S2_BIBLE_PRODUCT' }, instructions: 'S2_BIBLE_PRODUCT', frontmatter: {} },
+      })
+
+      const baseBible = {
+        title: '新剧',
+        styleTag: '带货',
+        rewriteSummary: '摘要',
+        changeHighlights: ['亮点1'],
+        hookLine3s: '开场',
+        conflictArc: { hook: 'h', escalation: 'e', twistOrReveal: 't', climaxOrDemo: 'c', ctaOrEnding: 'end' },
+        characters: [{ name: '林小川', role: '主角', persona: '热情', voiceTone: '自然' }],
+        characterRenameMap: { 甲: '林小川' },
+        locationRenameMap: {},
+      }
+
+      // 1. bible renames product -> bible_product_repair fixes it -> succeeds
+      let repairCalls = 0
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const sys = String(messages[0]?.content || '')
+        const usr = String(messages.at(-1)?.content || '')
+        if (sys.includes('总纲商品名称纠偏')) {
+          repairCalls += 1
+          return { content: JSON.stringify({ ...baseBible, propRenameMap: { 紫菜虾皮汤料罐: '紫菜虾皮汤料罐' } }) }
+        }
+        if (sys.includes('阶段一：全剧总纲')) {
+          return { content: JSON.stringify({ ...baseBible, propRenameMap: { 紫菜虾皮汤料罐: '紫菜虾米汤料罐' } }) }
+        }
+        return {
+          content: JSON.stringify({
+            ...baseBible,
+            scenes: [
+              {
+                sceneIndex: 1,
+                location: '客厅',
+                beat: '起',
+                visualAction: '林小川手拿紫菜虾皮汤料罐展示',
+                dialogue: '林小川：小黄车下单紫菜虾皮汤料罐只要12块9包邮！',
+                durationSec: 15,
+              },
+            ],
+            estimatedDurationSec: 15,
+            fullScriptText: '第1场 客厅\n林小川：紫菜虾皮汤料罐',
+          }),
+        }
+      })
+
+      db.items = [makeCommerceS2Item()]
+      db.tasks = []
+      const args = {
+        workspaceOwnerId: 'ws-1',
+        actorId: 'ws-1',
+        batchRunId: 'run-1',
+        itemId: 'item-0',
+        stage: 'script_rewrite' as const,
+        skillIdOverride: 'skill-1',
+      }
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '' },
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const t1 = db.tasks.at(-1)
+      const res1 = await runBatchItemStage({
+        ...args,
+        taskId: t1.id,
+        executionKey: t1.payload.executionKey,
+        stageParamsOverride: t1.payload.stageParamsOverride,
+      })
+      expect(res1.outcome).toBe('waiting_review')
+      expect(repairCalls).toBe(1)
+
+      // 2. bible_product_repair still fails -> saves pendingBibleProtection -> restore resumes without calling bible LLM
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const sys = String(messages[0]?.content || '')
+        const usr = String(messages.at(-1)?.content || '')
+        if (sys.includes('总纲商品名称纠偏') || sys.includes('阶段一：全剧总纲')) {
+          return { content: JSON.stringify({ ...baseBible, propRenameMap: { 紫菜虾皮汤料罐: '紫菜虾米汤料罐' } }) }
+        }
+        return {
+          content: JSON.stringify({
+            ...baseBible,
+            scenes: [
+              {
+                sceneIndex: 1,
+                location: '客厅',
+                beat: '起',
+                visualAction: '林小川手拿紫菜虾皮汤料罐展示',
+                dialogue: '林小川：小黄车下单紫菜虾皮汤料罐只要12块9包邮！',
+                durationSec: 15,
+              },
+            ],
+            estimatedDurationSec: 15,
+            fullScriptText: '第1场 客厅\n林小川：紫菜虾皮汤料罐',
+          }),
+        }
+      })
+
+      db.items = [makeCommerceS2Item()]
+      db.tasks = []
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: {
+          packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '' },
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const tFail = db.tasks.at(-1)
+      const failedRes = await runBatchItemStage({
+        ...args,
+        taskId: tFail.id,
+        executionKey: tFail.payload.executionKey,
+        stageParamsOverride: tFail.payload.stageParamsOverride,
+      })
+      expect(failedRes.outcome).toBe('failed')
+      expect(failedRes.item.stageOutputs.packageReports?.script_rewrite?.pendingBibleProtection).toMatchObject({
+        protectedNames: ['紫菜虾皮汤料罐'],
+      })
+
+      let bibleCallsOnResume = 0
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const sys = String(messages[0]?.content || '')
+        if (sys.includes('阶段一：全剧总纲')) bibleCallsOnResume += 1
+        return {
+          content: JSON.stringify({
+            ...baseBible,
+            scenes: [
+              {
+                sceneIndex: 1,
+                location: '客厅',
+                beat: '起',
+                visualAction: '林小川手拿紫菜虾皮汤料罐展示',
+                dialogue: '林小川：小黄车下单紫菜虾皮汤料罐只要12块9包邮！',
+                durationSec: 15,
+              },
+            ],
+            estimatedDurationSec: 15,
+            fullScriptText: '第1场 客厅\n林小川：紫菜虾皮汤料罐',
+          }),
+        }
+      })
+
+      db.tasks = []
+      await runBatchItemStage({
+        ...args,
+        forceRerun: true,
+        stageParamsOverride: {
+          bibleProtectionResolution: { mode: 'restore' },
+          packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '' },
+        } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const tResume = db.tasks.at(-1)
+      const resumedRes = await runBatchItemStage({
+        ...args,
+        taskId: tResume.id,
+        executionKey: tResume.payload.executionKey,
+        stageParamsOverride: tResume.payload.stageParamsOverride,
+      })
+      expect(resumedRes.outcome).toBe('waiting_review')
+      expect(bibleCallsOnResume).toBe(0)
+      expect(resumedRes.item.stageOutputs.packageReports?.script_rewrite?.pendingBibleProtection).toBeUndefined()
     } finally {
       vi.unstubAllEnvs()
     }

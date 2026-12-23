@@ -33,4 +33,14 @@ describe('S2 source merchandise', () => {
     expect(() => verifyProducts(names, '终稿', { title: '清香蒸炒酱', scenes: [{ dialogue: '梅菜扣肉' }] })).toThrow('缺少「清香蒸炒酱」')
     expect(() => verifyProducts(names, '终稿', { scenes: [{ visualAction: '拿出清香蒸炒酱', dialogue: '梅菜扣肉' }] })).not.toThrow()
   })
+
+  it('distinguishes real commerce products from ordinary props far from commerce context', () => {
+    const longDramaWithCommerce = [
+      '她手拿白棕保温壶倒了一杯热水。桌上放着这个白棕保温壶。',
+      '镜头转向客厅，她又拿起白棕保温壶，最后把白棕保温壶收进柜子。',
+      '两人继续在餐桌旁聊家常。'.repeat(12),
+      '主播拿起这款紫菜虾皮汤料罐，手拿紫菜虾皮汤料罐展示配料，直播间点击小黄车下单紫菜虾皮汤料罐只要12块9包邮，再买紫菜虾皮汤料罐更划算！',
+    ].join('')
+    expect(originalProducts(longDramaWithCommerce)).toEqual(['紫菜虾皮汤料罐'])
+  })
 })

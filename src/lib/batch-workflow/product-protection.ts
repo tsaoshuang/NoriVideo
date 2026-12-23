@@ -7,7 +7,21 @@ export function hasCommerceSignal(source: string): boolean {
   return /直播间/.test(source) && /(?:带货|主播|上链接|优惠|原价|拍|买|抢购|福利|折扣)/.test(source)
 }
 
-// Only promote repeated, source-verifiable mentions. A replacement brief is never an original product.
+const COMMERCE_NEARBY_RE =
+  /(?:下单|小黄车|购物车|商品链接|购买链接|上链接|到手价|包邮|拍一发|限时|秒杀|挂车|优惠|特价|折扣|原价|福利|买一送|购买|入手|抢购|同款|推荐|规格|净含量|价格|售价|多少钱|[¥￥]\s*\d|\d+(?:\.\d+)?\s*(?:元|块钱|块|折)|直播间)/
+
+function hasNearbyCommerceContext(source: string, name: string): boolean {
+  let idx = source.indexOf(name)
+  while (idx !== -1) {
+    const start = Math.max(0, idx - 80)
+    const end = Math.min(source.length, idx + name.length + 80)
+    if (COMMERCE_NEARBY_RE.test(source.slice(start, end))) return true
+    idx = source.indexOf(name, idx + name.length)
+  }
+  return false
+}
+
+// Only promote repeated, source-verifiable mentions with nearby commerce context. A replacement brief is never an original product.
 export function originalProducts(source: string) {
   const names = new Set<string>()
   if (!hasCommerceSignal(source)) return []
@@ -21,6 +35,7 @@ export function originalProducts(source: string) {
       if (source.split(name).length < 4) continue
       // Require more than one context, e.g. both 「这款…」 and 「手拿…」.
       if (source.split(name).length === source.split(match[0].slice(0, -phrase.length) + name).length) break
+      if (!hasNearbyCommerceContext(source, name)) break
       names.add(name)
       break
     }
@@ -83,7 +98,20 @@ export function safeRewriteChange(field: string, before: string, after: string, 
   })
 }
 
-export class ProductProtectionError extends Error {}
+export type ProductProtectionViolation = {
+  from: string
+  to: string
+  matchedName?: string
+}
+
+export class ProductProtectionError extends Error {
+  violations: ProductProtectionViolation[]
+  constructor(message: string, violations: ProductProtectionViolation[] = []) {
+    super(message)
+    this.name = 'ProductProtectionError'
+    this.violations = violations
+  }
+}
 
 export function preservationPrompt(names: string[]) {
   return [
@@ -95,21 +123,30 @@ export function preservationPrompt(names: string[]) {
 export function verifyProducts(names: string[], step: '总纲' | '终稿', data: Record<string, unknown>, audit?: PackageAudit) {
   const mapping = data.propRenameMap
   const changes: string[] = []
+  const violations: ProductProtectionViolation[] = []
   if (mapping && typeof mapping === 'object') {
     for (const [from, to] of Object.entries(mapping)) {
       if (typeof to !== 'string' || to.trim() === from.trim()) continue
-      if (names.some(name => from.includes(name) || (from.length >= 3 && name.includes(from))) ||
-          /原商品|产品名称|商品名|商品包装|商品品牌/.test(from)) changes.push(`${from} → ${to}`)
+      const matchedName = names.find(name => from.includes(name) || (from.length >= 3 && name.includes(from)))
+      if (matchedName || /原商品|产品名称|商品名|商品包装|商品品牌/.test(from)) {
+        changes.push(`${from} → ${to}`)
+        violations.push({ from, to, ...(matchedName ? { matchedName } : {}) })
+      }
     }
   }
   if (step === '终稿' && Array.isArray(data.scenes)) {
     const script = data.scenes.map(s => [s.dialogue,s.visualAction,s.voiceover,s.onscreenText].join('\n')).join('\n')
-    for (const name of names) if (!script.includes(name)) changes.push(`正文缺少「${name}」`)
+    for (const name of names) {
+      if (!script.includes(name)) {
+        changes.push(`正文缺少「${name}」`)
+        violations.push({ from: name, to: '', matchedName: name })
+      }
+    }
   }
   if (changes.length) {
     const message = `${step}商品保护未通过：${changes.join('；')}。已停止本次改编，请核对原商品。`
     audit?.issues.push(message)
-    throw new ProductProtectionError(message)
+    throw new ProductProtectionError(message, violations)
   }
   if (names.length) audit?.events.push(`${step} · ${step === '总纲' ? '未发现违规改名' : '已核对正文名称'}：${names.join('、')}`)
   else audit?.issues.push(`${step} · 未自动识别原商品名，如有带货内容请人工核对。`)

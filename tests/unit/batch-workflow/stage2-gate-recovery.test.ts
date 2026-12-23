@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import {
   applyPendingEditsToDraft,
   canApplyPendingEdit,
+  recoverPendingBibleProtection,
   recoverPendingGateState,
+  restoreBibleProtectedPropMap,
   type PendingGateEdit,
 } from '@/lib/batch-workflow/stage2-gate-recovery'
 import type { BatchItemDTO, RewrittenScriptArtifact } from '@/lib/batch-workflow/types'
@@ -122,5 +124,43 @@ describe('stage2-gate-recovery', () => {
       },
     } as unknown as BatchItemDTO
     expect(recoverPendingGateState(g1FailedItem)).toEqual({ pendingDraft: null, pendingEdits: [] })
+  })
+
+  it('recovers pendingBibleProtection from explicit field or legacy turns and restores propRenameMap', () => {
+    const legacyBibleItem = {
+      stageOutputs: {
+        packageReports: {
+          script_rewrite: {
+            failure: '总纲商品保护未通过：白棕保温壶 → 保温壶；紫菜虾皮汤料罐 → 紫菜虾米汤料罐。已停止本次改编，请核对原商品。',
+            turns: [
+              {
+                action: 'batch-workflow.script_rewrite.bible',
+                text: JSON.stringify({
+                  title: '一碗清汤',
+                  propRenameMap: {
+                    白棕保温壶: '保温壶',
+                    紫菜虾皮汤料罐: '紫菜虾米汤料罐',
+                  },
+                }),
+                inputHash: 'h1',
+                modelKey: 'm',
+              },
+            ],
+          },
+        },
+      },
+    } as unknown as BatchItemDTO
+
+    const recovered = recoverPendingBibleProtection(legacyBibleItem)
+    expect(recovered).not.toBeNull()
+    expect(recovered?.violations).toEqual([
+      { from: '白棕保温壶', to: '保温壶', matchedName: '白棕保温壶' },
+      { from: '紫菜虾皮汤料罐', to: '紫菜虾米汤料罐', matchedName: '紫菜虾皮汤料罐' },
+    ])
+    const restored = restoreBibleProtectedPropMap(recovered!.bibleRaw, recovered!.protectedNames)
+    expect(restored.propRenameMap).toEqual({
+      白棕保温壶: '白棕保温壶',
+      紫菜虾皮汤料罐: '紫菜虾皮汤料罐',
+    })
   })
 })

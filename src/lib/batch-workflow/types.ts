@@ -476,6 +476,11 @@ export interface ScriptRewriteStageParams {
   customInstruction?: string
   /** Optional 1-based chapter indices from a segmented long video; empty/omitted rewrites the full drama. */
   chapterIndices?: number[]
+  /** Manual resolution for S2 bible-stage product protection failures (restore original names or waive selected terms). */
+  bibleProtectionResolution?: {
+    mode: 'restore' | 'waive'
+    exemptProtectedNames?: string[]
+  }
 }
 
 export interface AssetExtractionStageParams {
