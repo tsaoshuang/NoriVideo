@@ -1008,4 +1008,92 @@ describe('staged evidence and bounded repairs', () => {
     await expect(noBudgetGates.check('G4', null, dramaScenes)).rejects.toThrow('缺证项：源事实与授权边界')
     expect(noBudgetActions).toEqual(['g4_1'])
   })
+
+  it('enforces 1:1 per-scene hint in G3 prompts and aggregates multiple valid checks for the same scene (158.2 场6 scenario)', async () => {
+    const scene6 = {
+      sceneIndex: 6,
+      durationSec: 16,
+      location: '书房',
+      visualAction: '林小满坐在书桌前拿出纸笔，低头整理房租、饮食、水电、交通等必要开支，一笔一笔写下。镜头缓慢拉远，画面渐暗，落在林小满从容笃定的状态。',
+      dialogue: '林小满：现在才明白，我还得知道，万一收入暂时停了，我还能撑多长时间。',
+      beat: '复盘收尾',
+    }
+    const multiSource = JSON.stringify([[6, '书房', '桌上的账本缓缓合上', '林小满：现在才明白，我还得知道，万一收入暂时停了，我还能撑多长时间。']])
+
+    const prompts: Record<string, string> = {}
+    const report = audit()
+    const gates = stagedChecks(report, 'G1 G4', multiSource, async (action, prompt) => {
+      prompts[action] = prompt
+      if (action === 'g3_1') {
+        // 158.2 场6 scenario: g3_1 quote misses 1 char ('桌上的账本缓缓合上' -> '桌上账本缓缓合上')
+        return {
+          checks: [
+            { rule: '场6', scene: 6, quote: '桌上账本缓缓合上', result: 'pass', severity: 'none', finding: '首轮漏字应触发补摘' },
+          ],
+        }
+      }
+      // g3_missing_retry returns 3 valid pass objects for 场6
+      return {
+        checks: [
+          {
+            rule: '场6',
+            scene: 6,
+            quote: '林小满坐在书桌前拿出纸笔，低头整理房租、饮食、水电、交通等必要开支，一笔一笔写下',
+            result: 'pass',
+            severity: 'none',
+            finding: '动作与道具整理清晰',
+          },
+          {
+            rule: '场6',
+            scene: 6,
+            quote: '现在才明白，我还得知道，万一收入暂时停了，我还能撑多长时间。',
+            result: 'pass',
+            severity: 'none',
+            finding: '对白紧扣核心主题',
+          },
+          {
+            rule: '场6',
+            scene: 6,
+            quote: '镜头缓慢拉远，画面渐暗，落在林小满从容笃定的状态。',
+            result: 'pass',
+            severity: 'none',
+            finding: '结尾镜头状态收束到位',
+          },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    await expect(gates.check('G3', null, [scene6])).resolves.toEqual([])
+    expect(prompts.g3_1).toContain('每场仅输出 1 个对象，不得为同一场次输出多条对象')
+    expect(prompts.g3_1).toContain('"scene":1')
+    expect(prompts.g3_missing_retry).toContain('每场仅输出 1 个对象，不得为同一场次输出多条对象')
+    expect(prompts.g3_missing_retry).toContain('"scene":1')
+    expect(report.gates?.[0].passed).toBe(true)
+    expect(report.gates?.[0].missing).toEqual([])
+    expect(report.gates?.[0].results).toHaveLength(1)
+    expect(report.gates?.[0].results[0]).toMatchObject({
+      rule: '场6',
+      scene: 6,
+      result: 'pass',
+      severity: 'none',
+    })
+
+    // Fabricated quote in one of the multiple G3 objects still strictly blocks into missing
+    const badReport = audit()
+    const badGates = stagedChecks(badReport, 'G1 G4', multiSource, async (action) => {
+      if (action === 'g3_1') {
+        return { checks: [{ rule: '场6', scene: 6, quote: '桌上账本缓缓合上', result: 'pass', severity: 'none', finding: '首轮漏字触发补摘' }] }
+      }
+      return {
+        checks: [
+          { rule: '场6', scene: 6, quote: '林小满坐在书桌前拿出纸笔', result: 'pass', severity: 'none', finding: '真实动作描写' },
+          { rule: '场6', scene: 6, quote: '完全不存在的伪造对白', result: 'pass', severity: 'none', finding: '伪造证据必须拦截' },
+        ],
+      }
+    }, [], { commerceMode: false })
+
+    await expect(badGates.check('G3', null, [scene6])).rejects.toThrow('缺证项：场6')
+    expect(badReport.gates?.[0].passed).toBe(false)
+    expect(badReport.gates?.[0].missing).toEqual(['场6'])
+  })
 })

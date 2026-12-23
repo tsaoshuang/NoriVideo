@@ -8,6 +8,7 @@ import { activeRewrite, assetIdentities, identity, scriptIdentity } from './stag
 import { safeRewriteChange } from './product-protection'
 import { revisionProducts } from './revision-fields'
 import { sourceText } from './rewrite-review'
+import { normalizeEvidenceText } from './rewrite-gates'
 
 type Shots = StoryboardArtifact['shots']
 export type Direction = { start:number; end:number; opening:string; closing:string; design:string; quote:string }
@@ -44,8 +45,13 @@ export const planRule = '本次只做全剧预规划。按 ranges 原顺序每�
 const valid = (s:unknown,min=4,max=600):s is string => typeof s==='string' && s.trim().length>=min && s.length<=max
 type PlanRange = { start: number; end: number; units: Record<string, unknown>[] }
 
-function containsQuote(unit: Record<string, unknown>, quote: string) {
-  const matches = (v: unknown) => typeof v === 'string' && v.includes(quote)
+export function containsQuote(unit: Record<string, unknown>, quote: string) {
+  const normalizedQuote = normalizeEvidenceText(quote)
+  if (normalizedQuote.length < 4) return false
+  const matches = (v: unknown) => {
+    if (typeof v !== 'string') return false
+    return v.includes(quote) || normalizeEvidenceText(v).includes(normalizedQuote)
+  }
   if (Object.values(unit).flat().some(matches)) return true
   // Compact S4 payloads store spoken text inside objects. Never match speaker or tone metadata.
   if (Array.isArray(unit.dialogueLines) && unit.dialogueLines.some(line => matches(line?.text))) return true

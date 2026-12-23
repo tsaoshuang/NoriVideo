@@ -2064,4 +2064,178 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
     expect(result).toEqual({ trimmed: false, total: 20 })
     expect(shots.map((s) => s.durationSec)).toEqual([4, 4, 4, 4, 4])
   })
+
+  it('retries direction_plan once with correctionInstruction when quote is missing, and fails strictly if retry still fails or budget is exhausted', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const scenes = [
+        { ...scene('人物走向小桌，拿起账本翻看'), sceneIndex: 1, location: '书房', durationSec: 10, dialogue: '' },
+        { ...scene('人物合上账本，抬头看向窗外'), sceneIndex: 2, location: '书房', durationSec: 10, dialogue: '' },
+      ]
+      const makeStoryboardItem = () =>
+        itemRow(0, {
+          currentStage: 'storyboard',
+          stageStates: {
+            storyboard: { status: 'pending' },
+            script_rewrite: { status: 'approved' },
+            asset_extraction: { status: 'approved' },
+          },
+          stageOutputs: {
+            script_rewrite: { title: '测试', scenes, fullScriptText: '剧本', estimatedDurationSec: 20 },
+            asset_extraction: { items: [] },
+          },
+        })
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({
+        ...skill('storyboard'),
+        version: 2,
+        persistedPackage: true,
+        packageOrigin: 'stored',
+        skillPackage: { files: { 'SKILL.md': 'S4_PLAN_RETRY' }, instructions: 'S4_PLAN_RETRY', frontmatter: {} },
+      })
+
+    // 1. attempt=0 omits quote -> attempt=1 includes correctionInstruction & supplies quote -> succeeds
+    db.items = [makeStoryboardItem()]
+    db.tasks = []
+    const planPrompts: string[] = []
+    llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+      const user = String(messages.at(-1)?.content || '')
+      if (user.startsWith('{"ranges"')) {
+        const parsed = JSON.parse(user)
+        planPrompts.push(user)
+        const ranges = parsed.ranges as Array<{ start: number; end: number }>
+        if (planPrompts.length === 1) {
+          return {
+            content: JSON.stringify({
+              plan: ranges.map(({ start, end }) => ({
+                start,
+                end,
+                opening: '站在书桌前',
+                closing: '合上账本',
+                design: '中景推近',
+              })),
+            }),
+          }
+        }
+        return {
+          content: JSON.stringify({
+            plan: ranges.map(({ start, end }) => ({
+              start,
+              end,
+              opening: '站在书桌前',
+              closing: '合上账本',
+              design: '中景推近',
+              quote: '人物走向小桌，拿起账本翻看',
+            })),
+          }),
+        }
+      }
+      return {
+        content: JSON.stringify({
+          shots: scenes.map(({ sceneIndex: n }) => ({
+            shotId: `s${n}`,
+            shotIndex: n,
+            sceneIndex: n,
+            durationSec: 10,
+            videoPrompt: `第${n}镜，人物走向小桌。`,
+            referencedAssetIds: [],
+          })),
+        }),
+      }
+    })
+
+    const args = { workspaceOwnerId: 'ws-1', actorId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0', stage: 'storyboard' as const, skillIdOverride: 'skill-1' }
+    await runBatchItemStage({
+      ...args,
+      stageParamsOverride: { packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '', planBoard: true } } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+    })
+    const firstTask = db.tasks.at(-1)
+    const okRes = await runBatchItemStage({
+      ...args,
+      taskId: firstTask.id,
+      executionKey: firstTask.payload.executionKey,
+      stageParamsOverride: firstTask.payload.stageParamsOverride,
+    })
+    expect(okRes.item.errorMessage).toBeFalsy()
+    expect(okRes.outcome).toBe('waiting_review')
+    expect(planPrompts).toHaveLength(2)
+    expect(JSON.parse(planPrompts[1]).correctionInstruction).toContain('原文引用缺失')
+    expect(JSON.parse(planPrompts[1]).correctionInstruction).toContain('quote')
+
+    // 2. attempt=1 still omits quote -> strictly throws
+    db.items = [makeStoryboardItem()]
+    db.tasks = []
+    let retryPlanCalls = 0
+    llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+      const parsed = JSON.parse(String(messages.at(-1).content).split('\n')[0])
+      retryPlanCalls += 1
+      return {
+        content: JSON.stringify({
+          plan: (parsed.ranges as Array<{ start: number; end: number }>).map(({ start, end }) => ({
+            start,
+            end,
+            opening: '站在书桌前',
+            closing: '合上账本',
+            design: '中景推近',
+          })),
+        }),
+      }
+    })
+    await runBatchItemStage({
+      ...args,
+      stageParamsOverride: { packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '', planBoard: true } } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+    })
+    const secondTask = db.tasks.at(-1)
+      const res = await runBatchItemStage({
+        ...args,
+        taskId: secondTask.id,
+        executionKey: secondTask.payload.executionKey,
+        stageParamsOverride: secondTask.payload.stageParamsOverride,
+      })
+      expect(res.outcome).toBe('failed')
+      expect(res.item.errorMessage).toContain('原文引用缺失')
+      expect(retryPlanCalls).toBe(2)
+
+    // 3. Budget exhausted (limit: 2, turn 0 uses read_skill_file + turn 1 omits quote -> requests === limit === 2): no retry
+    db.items = [makeStoryboardItem()]
+    db.tasks = []
+    let exhaustedCalls = 0
+    llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+      exhaustedCalls += 1
+      if (exhaustedCalls === 1) {
+        return {
+          content: JSON.stringify({ tool: 'read_skill_file', args: { path: 'SKILL.md' } }),
+        }
+      }
+      const parsed = JSON.parse(String(messages.at(-1).content).split('\n')[0])
+      return {
+        content: JSON.stringify({
+          plan: (parsed.ranges as Array<{ start: number; end: number }>).map(({ start, end }) => ({
+            start,
+            end,
+            opening: '站在书桌前',
+            closing: '合上账本',
+            design: '中景推近',
+          })),
+        }),
+      }
+    })
+    await runBatchItemStage({
+      ...args,
+      stageParamsOverride: { packageAgentV2: { id: 'skill-1', version: 2, limit: 2, paths: [], instruction: '', planBoard: true } } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+    })
+    const thirdTask = db.tasks.at(-1)
+      const thirdRes = await runBatchItemStage({
+        ...args,
+        taskId: thirdTask.id,
+        executionKey: thirdTask.payload.executionKey,
+        stageParamsOverride: thirdTask.payload.stageParamsOverride,
+      })
+      expect(thirdRes.outcome).toBe('failed')
+      expect(thirdRes.item.errorMessage).toContain('原文引用缺失')
+      expect(exhaustedCalls).toBe(2)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
 })

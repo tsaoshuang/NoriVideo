@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { boardWarnings, readChecks, readDirections, readFixes, readyEdits, patchedShots } from '@/lib/batch-workflow/board-direction'
+import { boardWarnings, containsQuote, readChecks, readDirections, readFixes, readyEdits, patchedShots } from '@/lib/batch-workflow/board-direction'
 
 const shots=[{shotIndex:1,videoPrompt:'走到门边，右手持杯，轻声说“请进房间”，镜尾背对窗户。',durationSec:8},{shotIndex:2,videoPrompt:'左手把杯放回桌面，朝门外望去。',durationSec:5}] as any
 const item={stageOutputs:{storyboard:{shots}}} as any
@@ -42,4 +42,15 @@ it('guards dialogue, prices, bindings and unselected shots while leaving the ori
   for (const bad of [{shot:2},{before:'请进房间'},{after:'价格九块'},{after:'@花瓶'},{after:'字幕出现'}]) expect(()=>readFixes({edits:[{...safe,...bad}]},item,[1])).toThrow()
   const next=patchedShots(shots,readFixes({edits:[safe]},item,[1]))
   expect(next[1]).toBe(shots[1]);expect(next[0].videoPrompt).toContain('左手持杯');expect(shots[0].videoPrompt).toContain('右手持杯')
+})
+it('normalizes quote styles, full-width punctuation and whitespace in containsQuote while rejecting fabrications', () => {
+  const unit = {
+    dialogueLines: [{ speaker: '林小满', text: '“钱会断，账不会。”' }],
+    visualAction: '她轻轻打开了桌上的账本',
+  }
+  expect(containsQuote(unit, '「钱会断，账不会。」')).toBe(true)
+  expect(containsQuote(unit, '“钱会断, 账不会.”')).toBe(true)
+  expect(containsQuote(unit, '她轻轻 打开了 桌上的账本')).toBe(true)
+  expect(containsQuote(unit, '完全编造的台词')).toBe(false)
+  expect(containsQuote(unit, '钱会')).toBe(false)
 })

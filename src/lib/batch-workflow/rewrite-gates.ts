@@ -97,7 +97,7 @@ function matchesBeforeWithReplacementTolerance(actual: unknown, before: string):
   return new RegExp(`^${pattern}$`).test(before)
 }
 
-function normalizeEvidenceText(value: string): string {
+export function normalizeEvidenceText(value: string): string {
   return value
     .replace(/[「」『』“”"‘’']/g, '"')
     .replace(/，/g, ',')
@@ -264,7 +264,7 @@ export function stagedChecks(
           ? '从指定场次的对白、画面、节拍或导演提示摘录，scene 填真实场号'
           : '从最终正文的对白、画面、节拍、导演提示，或对照的总纲/源稿中原文摘录'
     const oneToOneHint = isG3
-      ? ''
+      ? `checks 数组必须与 rules 一一对应（共 ${rules.length} 项，每场仅输出 1 个对象，不得为同一场次输出多条对象）。`
       : `checks 数组必须与 rules 一一对应（共 ${rules.length} 项，每条 rule 仅输出 1 个对象，不要按场次拆分同一条 rule）。`
     const jsonTemplate = isG3
       ? '只输出 JSON {"checks":[{"rule":"必查项","scene":1,"result":"pass|issue|unknown","severity":"none|P0|P1|P2|P3","quote":"原文摘录","finding":"可核实的结论或修订要求"}]}。'
@@ -292,7 +292,7 @@ export function stagedChecks(
       const stillMissing: string[] = []
       for (const rule of targetRules) {
         const matches = sourceChecks.filter((c): c is Record<string, unknown> => !!c && typeof c === 'object' && 'rule' in c && c.rule === rule)
-        if (!matches.length || (isG3 && matches.length !== 1)) {
+        if (!matches.length) {
           stillMissing.push(rule)
           continue
         }
@@ -365,7 +365,7 @@ export function stagedChecks(
     if (record.missing.length > 0 && hasMissingRetryBudget) {
       const missingRules = [...record.missing]
       const missingOneToOneHint = isG3
-        ? ''
+        ? `checks 数组必须与 rules 一一对应（共 ${missingRules.length} 项，每场仅输出 1 个对象，不得为同一场次输出多条对象）。`
         : `checks 数组必须与 rules 一一对应（共 ${missingRules.length} 项，每条 rule 仅输出 1 个对象，不要按场次拆分同一条 rule）。`
       const missingRetryPrompt = [
         `${gate} 第 ${round + 1} 次审核（missing 定向补摘）。仅针对以下缺证项重新摘录并核对，不要重复输出已通过的规则。`,

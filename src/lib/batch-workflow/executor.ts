@@ -5174,16 +5174,41 @@ async function executeStage4StoryboardCore(params: {
     const action='batch-workflow.storyboard.direction_plan'
     recheckDirectionPlan(session, action, ranges)
     session.audit.failedAction=action
-    const response=await callWorkflowLlmJson({workspaceOwnerId:params.workspaceOwnerId,actorId:params.actorId,projectId:params.projectId,skill:params.skill,action,
-      modelKey:priority.requestedModelKey,explicitModel:priority.explicitRequested,temperature:0.2,maxTokens:14000,
-      systemPrompt:[cleanVideoRule,directionRules,planRule,...(pacing ? [pacing] : [])].join('\n'),userPrompt:JSON.stringify({ranges,assets:assetSummaryForPrompt,maxShotDuration,style:visualStyle.prompt})})
-    if (params.executionMeta) {
-      params.executionMeta.modelKey=response.modelKey
-      if (response.usage) params.executionMeta.usage=addUsage(params.executionMeta.usage,response.usage)
-      addChargedCost(params.executionMeta,response.chargedCostCny)
+    let plan: ReturnType<typeof readDirections> | undefined
+    let correctionReason=''
+    for (let attempt=0; attempt<=1; attempt+=1) {
+      const userPayload=attempt===0
+        ? {ranges,assets:assetSummaryForPrompt,maxShotDuration,style:visualStyle.prompt}
+        : {
+            ranges,
+            assets:assetSummaryForPrompt,
+            maxShotDuration,
+            style:visualStyle.prompt,
+            correctionInstruction:`上一次全剧预规划返回未通过校验：${correctionReason}。请确保每一段 plan 都必须包含必填字段 "quote"，并从对应分段源节拍文本中原文逐字复制至少 4 个连续字，禁止省略引号字段或自行改写。`,
+          }
+      const response=await callWorkflowLlmJson({workspaceOwnerId:params.workspaceOwnerId,actorId:params.actorId,projectId:params.projectId,skill:params.skill,action,
+        modelKey:priority.requestedModelKey,explicitModel:priority.explicitRequested,temperature:0.2,maxTokens:14000,
+        systemPrompt:[cleanVideoRule,directionRules,planRule,...(pacing ? [pacing] : [])].join('\n'),userPrompt:JSON.stringify(userPayload)})
+      if (params.executionMeta) {
+        params.executionMeta.modelKey=response.modelKey
+        if (response.usage) params.executionMeta.usage=addUsage(params.executionMeta.usage,response.usage)
+        addChargedCost(params.executionMeta,response.chargedCostCny)
+      }
+      try {
+        plan=readDirections(response.json,ranges)
+        break
+      } catch (err) {
+        const message=err instanceof Error ? err.message : String(err)
+        const hasBudget=typeof session.audit.limit!=='number' || typeof session.audit.requests!=='number' || session.audit.requests<session.audit.limit
+        if (attempt===0 && hasBudget) {
+          correctionReason=message
+          session.audit.events.push(`全剧预规划 · 校验未通过，自动补正重试（${message.split('\n')[0]}）`)
+          continue
+        }
+        throw err
+      }
     }
-    const plan=readDirections(response.json,ranges)
-    session.audit.directions=plan
+    session.audit.directions=plan!
     delete session.audit.failedAction
     session.prompt+=`\n全剧分段设计，按场号取相应项，实际末镜优先于计划：${JSON.stringify(plan)}`
   }
