@@ -1953,8 +1953,9 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
         stageParamsOverride: payload.stageParamsOverride,
       })
       expect(chunk1Calls).toBe(2)
-      expect(res.outcome).toBe('failed')
-      expect(db.items[0].errorMessage).toContain('第 1 段共 7 镜、28 秒，超过本段预算 25 秒')
+      expect(res.outcome).toBe('waiting_review')
+      const report = res.item.stageOutputs.packageReports?.storyboard
+      expect(report?.issues.some((i) => i.includes('第 1 段共 7 镜、28 秒，超过本段预算 25 秒') && i.includes('已放行交付'))).toBe(true)
     } finally {
       vi.unstubAllEnvs()
     }
@@ -2161,25 +2162,29 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
     })
     expect(okRes.item.errorMessage).toBeFalsy()
     expect(okRes.outcome).toBe('waiting_review')
-    expect(planPrompts).toHaveLength(2)
-    expect(JSON.parse(planPrompts[1]).correctionInstruction).toContain('原文引用缺失')
-    expect(JSON.parse(planPrompts[1]).correctionInstruction).toContain('quote')
+    expect(planPrompts).toHaveLength(1)
 
-    // 2. attempt=1 still omits quote -> strictly throws
+    // 2. Malformed plan (missing opening) -> retries once with correctionInstruction, then degrades to direct chunked generation cleanly
     db.items = [makeStoryboardItem()]
     db.tasks = []
     let retryPlanCalls = 0
+    const retryPlanPrompts: string[] = []
     llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
-      const parsed = JSON.parse(String(messages.at(-1).content).split('\n')[0])
-      retryPlanCalls += 1
+      const text = String(messages.at(-1).content)
+      if (text.startsWith('{"ranges"')) {
+        retryPlanCalls += 1
+        retryPlanPrompts.push(text)
+        return { content: JSON.stringify({ plan: [] }) }
+      }
       return {
         content: JSON.stringify({
-          plan: (parsed.ranges as Array<{ start: number; end: number }>).map(({ start, end }) => ({
-            start,
-            end,
-            opening: '站在书桌前',
-            closing: '合上账本',
-            design: '中景推近',
+          shots: scenes.map(({ sceneIndex: n }) => ({
+            shotId: `s${n}`,
+            shotIndex: n,
+            sceneIndex: n,
+            durationSec: 10,
+            videoPrompt: `第${n}镜，人物走向小桌。`,
+            referencedAssetIds: [],
           })),
         }),
       }
@@ -2189,54 +2194,152 @@ describe('S4 contractVersion chunk duration budget retry and 1-2s trim', () => {
       stageParamsOverride: { packageAgentV2: { id: 'skill-1', version: 2, limit: 16, paths: [], instruction: '', planBoard: true } } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
     })
     const secondTask = db.tasks.at(-1)
-      const res = await runBatchItemStage({
-        ...args,
-        taskId: secondTask.id,
-        executionKey: secondTask.payload.executionKey,
-        stageParamsOverride: secondTask.payload.stageParamsOverride,
-      })
-      expect(res.outcome).toBe('failed')
-      expect(res.item.errorMessage).toContain('原文引用缺失')
-      expect(retryPlanCalls).toBe(2)
+    const res = await runBatchItemStage({
+      ...args,
+      taskId: secondTask.id,
+      executionKey: secondTask.payload.executionKey,
+      stageParamsOverride: secondTask.payload.stageParamsOverride,
+    })
+    expect(res.outcome).toBe('waiting_review')
+    expect(retryPlanCalls).toBe(2)
+    expect(JSON.parse(retryPlanPrompts[1]).correctionInstruction).toContain('预规划未完整覆盖全部分段')
+    expect(res.item.stageOutputs.packageReports?.storyboard?.issues.some((i) => i.includes('已自动降级为直接分段生成'))).toBe(true)
 
-    // 3. Budget exhausted (limit: 2, turn 0 uses read_skill_file + turn 1 omits quote -> requests === limit === 2): no retry
+    // 3. Budget exhausted on malformed plan -> degrades immediately without crashing
     db.items = [makeStoryboardItem()]
     db.tasks = []
     let exhaustedCalls = 0
     llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
       exhaustedCalls += 1
+      const text = String(messages.at(-1).content)
       if (exhaustedCalls === 1) {
         return {
           content: JSON.stringify({ tool: 'read_skill_file', args: { path: 'SKILL.md' } }),
         }
       }
-      const parsed = JSON.parse(String(messages.at(-1).content).split('\n')[0])
+      if (text.startsWith('{"ranges"')) {
+        return { content: JSON.stringify({ plan: [] }) }
+      }
       return {
         content: JSON.stringify({
-          plan: (parsed.ranges as Array<{ start: number; end: number }>).map(({ start, end }) => ({
-            start,
-            end,
-            opening: '站在书桌前',
-            closing: '合上账本',
-            design: '中景推近',
+          shots: scenes.map(({ sceneIndex: n }) => ({
+            shotId: `s${n}`,
+            shotIndex: n,
+            sceneIndex: n,
+            durationSec: 10,
+            videoPrompt: `第${n}镜，人物走向小桌。`,
+            referencedAssetIds: [],
           })),
         }),
       }
     })
     await runBatchItemStage({
       ...args,
-      stageParamsOverride: { packageAgentV2: { id: 'skill-1', version: 2, limit: 2, paths: [], instruction: '', planBoard: true } } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      stageParamsOverride: { packageAgentV2: { id: 'skill-1', version: 2, limit: 4, paths: [], instruction: '', planBoard: true } } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
     })
     const thirdTask = db.tasks.at(-1)
-      const thirdRes = await runBatchItemStage({
-        ...args,
-        taskId: thirdTask.id,
-        executionKey: thirdTask.payload.executionKey,
-        stageParamsOverride: thirdTask.payload.stageParamsOverride,
+    const thirdRes = await runBatchItemStage({
+      ...args,
+      taskId: thirdTask.id,
+      executionKey: thirdTask.payload.executionKey,
+      stageParamsOverride: thirdTask.payload.stageParamsOverride,
+    })
+    expect(thirdRes.outcome).toBe('waiting_review')
+    expect(thirdRes.item.stageOutputs.packageReports?.storyboard?.issues.some((i) => i.includes('已自动降级为直接分段生成'))).toBe(true)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('packs high-frequency location switches into bounded execution chunks within limit=16 and passes only adjacent plan slices', async () => {
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_ACTOR', 'ws-1')
+    vi.stubEnv('WORKFLOW_PACKAGE_AGENT_IDS', 'skill-1')
+    try {
+      const fastCutScenes = Array.from({ length: 17 }, (_, i) => ({
+        sceneIndex: i + 1,
+        location: `校园地点_${i + 1}`,
+        beat: '快剪',
+        visualAction: `角色在地点${i + 1}快速切换动作`,
+        dialogue: `第${i + 1}句旁白`,
+        durationSec: 5,
+      }))
+      db.items = [
+        itemRow(0, {
+          stageOutputs: {
+            script_rewrite: {
+              title: '学校宣传',
+              estimatedDurationSec: 85,
+              fullScriptText: '学校宣传片',
+              scenes: fastCutScenes,
+            },
+            assets: { items: [] },
+          },
+        }),
+      ]
+      serviceMock.resolveWorkflowSkill.mockResolvedValue({
+        ...skill('storyboard'),
+        persistedPackage: true,
+        packageOrigin: 'stored',
+        qcRules: { maxChars: 10, minShots: 999 },
+        skillPackage: { files: { 'SKILL.md': 'prompt' }, instructions: 'prompt', frontmatter: {} },
       })
-      expect(thirdRes.outcome).toBe('failed')
-      expect(thirdRes.item.errorMessage).toContain('原文引用缺失')
-      expect(exhaustedCalls).toBe(2)
+
+      const chunkPrompts: string[] = []
+      let planRangeCount = 0
+      llmMock.runModelGatewayTextCompletion.mockImplementation(async ({ messages }) => {
+        const text = String(messages.at(-1).content)
+        if (text.startsWith('{"ranges"')) {
+          const parsed = JSON.parse(text)
+          planRangeCount = parsed.ranges.length
+          return {
+            content: JSON.stringify({
+              plan: parsed.ranges.map(({ start, end }: { start: number; end: number }) => ({
+                start,
+                end,
+                opening: `第${start}场开场`,
+                closing: `第${end}场收尾`,
+                design: `分段${start}-${end}设计`,
+              })),
+            }),
+          }
+        }
+        chunkPrompts.push(text)
+        const unitsLine = text.split('\n').find((l: string) => l.startsWith('[{"sceneIndex"')) || '[]'
+        const units = JSON.parse(unitsLine) as Array<{ sceneIndex: number }>
+        return {
+          content: JSON.stringify({
+            shots: units.map(({ sceneIndex: n }) => ({
+              shotId: `s${n}`,
+              shotIndex: n,
+              sceneIndex: n,
+              durationSec: 5,
+              videoPrompt: `地点${n}镜头`,
+              referencedAssetIds: [],
+            })),
+          }),
+        }
+      })
+
+      const args = { workspaceOwnerId: 'ws-1', actorId: 'ws-1', batchRunId: 'run-1', itemId: 'item-0', stage: 'storyboard' as const, skillIdOverride: 'skill-1' }
+      await runBatchItemStage({
+        ...args,
+        stageParamsOverride: { packageAgentV2: { id: 'skill-1', version: 3, limit: 16, paths: [], instruction: '', planBoard: true } } as unknown as Parameters<typeof runBatchItemStage>[0]['stageParamsOverride'],
+      })
+      const task = db.tasks.at(-1)
+      const res = await runBatchItemStage({
+        ...args,
+        taskId: task.id,
+        executionKey: task.payload.executionKey,
+        stageParamsOverride: task.payload.stageParamsOverride,
+      })
+      expect(res.outcome).toBe('waiting_review')
+      expect(planRangeCount).toBeLessThanOrEqual(4)
+      expect(chunkPrompts.length).toBeLessThanOrEqual(6)
+      expect(chunkPrompts[0]).toContain('本段包含多处地点切换')
+      expect(chunkPrompts[0]).toContain('本段及相邻预规划切片')
+      expect(chunkPrompts[0]).not.toContain('全剧分段设计')
+      const report = res.item.stageOutputs.packageReports?.storyboard
+      expect(report?.issues.some((i) => i.includes('质量软提示'))).toBe(true)
     } finally {
       vi.unstubAllEnvs()
     }

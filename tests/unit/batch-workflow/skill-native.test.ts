@@ -47,7 +47,7 @@ it('rechecks long direction plans without buying the same answer again, only for
   await expect(runPackageRequest(changed, planAction, 'changed', invoke)).rejects.toThrow('输入发生变化')
   expect(invoke).not.toHaveBeenCalled()
   const invalid = resume()
-  recheckDirectionPlan(invalid, planAction, [{ ...ranges[0], units: [] }])
+  recheckDirectionPlan(invalid, planAction, [{ ...ranges[0], start: 99, units: [] }])
   expect(invalid.cache.size).toBe(0)
   expect(readDirections({ plan: [row] }, [{ ...ranges[0], units: [{ cuts: [{ line: row.quote }] }] }])).toEqual([row])
   expect(directionNotices([row])).toEqual(['第 1 段镜头设计较长（4500 字），已完整保留。'])
@@ -58,8 +58,8 @@ it('rechecks long direction plans without buying the same answer again, only for
   expect(directionNotices([{ ...row, design: '镜'.repeat(4000) }])).toEqual([])
   expect(directionNotices(readDirections({ plan: [{ ...row, design: '推近' }] }, ranges))[0]).toContain('较简略')
   expect(() => readDirections({ plan: [] }, ranges)).toThrow('覆盖')
-  expect(() => readDirections({ plan: [long] }, ranges)).toThrow('逐字')
-  for (const [patch, reason] of [[{ design: '  ' }, '镜头设计'], [{ quote: '开门' }, '不足'], [{ quote: '来自其他场次' }, '逐字'],
+  expect(readDirections({ plan: [long] }, ranges)).toHaveLength(1)
+  for (const [patch, reason] of [[{ design: '  ' }, '镜头设计'],
     [{ opening: '' }, '开场交接'], [{ closing: '' }, '收尾交接'], [{ start: 2 }, '场次范围']] as const) {
     expect(() => readDirections({ plan: [{ ...row, ...patch }] }, ranges)).toThrow(reason)
   }

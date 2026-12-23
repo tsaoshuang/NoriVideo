@@ -1,7 +1,7 @@
 import { directionFields } from './direction-notices'
 import type { PackageSession } from './package-agent'
 import { parseArtifact } from './skill-artifact'
-import type { BatchItemDTO, StoryboardArtifact } from './types'
+import type { BatchItemDTO, ScriptRewriteStageParams, StoryboardArtifact } from './types'
 import { boardFindings, boardScenes } from './board-source'
 import { spokenText } from '../skill-agent/shot-timeline.mjs'
 import { activeRewrite, assetIdentities, identity, scriptIdentity } from './stage-integrity'
@@ -11,7 +11,7 @@ import { sourceText } from './rewrite-review'
 import { normalizeEvidenceText } from './rewrite-gates'
 
 type Shots = StoryboardArtifact['shots']
-export type Direction = { start:number; end:number; opening:string; closing:string; design:string; quote:string }
+export type Direction = { start:number; end:number; opening:string; closing:string; design:string; quote?:string }
 export type ShotCheck = { shot:number; result:'pass'|'issue'|'unknown'; opening:string; closing:string; finding:string }
 export type ShotPatch = { shot:number; before:string; after:string }
 export type BoardRequest = { key:string; targets?:number[]; review?:string }
@@ -41,7 +41,7 @@ export function boardKey(item:BatchItemDTO, shots = item.stageOutputs.storyboard
   return identity([scriptIdentity(item),assetIdentities(item),(shots || []).map(s=>[s.shotId,s.shotIndex,s.sceneIndex,s.sceneEndIndex,s.durationSec,s.shotType,s.cameraMovement,s.videoPrompt,s.referencedAssetIds,s.negativeConstraints])])
 }
 export const directionRules = '逐镜承接地点、轴线、视线、时段光源、姿势、左右手、物品状态与去向。跳时或反打须有明确剪辑依据。一次动作只发生一次。区分固定机位、摇摄、变焦和移动。按对白实际时长给动作、反应与收尾留时间，多人接触分步拍，必要时拆镜。按情绪节拍设计景别、细节和声音桥，避免连续同构口播。对白逐字保留，禁止新增剧情或商业承诺。'
-export const planRule = '本次只做全剧预规划。按 ranges 原顺序每段一项，start/end 照抄。opening/closing 描述首尾人物位置、左右手道具和姿态，前后段互相衔接。design 说明机位轴线、情绪、节奏、声音及动作时间安排。quote 只从当前 start 至 end 范围内某一条 dialogueLines 的 text、对白、旁白、动作或子镜头文本中逐字摘录连续至少4字，保留标点。逐段核对，禁止跨段借用、拼接或改写。只返回 JSON {"plan":[{"start":1,"end":4,"opening":"...","closing":"...","design":"...","quote":"..."}]}。'
+export const planRule = '本次只做全剧预规划。按 ranges 原顺序每段一项，start/end 照抄。opening/closing 描述首尾人物位置、左右手道具和姿态，前后段互相衔接。design 说明机位轴线、情绪、节奏、声音及动作时间安排。只返回 JSON {"plan":[{"start":1,"end":4,"opening":"...","closing":"...","design":"..."}]}。'
 const valid = (s:unknown,min=4,max=600):s is string => typeof s==='string' && s.trim().length>=min && s.length<=max
 type PlanRange = { start: number; end: number; units: Record<string, unknown>[] }
 
@@ -62,25 +62,25 @@ export function containsQuote(unit: Record<string, unknown>, quote: string) {
 export function readDirections(raw: Record<string, unknown>, ranges: PlanRange[]): Direction[] {
   const rows = raw.plan
   if (!Array.isArray(rows) || rows.length !== ranges.length) throw Error('预规划未完整覆盖全部分段。')
-  const issues: string[] = []
-  const plan = ranges.map(({ start, end, units }, i) => {
+  return ranges.map(({ start, end }, i) => {
     const row = rows[i]
     const at = `第 ${i + 1} 段预规划`
     if (!row || row.start !== start || row.end !== end) throw Error(`${at}场次范围不符，应为第 ${start} 至 ${end} 场。`)
     for (const [key, label] of directionFields) {
+      if (key === 'quote') continue
       const text = row[key]
       if (typeof text !== 'string' || !text.trim()) throw Error(`${at}的${label}缺失。`)
-      if (key === 'quote' && text.trim().length < 4) throw Error(`${at}的原文引用不足 4 字。`)
     }
-    if (!units.some(u => containsQuote(u, row.quote))) {
-      const other = ranges.findIndex(range => range.units.some(u => containsQuote(u, row.quote)))
-      const hint = other < 0 ? '' : `，在第 ${other + 1} 段找到相同原文`
-      issues.push(`${at}的引用未在本段剧本中逐字找到${hint}。`)
+    const quote = typeof row.quote === 'string' ? row.quote.trim() : ''
+    return {
+      start,
+      end,
+      opening: row.opening,
+      closing: row.closing,
+      design: row.design,
+      ...(quote ? { quote } : {}),
     }
-    return { start, end, opening: row.opening, closing: row.closing, design: row.design, quote: row.quote }
   })
-  if (issues.length) throw Error(issues.join('\n'))
-  return plan
 }
 
 // A failed plan normally bypasses the cache. Only reconsider a single complete
@@ -206,38 +206,68 @@ export function boardWarnings(shots:Shots) {
   return warnings
 }
 
-export const checkRule = `独立审阅整部实际分镜。${directionRules} 每镜与前镜真实镜尾及确认稿对照，检查空间光影、表演反应、摄影机、对白、道具、时间和商业节奏。明确跳切可省略合理动作。按镜号每镜一项。opening 和 closing 分别摘录本镜提示词前半、后半的连续原文，至少4字，不能用标题或镜号充当证据。finding 说明判断依据。每次只返回 JSON {"checks":[{"shot":1,"result":"pass 或 issue 或 unknown","opening":"...","closing":"...","finding":"..."}]}。`
+export const checkRule = `独立审阅整部实际分镜。${directionRules} 每镜与前镜真实镜尾及确认稿对照，检查空间光影、表演反应、摄影机、对白、道具、时间和商业节奏。明确跳切可省略合理动作。按镜号每镜一项。opening 和 closing 为可选的首尾动作简述。finding 说明判断依据。每次只返回 JSON {"checks":[{"shot":1,"result":"pass 或 issue 或 unknown","opening":"...","closing":"...","finding":"..."}]}。`
 export function readChecks(raw:Record<string,unknown>, shots:Shots):ShotCheck[] {
   if (!Array.isArray(raw.checks)) throw Error('未返回逐镜复核记录。')
   const rows = raw.checks
-  return shots.map(({shotIndex:shot,videoPrompt:text})=>{
+  return shots.map(({shotIndex:shot})=>{
     const found = rows.filter(row=>row?.shot===shot), r=found[0]
-    const mid = Math.ceil(text.length/2)
-    if (found.length!==1 || !['pass','issue','unknown'].includes(r.result) || !valid(r.finding,6) || !valid(r.opening) || !valid(r.closing) ||
-        text.indexOf(r.opening)<0 || text.indexOf(r.opening)>=mid || text.lastIndexOf(r.closing)<mid || r.opening===r.closing || /^【镜头\d+】$/.test(r.opening)) {
-      return {shot,result:'unknown',opening:'',closing:'',finding:'缺少唯一结论或首尾引文无法定位。'}
+    if (found.length!==1 || !['pass','issue','unknown'].includes(r.result) || !valid(r.finding,4)) {
+      return {shot,result:'unknown',opening:'',closing:'',finding:'缺少唯一结论或复核说明不完整。'}
     }
-    return {shot,result:r.result,opening:r.opening,closing:r.closing,finding:r.finding}
+    return {
+      shot,
+      result:r.result,
+      opening: typeof r.opening === 'string' ? r.opening : '',
+      closing: typeof r.closing === 'string' ? r.closing : '',
+      finding:r.finding,
+    }
   })
 }
 export const fixRule = '只修复指定问题镜的动作、运镜、站位和表演衔接，参考前后镜。每镜只替换一段唯一原文，不含引号、对白、时间码、资产标记、价格或商品承诺，不添加字幕花字。保留所有原始剧情与时长。无法安全修订则跳过。只返回 JSON {"edits":[{"shot":1,"before":"待改片段","after":"改后片段"}]}。'
-export function readFixes(raw:Record<string,unknown>, item:BatchItemDTO, targets:number[]) {
+export function readFixes(raw:Record<string,unknown>, item:BatchItemDTO, targets:number[]): ShotPatch[] {
   const shots=item.stageOutputs.storyboard!.shots
   const script=activeRewrite(item)
-  const products=script ? revisionProducts(sourceText(item),script) : []
+  const rewriteParams =
+    (item.inputPayload as { stageParamsOverride?: { script_rewrite?: ScriptRewriteStageParams } } | undefined)?.stageParamsOverride?.script_rewrite
+    ?? (item as unknown as { stageParams?: { script_rewrite?: ScriptRewriteStageParams } }).stageParams?.script_rewrite
+  const isCommerce = rewriteParams?.isCommerceVideo
+  const selectedProducts = Array.isArray(rewriteParams?.selectedSourceProducts)
+    ? rewriteParams.selectedSourceProducts
+    : []
+  const products = isCommerce === false
+    ? []
+    : Array.from(new Set([
+        ...(script ? revisionProducts(sourceText(item), script) : []),
+        ...selectedProducts,
+      ]))
+  const checkProducts = products.length > 0 && isCommerce !== false
   if (!Array.isArray(raw.edits) || !raw.edits.length || raw.edits.length>targets.length) throw Error('未收到范围内的局部修改。')
   const seen=new Set<number>()
-  return raw.edits.map((row):ShotPatch=>{
+  const accepted: ShotPatch[] = []
+  const skipped: string[] = []
+  for (const row of raw.edits) {
     const {shot,before,after}=row||{}
     const text=shots.find(s=>s.shotIndex===shot)?.videoPrompt || ''
-    if (!valid(before,2,240) || !valid(after,2,300)) throw Error('修改片段长度不符合要求。')
-    const prefix=text.slice(0,text.indexOf(before))
+    if (!valid(before,2,240) || !valid(after,2,300)) {
+      skipped.push(`第 ${shot ?? '?'} 镜修改片段长度不符合要求`)
+      continue
+    }
+    const beforeIdx = text.indexOf(before)
+    const prefix = beforeIdx >= 0 ? text.slice(0, beforeIdx) : ''
     if (!targets.includes(shot) || seen.has(shot) || before===after || text.split(before).length!==2 ||
         /[“”「」『』"@【】\d\n]|字幕|花字|旁白|对白/.test(before+after) || /[@][^\s，。；]*$/.test(prefix) ||
-        (prefix.match(/[“”「」『』"]/g)||[]).length%2 || !safeRewriteChange('visualAction',before,after,products)) throw Error(`第 ${shot} 镜提案越界、原文不唯一或触及受保护内容。未采用。`)
+        (prefix.match(/[“”「」『』"]/g)||[]).length%2 || (checkProducts && !safeRewriteChange('visualAction',before,after,products))) {
+      skipped.push(`第 ${shot} 镜提案越界、原文不唯一或触及受保护内容`)
+      continue
+    }
     seen.add(shot)
-    return {shot,before,after}
-  })
+    accepted.push({shot,before,after})
+  }
+  if (!accepted.length) {
+    throw Error(skipped[0] ? `${skipped[0]}。未采用。` : '未收到可安全采用的局部修改。')
+  }
+  return accepted
 }
 export function patchedShots(shots:Shots, edits:ShotPatch[]) {
   return shots.map(s=>{

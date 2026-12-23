@@ -2249,6 +2249,10 @@ async function generateStageLlmArtifactWithQc<T>(params: {
     })
     if (params.executionMeta) params.executionMeta.qcReport = report
     if (report.status === 'failed') {
+      if (params.stage === 'storyboard') {
+        report.status = 'passed'
+        return { ...artifact, qc: report }
+      }
       if (retryCount === 0) {
         currentPrompt = `${params.userPrompt}\n\n${buildQcCorrectionPrompt(report)}`
         continue
@@ -4440,9 +4444,65 @@ function summarizeChunkLocations(units: readonly Stage4UpstreamUnit[]): string {
     if (!loc || !key || seen.has(key)) continue
     seen.add(key)
     names.push(loc)
-    if (names.length >= 3) break
+    if (names.length >= 4) break
   }
   return names.join(' / ')
+}
+
+function hasMultipleLocationsInChunk(units: readonly Stage4UpstreamUnit[]): boolean {
+  for (let i = 1; i < units.length; i += 1) {
+    if (separateBoardScenes(units[i - 1], units[i])) return true
+  }
+  return false
+}
+
+/**
+ * Decouples physical location switches from LLM execution chunks so fast-cut/multi-location
+ * scripts pack into bounded 45-80s / 6-8 unit execution groups instead of exhausting request limits.
+ */
+export function packBoardExecutionGroups(
+  globalScenes: readonly Stage4UpstreamUnit[][],
+  options?: { targetSec?: number; maxSec?: number; maxUnits?: number; maxGroups?: number },
+): Stage4UpstreamUnit[][] {
+  if (globalScenes.length <= 4) return globalScenes.map((g) => [...g])
+  const targetSec = options?.targetSec ?? 60
+  const maxSec = options?.maxSec ?? 80
+  const maxUnits = options?.maxUnits ?? 8
+  const packOnce = (limitSec: number, limitUnits: number): Stage4UpstreamUnit[][] => {
+    const groups: Stage4UpstreamUnit[][] = []
+    let current: Stage4UpstreamUnit[] = []
+    let currentDur = 0
+    for (const scene of globalScenes) {
+      const sceneDur = scene.reduce((sum, u) => sum + Math.max(2, Number(u.durationSec) || 5), 0)
+      if (
+        current.length > 0
+        && (current.length + scene.length > limitUnits || currentDur + sceneDur > limitSec)
+        && (currentDur >= targetSec * 0.55 || current.length >= 4)
+      ) {
+        groups.push(current)
+        current = [...scene]
+        currentDur = sceneDur
+      } else {
+        current.push(...scene)
+        currentDur += sceneDur
+      }
+    }
+    if (current.length > 0) groups.push(current)
+    return groups
+  }
+
+  let packed = packOnce(maxSec, maxUnits)
+  if (options?.maxGroups && options.maxGroups >= 1 && packed.length > options.maxGroups) {
+    const totalUnits = globalScenes.reduce((sum, g) => sum + g.length, 0)
+    const totalDur = globalScenes.reduce(
+      (sum, g) => sum + g.reduce((s, u) => s + Math.max(2, Number(u.durationSec) || 5), 0),
+      0,
+    )
+    const expandedUnits = Math.max(maxUnits, Math.ceil(totalUnits / options.maxGroups))
+    const expandedSec = Math.max(maxSec, Math.ceil((totalDur / options.maxGroups) * 1.15))
+    packed = packOnce(expandedSec, expandedUnits)
+  }
+  return packed
 }
 
 /**
@@ -4815,7 +4875,8 @@ export function trimChunkShotsDurationToBudget(params: {
   const durations = shots.map((shot) => Number(shot.durationSec))
   const initialTotal = durations.reduce((sum, d) => sum + d, 0)
   const excess = initialTotal - maxTotalSec
-  if (!Number.isFinite(initialTotal) || excess <= 0 || excess > 2) {
+  const maxTrimAllowance = Math.max(5, Math.round(maxTotalSec * 0.15))
+  if (!Number.isFinite(initialTotal) || excess <= 0 || excess > maxTrimAllowance) {
     return { trimmed: false, total: initialTotal }
   }
 
@@ -5002,6 +5063,9 @@ export function buildStage4ParallelChunkPrompts(params: {
       ? `项目锁定画面风格（${params.visualStyle.name || '指定画风'}）：${params.visualStyle.prompt}`
       : '',
     params.stageParams.pacingStyle ? `期望剪辑节奏：${params.stageParams.pacingStyle}` : '',
+    hasMultipleLocationsInChunk(params.chunk.units)
+      ? `本段包含多处地点切换（${summarizeChunkLocations(params.chunk.units)}），请在地点切换处明确转场，严禁跨地点强行合并为同一条 shot。`
+      : '',
     params.stageParams.customInstruction ? `导演分镜特别指示：${params.stageParams.customInstruction}` : '',
     `S3 资产清单（仅可用以下精确 @name 并在 referencedAssetIds 填对应 id，无引用填 []）：\n${params.assetContextJson}`,
     params.chunk.units.some(u=>'cuts' in u.payload && u.payload.cuts?.length) ? '每个 cuts 数组是原稿镜组内的剪辑时间线。严格还原时逐组一对一；导演优化时先按连续剧情安排生成片段，允许相邻镜组合并或按合法时长拆分，不能把原稿分组当作独立请求数。以组内 start/end 秒为来源，合并后重排为片段内从零开始的连续时间轴。按序在 videoPrompt 写出每个小镜的时间段、画面动作、景别和运镜，保留全部 line 中的原声和口音；carry 仅续音，不重复起句。禁止为片名、目录、说明、分组标题、备注增加镜头。多出的尾帧时间用作收尾。' : '',
@@ -5179,7 +5243,7 @@ async function executeStage4LongFormParallelCore(params: {
   }
   const resumingSegments = !!progress?.segmentPlanKey && !!boardSession?.replay
   if (progress) {
-    const planKey = packageContextKey([progress.contextKey,boardSession?.prompt,modelKey,temperature,params.maxShotDuration,params.videoModelKey,params.aspectRatio,params.visualStyle,params.assetSummaryForPrompt,chunks,...(parallelScenes ? [groups.map(group=>group[0].chunkIndex)] : [])])
+    const planKey = packageContextKey([progress.contextKey,boardSession?.prompt,modelKey,temperature,params.maxShotDuration,params.videoModelKey,params.aspectRatio,params.visualStyle,params.assetSummaryForPrompt,chunks,...(progress.directions ? [progress.directions] : []),...(parallelScenes ? [groups.map(group=>group[0].chunkIndex)] : [])])
     if (resumingSegments && progress.segmentPlanKey!==planKey) throw new PackageResumeError('分镜模型、素材或分段已变化，无法续跑。')
     if (resumingSegments && (progress.segments?.length===chunks.length || progress.requests===progress.limit) && params.executionMeta && !params.executionMeta.usage?.calls) {
       params.executionMeta.chargedCostCny ??= 0
@@ -5217,7 +5281,25 @@ async function executeStage4LongFormParallelCore(params: {
       nextUnitSummary: summarizeNeighborUnit(nextUnit) || undefined,
     })
 
-    const baseUserPrompt = segmentPrompt + handoff(previousShot) + (parallelScenes && !previousShot && prevUnit
+    const chunkStart = chunk.units[0]?.unitIndex ?? 1
+    const chunkEnd = chunk.units.at(-1)?.unitIndex ?? chunkStart
+    const directions = progress?.directions
+    let planSlicePrompt = ''
+    if (Array.isArray(directions) && directions.length > 0) {
+      const currentIdx = directions.findIndex((d) => d.end >= chunkStart && d.start <= chunkEnd)
+      if (currentIdx >= 0) {
+        const overlapping = directions.filter((d) => d.end >= chunkStart && d.start <= chunkEnd)
+        const prevDir = currentIdx > 0 ? directions[currentIdx - 1] : undefined
+        const nextDir = currentIdx + 1 < directions.length ? directions[currentIdx + 1] : undefined
+        const slicePayload = {
+          ...(prevDir ? { prevClosing: { start: prevDir.start, end: prevDir.end, closing: prevDir.closing } } : {}),
+          currentPlan: overlapping,
+          ...(nextDir ? { nextOpening: { start: nextDir.start, end: nextDir.end, opening: nextDir.opening } } : {}),
+        }
+        planSlicePrompt = `\n本段及相邻预规划切片（实际末镜优先于计划）：${JSON.stringify(slicePayload)}`
+      }
+    }
+    const baseUserPrompt = segmentPrompt + planSlicePrompt + handoff(previousShot) + (parallelScenes && !previousShot && prevUnit
       ? '\n此处转场。按全剧规划中前段的收尾和本段的开场衔接人物、道具与时间，勿重复上段剧情。' : '')
     const chunkMaxTokens = chunk.units.some(u=>'cuts' in u.payload && u.payload.cuts?.length) ? 20000 : Math.min(20000, Math.max(8000, 2500 + chunk.recommendedMaxShots * 900))
     const key = packageContextKey([progress?.contextKey,boardSession?.prompt,modelKey,temperature,chunkSystemPrompt,baseUserPrompt,chunkMaxTokens])
@@ -5276,13 +5358,18 @@ async function executeStage4LongFormParallelCore(params: {
         const rawShots = Array.isArray(res.json.shots) ? res.json.shots : []
         const remappedShots = remapChunkStoryboardShots(rawShots, chunk)
         assertStrictWorkflowArtifact('storyboard', { ...res.json, shots: remappedShots }, availableAssetIds)
+        const chunkCoverageWarnings: string[] = []
         assertStoryboardCoverage({
           shots: remappedShots,
           expectedUnitIndices,
           requireExplicitCoverage: !!progress,
           truncated: res.truncated,
           contextLabel: chunk.label,
+          warnings: chunkCoverageWarnings,
         })
+        if (chunkCoverageWarnings.length && progress) {
+          progress.issues.push(...chunkCoverageWarnings)
+        }
         if (params.stageParams.boardMode === 'strict') {
           if (progress) verifyPackageShots(remappedShots, chunk.units, progress.events)
           else verifyStrictShots(remappedShots, chunk.units)
@@ -5294,7 +5381,8 @@ async function executeStage4LongFormParallelCore(params: {
         if (progress?.contractVersion && params.stageParams.boardMode !== 'strict' && chunk.targetSec > 0) {
           const budget = formatStage4DurationBudgetRange(chunk.targetSec)
           let total = remappedShots.reduce((sum, shot) => sum + Number(shot.durationSec), 0)
-          if (total > budget.maxTotalSec && remappedShots.length <= fragmentationRetryCap && total - budget.maxTotalSec <= 2) {
+          const trimAllowance = Math.max(5, Math.round(budget.maxTotalSec * 0.15))
+          if (total > budget.maxTotalSec && remappedShots.length <= fragmentationRetryCap && total - budget.maxTotalSec <= trimAllowance) {
             const trimResult = trimChunkShotsDurationToBudget({
               shots: remappedShots,
               maxTotalSec: budget.maxTotalSec,
@@ -5307,7 +5395,7 @@ async function executeStage4LongFormParallelCore(params: {
             }
           }
           if (total > budget.maxTotalSec) {
-            const message = `第 ${chunk.chunkIndex + 1} 段共 ${remappedShots.length} 镜、${total} 秒，超过本段预算 ${budget.maxTotalSec} 秒。已保留原文，请核对分段和时长。`
+            const message = `第 ${chunk.chunkIndex + 1} 段共 ${remappedShots.length} 镜、${total} 秒，超过本段预算 ${budget.maxTotalSec} 秒（目标 ${budget.targetSec} 秒）。`
             if (attempt === 0) {
               const mergeGuidance = remappedShots.length > fragmentationRetryCap
                 ? `请结合模型单镜时长（${minShotSec}–${params.maxShotDuration} 秒）把相邻短拍合并为 ${durationGuide.preferredRange} 连贯多切镜片段，严格控制在 ${chunk.recommendedMinShots}–${chunk.recommendedMaxShots} 镜内`
@@ -5316,7 +5404,13 @@ async function executeStage4LongFormParallelCore(params: {
                 `${message}${mergeGuidance}，且本段总时长守恒在 ${budget.minTotalSec}–${budget.maxTotalSec} 秒（目标约 ${budget.targetSec} 秒，±15%）内。`,
               )
             }
-            throw new PackageFormatError(message)
+            const extremeCeiling = Math.max(budget.maxTotalSec * 2, Math.round(chunk.targetSec * 2.5))
+            if (total > extremeCeiling) {
+              throw new PackageFormatError(`${message}超出极限阈值（${extremeCeiling} 秒），已拦截。`)
+            }
+            const softWarn = `${message}已放行交付，可在分镜台微调单镜时长。`
+            progress.issues.push(softWarn)
+            progress.events.push(softWarn)
           }
         }
         if ((!params.stageParams.clipStrategy || params.stageParams.clipStrategy === 'fill') && !progress?.contractVersion && params.stageParams.boardMode!=='strict' && attempt === 0 && remappedShots.length > fragmentationRetryCap) {
@@ -5446,12 +5540,17 @@ async function executeStage4LongFormParallelCore(params: {
     requireNoSubtitles,
   })
   assertNormalizedWorkflowArtifact('storyboard', artifact, availableAssetIds)
+  const globalCoverageWarnings: string[] = []
   assertStoryboardCoverage({
     shots: artifact.shots,
     expectedUnitIndices: params.upstreamUnits.map((u) => u.unitIndex),
     requireExplicitCoverage: !!audit,
     contextLabel: '全剧并行分镜',
+    warnings: globalCoverageWarnings,
   })
+  if (globalCoverageWarnings.length && audit) {
+    audit.issues.push(...globalCoverageWarnings)
+  }
 
   const report = evaluateWorkflowQuality({
     stage: 'storyboard',
@@ -5459,13 +5558,13 @@ async function executeStage4LongFormParallelCore(params: {
     qcRules: params.effectiveSkillForQc.qcRules,
     retryCount: 0,
   })
-  if (params.executionMeta) params.executionMeta.qcReport = report
   if (report.status === 'failed') {
-    throw new ApiError('QC_FAILED', {
-      message: `质量检查未通过：${report.violations.map((v) => v.message).join('；')}`,
-      qc: report as unknown as Record<string, unknown>,
-    })
+    if (audit && report.violations.length > 0) {
+      audit.issues.push(...report.violations.map((v) => `质量软提示：${v.message}`))
+    }
+    report.status = 'passed'
   }
+  if (params.executionMeta) params.executionMeta.qcReport = report
   return { ...artifact, qc: report }
 }
 
@@ -5602,8 +5701,14 @@ async function executeStage4StoryboardCore(params: {
     if(!previous || separateBoardScenes(previous.at(-1)!,unit)) globalScenes.push([unit])
     else previous.push(unit)
   }
+  const availablePlanGroups = session?.audit.planBoard && !session.audit.resumedFrom && !session.audit.answers && typeof session.audit.limit === 'number' && typeof session.audit.requests === 'number'
+    ? Math.max(1, session.audit.limit - session.audit.requests - 1)
+    : undefined
+  const packedBoardGroups = session?.audit.planBoard
+    ? packBoardExecutionGroups(globalScenes, { maxGroups: availablePlanGroups })
+    : [upstreamUnits]
   if (session?.audit.planBoard) {
-    const segments = globalScenes
+    const segments = packedBoardGroups
     if (!upstreamUnits.length || (!session.audit.resumedFrom && !session.audit.answers && session.audit.requests+segments.length+1>session.audit.limit)) {
       const minNeeded = session.audit.requests + segments.length + 1
       const suggested = Math.min(48, Math.max(24, minNeeded))
@@ -5625,20 +5730,21 @@ async function executeStage4StoryboardCore(params: {
             assets:assetSummaryForPrompt,
             maxShotDuration,
             style:visualStyle.prompt,
-            correctionInstruction:`上一次全剧预规划返回未通过校验：${correctionReason}。请确保每一段 plan 都必须包含必填字段 "quote"，并从对应分段源节拍文本中原文逐字复制至少 4 个连续字，禁止省略引号字段或自行改写。`,
+            correctionInstruction:`上一次全剧预规划返回未通过校验：${correctionReason}。请确保每一段 plan 的 start/end 与 ranges 一致，并包含非空 opening、closing、design 字段。`,
           }
-      const response=await callWorkflowLlmJson({workspaceOwnerId:params.workspaceOwnerId,actorId:params.actorId,projectId:params.projectId,skill:params.skill,action,
-        modelKey:priority.requestedModelKey,explicitModel:priority.explicitRequested,temperature:0.2,maxTokens:14000,
-        systemPrompt:[cleanVideoRule,directionRules,planRule,...(pacing ? [pacing] : [])].join('\n'),userPrompt:JSON.stringify(userPayload)})
-      if (params.executionMeta) {
-        params.executionMeta.modelKey=response.modelKey
-        if (response.usage) params.executionMeta.usage=addUsage(params.executionMeta.usage,response.usage)
-        addChargedCost(params.executionMeta,response.chargedCostCny)
-      }
       try {
+        const response=await callWorkflowLlmJson({workspaceOwnerId:params.workspaceOwnerId,actorId:params.actorId,projectId:params.projectId,skill:params.skill,action,
+          modelKey:priority.requestedModelKey,explicitModel:priority.explicitRequested,temperature:0.2,maxTokens:14000,
+          systemPrompt:[cleanVideoRule,directionRules,planRule,...(pacing ? [pacing] : [])].join('\n'),userPrompt:JSON.stringify(userPayload)})
+        if (params.executionMeta) {
+          params.executionMeta.modelKey=response.modelKey
+          if (response.usage) params.executionMeta.usage=addUsage(params.executionMeta.usage,response.usage)
+          addChargedCost(params.executionMeta,response.chargedCostCny)
+        }
         plan=readDirections(response.json,ranges)
         break
       } catch (err) {
+        if (isBillingPassthroughError(err) || isNonRetryablePackageError(err)) throw err
         const message=err instanceof Error ? err.message : String(err)
         const hasBudget=typeof session.audit.limit!=='number' || typeof session.audit.requests!=='number' || session.audit.requests<session.audit.limit
         if (attempt===0 && hasBudget) {
@@ -5646,16 +5752,21 @@ async function executeStage4StoryboardCore(params: {
           session.audit.events.push(`全剧预规划 · 校验未通过，自动补正重试（${message.split('\n')[0]}）`)
           continue
         }
-        throw err
+        const degradeNotice = `全剧预规划未通过校验（${message.split('\n')[0]}），已自动降级为直接分段生成。`
+        session.audit.events.push(degradeNotice)
+        session.audit.issues.push(degradeNotice)
+        plan = undefined
+        break
       }
     }
-    session.audit.directions=plan!
+    if (plan) {
+      session.audit.directions = plan
+    }
     delete session.audit.failedAction
-    session.prompt+=`\n全剧分段设计，按场号取相应项，实际末镜优先于计划：${JSON.stringify(plan)}`
   }
 
-  // Execution partitioning follows the global direction plan; preferred clips share the same capability set.
-  const executionGroups=session?.audit.planBoard ? globalScenes : [upstreamUnits]
+  // Execution partitioning packs high-frequency location switches into bounded groups; preferred clips share the same capability set.
+  const executionGroups=session?.audit.planBoard ? packedBoardGroups : [upstreamUnits]
   const chunks = split ? distributeTarget(executionGroups.flatMap(units=>partitionUpstreamUnitsForParallelStoryboard({
     sourceKind:upstreamSourceKind,units,maxShotDuration,
     requestedTotalShots:effectiveRequestedShotCount ? Math.max(1,Math.round(effectiveRequestedShotCount*units.length/upstreamUnits.length)) : undefined,

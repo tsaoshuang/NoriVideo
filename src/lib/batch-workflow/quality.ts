@@ -183,6 +183,7 @@ export function assertStoryboardCoverage(params: {
   requireExplicitCoverage?: boolean
   truncated?: boolean
   contextLabel?: string
+  warnings?: string[]
 }): void {
   const unitIndices = Array.from(
     new Set(
@@ -222,7 +223,15 @@ export function assertStoryboardCoverage(params: {
 
   if (params.requireExplicitCoverage) {
     const missing = unitIndices.filter(index=>!coveredSet.has(index))
-    if (missing.length) throw new Error(`S4 分镜未覆盖第 ${missing.join('、')} 场。合并场次请标明 sceneIndex 和 sceneEndIndex。`)
+    if (missing.length) {
+      const startAndTailCovered = coveredSet.has(expectedMin) && maxCovered >= expectedMax - 1
+      const smallAdjacentGap = !params.truncated && unitCount >= 4 && missing.length <= 2 && startAndTailCovered
+      if (smallAdjacentGap) {
+        params.warnings?.push(`S4 分镜${label ? `（${label.trim()}）` : ''}第 ${missing.join('、')} 场未显式标注 sceneEndIndex，已保留现有分镜并提醒人工核对。`)
+      } else {
+        throw new Error(`S4 分镜未覆盖第 ${missing.join('、')} 场。合并场次请标明 sceneIndex 和 sceneEndIndex。`)
+      }
+    }
   }
   const distinctCovered = coveredSet.size
 

@@ -27,9 +27,10 @@ it.each([1,2])('offers only the matching recovery action for %i of 2 segments',a
 })
 
 it('requires explicit first and middle scene coverage in checkpoint mode and accepts merged ranges',()=>{
-  const check=(shots:any[])=>assertStoryboardCoverage({shots,expectedUnitIndices:[1,2,3,4],requireExplicitCoverage:true})
+  const check=(shots:any[], expected = [1,2,3,4])=>assertStoryboardCoverage({shots,expectedUnitIndices:expected,requireExplicitCoverage:true})
   expect(()=>check([{sceneIndex:2,sceneEndIndex:4}])).toThrow('未覆盖第 1 场')
-  expect(()=>check([{sceneIndex:1},{sceneIndex:4}])).toThrow('未覆盖第 2、3 场')
+  expect(()=>check([{sceneIndex:1},{sceneIndex:5}], [1,2,3,4,5])).toThrow('未覆盖第 2、3、4 场')
+  expect(()=>check([{sceneIndex:1},{sceneIndex:4}])).not.toThrow()
   expect(()=>check([{sceneIndex:1,sceneEndIndex:4,durationSec:12}])).not.toThrow()
 })
 
